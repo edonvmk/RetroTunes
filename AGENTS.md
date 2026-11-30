@@ -66,7 +66,7 @@ Do **not** duplicate existing handlers. Always reuse or extend the existing chan
 - **OS Dialogs & Settings:** `dialog:selectDirectory`, `dialog:selectFile`, `dialog:selectFiles`, `settings:get`, `settings:save`, `settings:testConnection`
 - **Tracks & Videos:** `tracks:search`, `tracks:rate`, `tracks:recordPlay`, `tracks:nowPlaying`, `tracks:hydrate`, `tracks:hydrateAlbum`, `tracks:getLyrics`, `videos:search`, `videos:markWatched`, `videos:hydrateArtwork`, `videos:updateProgress`, `audiobooks:updateProgress`
 - **Extended Media & Sync:** `books:list`, `audiobooks:list`, `photos:list`, `musicVideos:list`, `media:syncPlexAndAbs`
-- **Indexer:** `indexer:scan`, `indexer:cancel`, `indexer:progress`, `indexer:syncPopularity`, `indexer:recalculateMedians`, `indexer:cleanAllTitles`, `indexer:scanExtended`
+- **Indexer:** `indexer:scan`, `indexer:cancel`, `indexer:progress`, `indexer:syncPopularity`, `indexer:recalculateMedians`, `indexer:cleanAllTitles`, `indexer:deduplicate`, `indexer:pruneOutOfScope`, `indexer:scanExtended`
 - **Cache:** `cache:stats`, `cache:clear`, `cache:toggleTrack`, `cache:toggleAlbum`, `cache:toggleVideo`, `cache:toggleShow`, `cache:precacheAllPlaylists`, `transcoder:getBinaryStatus`, `transcoder:checkUpdateBinaries`, `transcoder:checkUpdates`
 - **Playlists:** `playlists:list`, `playlists:getTracks`, `playlists:getVideos`, `playlists:create`, `playlists:update`, `playlists:delete`, `playlists:addTrack`, `playlists:removeTrack`, `playlists:addVideo`, `playlists:removeVideo`, `playlists:addShow`, `playlists:getExclusions`, `playlists:ignoreTrack`, `playlists:excludeTrackGlobally`, `playlists:restoreExclusion`, `egenius:createPlaylist`, `egenius:refreshPlaylist`, `egenius:convertToStandard`, `egenius:explainTrack`, `genreMatrix:get`, `genreMatrix:rebuild`, `genreMatrix:setCell`, `genreMatrix:resetCell`, `genreMatrix:testArtists`, `genreMatrix:getArtistSlice`
 - **Devices (MTP & UMS):** `devices:volumes`, `devices:list`, `devices:provision`, `devices:updateProfile`, `devices:delete`, `devices:migrateToMtp`, `devices:sync`, `devices:cancelSync`, `devices:syncProgress`, `devices:eject`, `devices:getCatalog`, `devices:removeItem`
@@ -158,7 +158,7 @@ Any commit that adds:
 
 ## 9. Structured Logging
 
-- All background workers and services (`DEVICE_SYNC`, `INDEXER`, `TRANSCODE`, `CACHE`, `ARR_STORE`, `LISTENBRAINZ`, `LRCLIB`, `AUTH_OIDC`, `PLAYBACK`, `DB`, `SYSTEM`, `IPC`) **must** emit structured logs via `electron/logger.ts` (`logger.info`, `logger.warn`, `logger.error`, `logger.debug`) with subsystem tags, metadata objects, and optional duration in ms.
+- All background workers and services (`DEVICE_SYNC`, `INDEXER`, `IMPORT`, `TRANSCODE`, `CACHE`, `ARR_STORE`, `LISTENBRAINZ`, `LRCLIB`, `AUTH_OIDC`, `PLAYBACK`, `DB`, `SYSTEM`, `IPC`) **must** emit structured logs via `electron/logger.ts` (`logger.info`, `logger.warn`, `logger.error`, `logger.debug`) with subsystem tags, metadata objects, and optional duration in ms.
 - All logs must remain compatible with the in-app **`> Logs`** Diagnostics modal (`DiagnosticsModal.tsx`) and JSON diagnostic export.
 
 ---

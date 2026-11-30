@@ -998,7 +998,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   return [
                     {
                       key: 'nfsSharePath' as const,
-                      label: 'NFS / SMB Master Share Root:',
+                      label: 'NFS / SMB Master Share Root (fallback if library roots below are blank):',
                       placeholder: shareRootPlaceholder,
                     },
                     {
@@ -2645,15 +2645,61 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     </button>
                   )}
                   {!(isServerContext && perms.rescanLibrary === 0) && (
-                    <button
-                      className="aqua-btn"
-                      onClick={() => {
-                        onRescanLibrary?.();
-                        setStatusBanner('Background library scan triggered.');
-                      }}
-                    >
-                      Rescan Library Now
-                    </button>
+                    <>
+                      <button
+                        className="aqua-btn"
+                        onClick={() => {
+                          onRescanLibrary?.();
+                          setStatusBanner('Background library scan triggered.');
+                        }}
+                      >
+                        Rescan Library Now
+                      </button>
+                      <button
+                        className="aqua-btn"
+                        title="Remove database entries whose files live outside your configured Music / Movies / TV library roots (never deletes files on disk)"
+                        onClick={async () => {
+                          const audioRootSummary = form.musicRootPath || form.nfsSharePath || '(none configured)';
+                          const videoRootSummary =
+                            [form.videoRootPath, form.tvRootPath, form.musicVideosRootPath]
+                              .filter(Boolean)
+                              .join(', ') ||
+                            form.nfsSharePath ||
+                            '(none configured)';
+                          if (
+                            !window.confirm(
+                              `Prune Out-of-Scope Media from SQLite?\n\nThis removes database rows for files outside your configured library roots (no files on disk are deleted; tracks with an in-scope alternate path are rehomed).\n\nAudio Root: ${audioRootSummary}\nVideo Roots: ${videoRootSummary}`
+                            )
+                          ) {
+                            return;
+                          }
+                          setStatusBanner('Pruning out-of-scope tracks and videos from SQLite...');
+                          try {
+                            const res = await invokeRpc<{
+                              tracksRemoved: number;
+                              tracksRehomed: number;
+                              alternatesCleaned: number;
+                              videosRemoved: number;
+                              skippedTracksReason?: string;
+                              skippedVideosReason?: string;
+                            }>('indexer:pruneOutOfScope');
+                            const parts = [
+                              `Removed ${res.tracksRemoved} track(s)`,
+                              res.tracksRehomed > 0 ? `rehomed ${res.tracksRehomed} track(s)` : null,
+                              res.alternatesCleaned > 0
+                                ? `cleaned ${res.alternatesCleaned} alternate source list(s)`
+                                : null,
+                              `removed ${res.videosRemoved} video(s)`,
+                            ].filter(Boolean);
+                            setStatusBanner(`Prune complete: ${parts.join(', ')}.`);
+                          } catch (err) {
+                            setStatusBanner(`Prune failed: ${err instanceof Error ? err.message : String(err)}`);
+                          }
+                        }}
+                      >
+                        Prune Out-of-Scope Media...
+                      </button>
+                    </>
                   )}
                   {!(isServerContext && perms.rebuildDb === 0) && (
                     <button

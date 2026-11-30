@@ -20,6 +20,7 @@ const SUBSYSTEMS: LogSubsystem[] = [
   'SYSTEM',
   'DB',
   'INDEXER',
+  'IMPORT',
   'CACHE',
   'TRANSCODE',
   'DEVICE_SYNC',
@@ -32,6 +33,52 @@ const SUBSYSTEMS: LogSubsystem[] = [
   'IPC',
 ];
 
+type LogCopyFormat = 'formatted' | 'json';
+const LOG_COPY_FORMAT_STORAGE_KEY = 'rtunes.logs.copyFormat';
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for non-HTTPS LAN origins where Clipboard API is restricted
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function formatLogEntryForCopy(entry: LogEntry, format: LogCopyFormat): string {
+  if (format === 'json') {
+    return JSON.stringify(entry, null, 2);
+  }
+  const ts = entry.formattedTime || entry.timestamp.replace('T', ' ').slice(0, 23);
+  const duration = entry.durationMs !== undefined ? ` (${entry.durationMs}ms)` : '';
+  const header = `[${ts}] [${entry.level}] [${entry.subsystem}] ${entry.message}${duration}`;
+  if (entry.details === undefined) return header;
+  const detailsText =
+    typeof entry.details === 'string'
+      ? entry.details
+      : JSON.stringify(entry.details, null, 2);
+  return `${header}\n${detailsText}`;
+}
+
 export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
   onClose,
 }) => {
@@ -39,6 +86,15 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
   const [levelFilter, setLevelFilter] = useState<string>('');
   const [subsystemFilter, setSubsystemFilter] = useState<string>('');
   const [search, setSearch] = useState<string>('');
+  const [copyFormat, setCopyFormat] = useState<LogCopyFormat>(() => {
+    try {
+      return window.localStorage.getItem(LOG_COPY_FORMAT_STORAGE_KEY) === 'json'
+        ? 'json'
+        : 'formatted';
+    } catch {
+      return 'formatted';
+    }
+  });
   const [logPaths, setLogPaths] = useState<{
     workspaceLogPath: string;
     sessionLogPath?: string;
@@ -58,6 +114,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
     pendingJobsCount: number;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedEntryId, setCopiedEntryId] = useState<number | null>(null);
   const [runningSelfCheck, setRunningSelfCheck] = useState(false);
 
   const fetchLogsAndDiagnostics = async () => {
@@ -122,9 +179,22 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
       dbStats,
       recentLogs: entries.slice(-150),
     };
-    await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2500);
+    const ok = await copyTextToClipboard(JSON.stringify(bundle, null, 2));
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    }
+  };
+
+  const handleCopyEntry = async (entry: LogEntry) => {
+    const payload = formatLogEntryForCopy(entry, copyFormat);
+    const ok = await copyTextToClipboard(payload);
+    if (ok) {
+      setCopiedEntryId(entry.id);
+      setTimeout(() => {
+        setCopiedEntryId((curr) => (curr === entry.id ? null : curr));
+      }, 1800);
+    }
   };
 
   const getLevelColor = (level: LogLevel) => {
@@ -191,7 +261,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                 </span>
               </div>
 
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <button className="aqua-btn primary" onClick={handleRunSelfCheck} disabled={runningSelfCheck}>
                   <PlayCircle size={12} />
                   {runningSelfCheck ? 'Running Self-Check...' : 'Run System Self-Check'}
@@ -230,8 +300,8 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
             </div>
           )}
 
-          {/* Filters */}
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {/* Filters & Copy Format Selector */}
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <select
               className="aqua-input"
               value={levelFilter}
@@ -257,9 +327,27 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
               ))}
             </select>
 
+            <select
+              className="aqua-input"
+              title="Format used when copying an individual log entry"
+              value={copyFormat}
+              onChange={(e) => {
+                const next: LogCopyFormat = e.target.value === 'json' ? 'json' : 'formatted';
+                setCopyFormat(next);
+                try {
+                  window.localStorage.setItem(LOG_COPY_FORMAT_STORAGE_KEY, next);
+                } catch {
+                  // ignore localStorage errors
+                }
+              }}
+            >
+              <option value="formatted">Copy Format: Formatted Text</option>
+              <option value="json">Copy Format: Raw JSON</option>
+            </select>
+
             <input
               className="aqua-input"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 180 }}
               placeholder="Filter logs by message, path, SQL query, MBID, or error..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -300,7 +388,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                     lineHeight: 1.45,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ color: '#94a3b8', fontSize: 10.5, fontFamily: 'var(--font-mono)' }}>
                       {entry.formattedTime || entry.timestamp.replace('T', ' ').slice(0, 23)}
                     </span>
@@ -329,6 +417,41 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                     {entry.durationMs !== undefined && (
                       <span style={{ color: '#34d399', fontSize: 10.5 }}>{entry.durationMs}ms</span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyEntry(entry)}
+                      title={`Copy this log entry (${copyFormat === 'json' ? 'Raw JSON' : 'Formatted Text'})`}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '1px 6px',
+                        borderRadius: 3,
+                        border:
+                          copiedEntryId === entry.id
+                            ? '1px solid rgba(52, 211, 153, 0.5)'
+                            : '1px solid rgba(148, 163, 184, 0.28)',
+                        background:
+                          copiedEntryId === entry.id
+                            ? 'rgba(16, 185, 129, 0.16)'
+                            : 'rgba(30, 41, 59, 0.72)',
+                        color: copiedEntryId === entry.id ? '#6ee7b7' : '#cbd5e1',
+                        fontSize: 10,
+                        fontFamily: 'inherit',
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {copiedEntryId === entry.id ? (
+                        <>
+                          <CheckCircle2 size={10} /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy size={10} /> Copy
+                        </>
+                      )}
+                    </button>
                   </div>
                   {entry.details !== undefined && (
                     <pre

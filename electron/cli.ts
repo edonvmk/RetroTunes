@@ -27,7 +27,7 @@ import {
   refreshMtpState,
   syncDevice,
 } from './deviceSync';
-import { deduplicateLibraryTracks, runLibraryScan, syncListenBrainzPopularity } from './indexer';
+import { deduplicateLibraryTracks, pruneOutOfScopeLibraryItems, runLibraryScan, syncListenBrainzPopularity } from './indexer';
 import { getCacheStats } from './cacheTranscoder';
 import {
   approvePendingStoreRequest,
@@ -153,6 +153,7 @@ Library, Playlists, Store & Devices:
   db rebuild [--json]
   db update-popularity [--force] [--limit <n>] [--json]
   db deduplicate [--json]
+  db prune-out-of-scope [--json]
   db rebuild-genre-matrix [--lastfm-weight <0-100>] [--reset-stuck] [--json]
   playlist egenius --track-id <id> [--limit 25|50] [--mode hits|balanced|deep] [--offline] [--explain] [--json]
   artist-map --genre "<genre>" [--min 0.55] [--artist "<name>"] [--json]
@@ -836,6 +837,13 @@ async function main() {
       process.exitCode = 0;
       return;
     }
+    if (group === 'db' && sub === 'prune-out-of-scope') {
+      initDatabase();
+      const res = pruneOutOfScopeLibraryItems();
+      out({ ok: true, ...res }, asJson);
+      process.exitCode = 0;
+      return;
+    }
     if (group === 'db' && sub === 'rebuild-genre-matrix') {
       initDatabase();
       const lfmWeight =
@@ -979,7 +987,7 @@ async function main() {
     }
 
     console.error(
-      'Usage: npm run cli -- <--help | doctor | status | auth setup ... | client <login|logout|sync> | uac <users|roles|suspend|activate|approvals|approve|reject> | device <list|sync> | db <stats|scan|rebuild|update-popularity|deduplicate|rebuild-genre-matrix> | store queue | playlist egenius ... | reset-password <username> [--password <newpass>]> [--json]'
+      'Usage: npm run cli -- <--help | doctor | status | auth setup ... | client <login|logout|sync> | uac <users|roles|suspend|activate|approvals|approve|reject> | device <list|sync> | db <stats|scan|rebuild|update-popularity|deduplicate|prune-out-of-scope|rebuild-genre-matrix> | store queue | playlist egenius ... | reset-password <username> [--password <newpass>]> [--json]'
     );
     process.exitCode = 1;
   } catch (err) {

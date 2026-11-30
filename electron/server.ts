@@ -277,6 +277,11 @@ async function handleFileUploadRequest(
     filePaths.push(destPath);
   }
 
+  logger.info('IMPORT', `Staged ${filePaths.length} uploaded file(s) via HTTP upload endpoint`, {
+    stagingDir,
+    files: filePaths.map((p) => path.basename(p)),
+  });
+
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ ok: true, filePaths }));
 }

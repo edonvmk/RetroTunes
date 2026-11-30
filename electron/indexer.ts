@@ -15,7 +15,7 @@ import {
   TrackRow,
 } from './db';
 import { AppProfile, getSettings, isServerProfile } from './settings';
-import { logger } from './logger';
+import { logger, LogSubsystem } from './logger';
 import { rebuildGenreMatrix } from './egenius/genreMatrix';
 import {
   buildTrackMatchKey,
@@ -492,6 +492,35 @@ interface DiscoveredAlbumDir {
   folderCoverPath: string | null;
 }
 
+interface ScanRootConfig {
+  rootPath: string;
+  allowAudio: boolean;
+  allowVideo: boolean;
+}
+
+function normalizeRootComparisonPath(p: string): string {
+  const trimmed = (p || '').trim();
+  if (!trimmed) return '';
+  let normalized = path.resolve(trimmed).replace(/\\/g, '/');
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return /^[a-zA-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+function isPathWithinRoot(filePath: string, rootDir: string): boolean {
+  const normFile = normalizeRootComparisonPath(filePath);
+  const normRoot = normalizeRootComparisonPath(rootDir);
+  if (!normFile || !normRoot) return false;
+  if (normRoot === '/') return normFile.startsWith('/');
+  if (/^[a-z]:\/$/.test(normRoot)) return normFile.startsWith(normRoot);
+  return normFile === normRoot || normFile.startsWith(`${normRoot}/`);
+}
+
+function isPathWithinAnyRoot(filePath: string, roots: string[]): boolean {
+  return roots.some((r) => isPathWithinRoot(filePath, r));
+}
+
 /**
  * Multi-Phase Non-Blocking Directory Scanner:
  * Phase 1: Scan top-level Artist / Show directories
@@ -508,37 +537,50 @@ export async function runLibraryScan(
   totalAudioScanned: number;
   totalVideoScanned: number;
 }> {
+  const isCustomImport = Boolean(customPaths && customPaths.length > 0);
+  const scanLogSubsystem: LogSubsystem = isCustomImport ? 'IMPORT' : 'INDEXER';
+
   if (currentProgress.running) {
-    logger.warn('INDEXER', 'Library scan requested while another scan is already running.');
+    logger.warn(scanLogSubsystem, 'Library scan requested while another scan is already running.');
     return { audioAdded: 0, videoAdded: 0, totalAudioScanned: 0, totalVideoScanned: 0 };
   }
 
   cancelRequested = false;
   const start = Date.now();
   const settings = getSettings();
-  const roots = new Set<string>();
+  const scanRoots = new Map<string, ScanRootConfig>();
 
-  if (customPaths && customPaths.length > 0) {
+  const addScanRoot = (rawPath: string | undefined, allowAudio: boolean, allowVideo: boolean) => {
+    const trimmed = (rawPath || '').trim();
+    if (!trimmed || !fs.existsSync(trimmed)) return;
+    const key = normalizeRootComparisonPath(trimmed);
+    const existing = scanRoots.get(key);
+    if (existing) {
+      existing.allowAudio = existing.allowAudio || allowAudio;
+      existing.allowVideo = existing.allowVideo || allowVideo;
+    } else {
+      scanRoots.set(key, { rootPath: trimmed, allowAudio, allowVideo });
+    }
+  };
+
+  if (isCustomImport && customPaths) {
     for (const p of customPaths) {
-      if (p && fs.existsSync(p)) roots.add(p);
+      addScanRoot(p, true, true);
     }
   } else {
-    if (settings.musicRootPath && fs.existsSync(settings.musicRootPath)) {
-      roots.add(settings.musicRootPath);
-    }
-    if (settings.videoRootPath && fs.existsSync(settings.videoRootPath)) {
-      roots.add(settings.videoRootPath);
-    }
-    if (settings.tvRootPath && fs.existsSync(settings.tvRootPath)) {
-      roots.add(settings.tvRootPath);
-    }
-    if (settings.nfsSharePath && fs.existsSync(settings.nfsSharePath)) {
-      roots.add(settings.nfsSharePath);
+    addScanRoot(settings.musicRootPath, true, false);
+    addScanRoot(settings.videoRootPath, false, true);
+    addScanRoot(settings.tvRootPath, false, true);
+    // Only fall back to scanning the master NFS/SMB share root if no dedicated
+    // Music, Movies, or TV Shows root is configured/accessible. Otherwise scanning
+    // nfsSharePath (e.g. /media) pulls in unrelated sibling folders like /media/SLSKD.
+    if (scanRoots.size === 0) {
+      addScanRoot(settings.nfsSharePath, true, true);
     }
   }
 
-  if (roots.size === 0) {
-    logger.warn('INDEXER', 'No valid Music, Video, or Share directories exist to scan.');
+  if (scanRoots.size === 0) {
+    logger.warn(scanLogSubsystem, 'No valid Music, Video, or Share directories exist to scan.');
     return { audioAdded: 0, videoAdded: 0, totalAudioScanned: 0, totalVideoScanned: 0 };
   }
 
@@ -558,24 +600,40 @@ export async function runLibraryScan(
     true
   );
 
-  logger.info('INDEXER', 'Starting phased non-blocking media scan', {
-    roots: Array.from(roots),
-  });
+  logger.info(
+    scanLogSubsystem,
+    isCustomImport
+      ? 'Starting custom folder import scan'
+      : 'Starting phased non-blocking media scan',
+    {
+      roots: Array.from(scanRoots.values()).map((r) => ({
+        path: r.rootPath,
+        audio: r.allowAudio,
+        video: r.allowVideo,
+      })),
+    }
+  );
 
   try {
     // =========================================================================
     // PHASE 1: BUILD DIRECTORY OF ARTISTS / TOP-LEVEL FOLDERS
     // =========================================================================
-    const artistDirs: { rootPath: string; artistName: string; dirPath: string }[] = [];
+    const artistDirs: {
+      rootPath: string;
+      artistName: string;
+      dirPath: string;
+      allowAudio: boolean;
+      allowVideo: boolean;
+    }[] = [];
     const rootLevelAlbumDirs: DiscoveredAlbumDir[] = [];
 
-    for (const rootPath of roots) {
+    for (const { rootPath, allowAudio, allowVideo } of scanRoots.values()) {
       if (cancelRequested) break;
       let entries: fs.Dirent[] = [];
       try {
         entries = await fsp.readdir(rootPath, { withFileTypes: true });
       } catch (err) {
-        logger.warn('INDEXER', `Cannot read root directory: ${rootPath}`, { error: String(err) });
+        logger.warn(scanLogSubsystem, `Cannot read root directory: ${rootPath}`, { error: String(err) });
         continue;
       }
 
@@ -588,7 +646,7 @@ export async function runLibraryScan(
         if (entry.name.startsWith('.')) continue;
         const fullPath = path.join(rootPath, entry.name);
         if (entry.isDirectory()) {
-          artistDirs.push({ rootPath, artistName: entry.name, dirPath: fullPath });
+          artistDirs.push({ rootPath, artistName: entry.name, dirPath: fullPath, allowAudio, allowVideo });
           broadcastProgress({
             phase: 'artists',
             artistsFound: artistDirs.length,
@@ -597,8 +655,8 @@ export async function runLibraryScan(
         } else if (entry.isFile()) {
           const lower = entry.name.toLowerCase();
           const ext = path.extname(lower);
-          if (AUDIO_EXTENSIONS.has(ext)) rootAudio.push(fullPath);
-          else if (VIDEO_EXTENSIONS.has(ext)) rootVideo.push(fullPath);
+          if (allowAudio && AUDIO_EXTENSIONS.has(ext)) rootAudio.push(fullPath);
+          else if (allowVideo && VIDEO_EXTENSIONS.has(ext)) rootVideo.push(fullPath);
           else if (ext === '.lrc') rootLrc.add(fullPath);
           else if (COVER_FILENAMES.has(lower) && !rootCover) rootCover = fullPath;
         }
@@ -618,7 +676,7 @@ export async function runLibraryScan(
       await yieldToEventLoop();
     }
 
-    logger.info('INDEXER', `Phase 1 complete: discovered ${artistDirs.length} artist/show directories.`);
+    logger.info(scanLogSubsystem, `Phase 1 complete: discovered ${artistDirs.length} artist/show directories.`);
 
     // =========================================================================
     // PHASE 2 & 3: BUILD DIRECTORY OF ALBUMS & FAST-INDEX SONGS INCREMENTALLY
@@ -841,7 +899,9 @@ export async function runLibraryScan(
       rootPath: string,
       artistName: string,
       dirPath: string,
-      depth: number
+      depth: number,
+      allowAudio: boolean,
+      allowVideo: boolean
     ) => {
       if (cancelRequested || depth > 5) return;
       await yieldToEventLoop();
@@ -867,9 +927,9 @@ export async function runLibraryScan(
         } else if (entry.isFile()) {
           const lower = entry.name.toLowerCase();
           const ext = path.extname(lower);
-          if (AUDIO_EXTENSIONS.has(ext)) {
+          if (allowAudio && AUDIO_EXTENSIONS.has(ext)) {
             audioFiles.push(full);
-          } else if (VIDEO_EXTENSIONS.has(ext)) {
+          } else if (allowVideo && VIDEO_EXTENSIONS.has(ext)) {
             videoFiles.push(full);
           } else if (ext === '.lrc') {
             lrcFiles.add(full);
@@ -907,7 +967,7 @@ export async function runLibraryScan(
 
       for (const sub of subDirs) {
         if (cancelRequested) break;
-        await scanAlbumTree(rootPath, artistName, sub, depth + 1);
+        await scanAlbumTree(rootPath, artistName, sub, depth + 1, allowAudio, allowVideo);
       }
     };
 
@@ -918,7 +978,7 @@ export async function runLibraryScan(
       albumsFound = Math.max(albumsFound, checkpoint.albumsFound || 0);
       audioAdded = Math.max(audioAdded, checkpoint.audioAdded || 0);
       videoAdded = Math.max(videoAdded, checkpoint.videoAdded || 0);
-      logger.info('INDEXER', `Resuming interrupted library scan (${completedSet.size}/${artistDirs.length} directories already indexed).`);
+      logger.info(scanLogSubsystem, `Resuming interrupted library scan (${completedSet.size}/${artistDirs.length} directories already indexed).`);
     } else {
       writeIndexCheckpoint({
         inProgress: true,
@@ -944,7 +1004,7 @@ export async function runLibraryScan(
         total: artistDirs.length,
         currentFile: `Scanning ${item.artistName}...`,
       });
-      await scanAlbumTree(item.rootPath, item.artistName, item.dirPath, 1);
+      await scanAlbumTree(item.rootPath, item.artistName, item.dirPath, 1, item.allowAudio, item.allowVideo);
       completedSet.add(item.dirPath);
       completedList.push(item.dirPath);
       if (completedList.length % 5 === 0 || i === artistDirs.length - 1) {
@@ -982,8 +1042,8 @@ export async function runLibraryScan(
     broadcastBatchCommitted();
 
     logger.info(
-      'INDEXER',
-      `Phased directory scan finished in ${Date.now() - start}ms: ${ artistDirs.length } artists, ${albumsFound} albums, ${audioAdded} songs, ${videoAdded} videos.`,
+      scanLogSubsystem,
+      `${isCustomImport ? 'Custom folder import' : 'Phased directory scan'} finished in ${Date.now() - start}ms: ${artistDirs.length} artists, ${albumsFound} albums, ${audioAdded} songs, ${videoAdded} videos.`,
       { artists: artistDirs.length, albumsFound, audioAdded, videoAdded },
       Date.now() - start
     );
@@ -1018,7 +1078,12 @@ export async function runLibraryScan(
       },
       true
     );
-    logger.error('INDEXER', 'Phased library scan error', err, Date.now() - start);
+    logger.error(
+      scanLogSubsystem,
+      isCustomImport ? 'Custom folder import error' : 'Phased library scan error',
+      err,
+      Date.now() - start
+    );
     throw err;
   }
 }
@@ -2393,6 +2458,181 @@ export function deduplicateLibraryTracks(): DeduplicateResult {
   const totalAfter = (db.prepare('SELECT COUNT(*) as c FROM tracks').get() as { c: number }).c;
   logger.info('INDEXER', `Library deduplication complete: merged ${groupsMerged} groups, removed ${rowsRemoved} duplicate rows (${totalBefore} -> ${totalAfter}).`);
   return { totalBefore, groupsMerged, rowsRemoved, totalAfter };
+}
+
+export interface PruneOutOfScopeResult {
+  tracksRemoved: number;
+  tracksRehomed: number;
+  alternatesCleaned: number;
+  videosRemoved: number;
+  audioRoots: string[];
+  videoRoots: string[];
+  skippedTracksReason?: string;
+  skippedVideosReason?: string;
+}
+
+/**
+ * Removes indexed tracks and videos whose file paths fall outside the currently
+ * configured library root folders (for example, sibling directories like /media/SLSKD
+ * that were previously scanned via nfsSharePath).
+ * If an out-of-scope track has an in-scope alternate source path, it is safely rehomed
+ * instead of deleted.
+ */
+export function pruneOutOfScopeLibraryItems(): PruneOutOfScopeResult {
+  const start = Date.now();
+  const settings = getSettings();
+
+  const audioRoots: string[] = [];
+  if (settings.musicRootPath?.trim()) {
+    audioRoots.push(settings.musicRootPath.trim());
+  } else if (settings.nfsSharePath?.trim()) {
+    audioRoots.push(settings.nfsSharePath.trim());
+  }
+
+  const videoRoots: string[] = Array.from(
+    new Set(
+      [settings.videoRootPath, settings.tvRootPath, settings.musicVideosRootPath]
+        .map((p) => (p || '').trim())
+        .filter((p) => p.length > 0)
+    )
+  );
+  if (videoRoots.length === 0 && settings.nfsSharePath?.trim()) {
+    videoRoots.push(settings.nfsSharePath.trim());
+  }
+
+  let tracksRemoved = 0;
+  let tracksRehomed = 0;
+  let alternatesCleaned = 0;
+  let videosRemoved = 0;
+  let skippedTracksReason: string | undefined;
+  let skippedVideosReason: string | undefined;
+
+  if (audioRoots.length === 0) {
+    skippedTracksReason = 'No Music Library Root or Master Share Root is configured.';
+  } else {
+    const coreDb = getCoreDb();
+    const rows = coreDb
+      .prepare('SELECT id, remote_nfs_path, alternate_paths, format, bitrate, file_size FROM tracks')
+      .all() as {
+      id: number;
+      remote_nfs_path: string;
+      alternate_paths: string | null;
+      format: string;
+      bitrate: number;
+      file_size: number;
+    }[];
+
+    const claimedPaths = new Set<string>(rows.map((r) => normalizeRootComparisonPath(r.remote_nfs_path)));
+    const updateAltsStmt = coreDb.prepare('UPDATE tracks SET alternate_paths = ? WHERE id = ?');
+    const rehomeTrackStmt = coreDb.prepare(
+      'UPDATE tracks SET remote_nfs_path = ?, alternate_paths = ?, format = ?, bitrate = ?, file_size = ? WHERE id = ?'
+    );
+    const deletePlaylistTracksStmt = coreDb.prepare('DELETE FROM playlist_tracks WHERE track_id = ?');
+    const deleteExclusionsStmt = coreDb.prepare('DELETE FROM smart_playlist_exclusions WHERE track_id = ?');
+    const deleteDevicePlaysStmt = coreDb.prepare('DELETE FROM device_play_state WHERE track_id = ?');
+    const deleteTrackStmt = coreDb.prepare('DELETE FROM tracks WHERE id = ?');
+
+    const runTrackPrune = coreDb.transaction(() => {
+      for (const row of rows) {
+        const alts = parseAlternateSources(row.alternate_paths);
+        const inScopeAlts = alts.filter((a) => isPathWithinAnyRoot(a.path, audioRoots));
+
+        if (isPathWithinAnyRoot(row.remote_nfs_path, audioRoots)) {
+          if (inScopeAlts.length !== alts.length) {
+            updateAltsStmt.run(serializeAlternateSources(inScopeAlts, row.remote_nfs_path), row.id);
+            alternatesCleaned++;
+          }
+          continue;
+        }
+
+        const sortedCandidates = inScopeAlts.slice().sort((a, b) => {
+          const sa = scoreAudioQuality(a.format || '', a.bitrate || 0, a.file_size || 0);
+          const sb = scoreAudioQuality(b.format || '', b.bitrate || 0, b.file_size || 0);
+          return sb - sa;
+        });
+        const best = sortedCandidates.find(
+          (cand) => !claimedPaths.has(normalizeRootComparisonPath(cand.path))
+        );
+
+        if (best) {
+          claimedPaths.delete(normalizeRootComparisonPath(row.remote_nfs_path));
+          claimedPaths.add(normalizeRootComparisonPath(best.path));
+          const remaining = serializeAlternateSources(
+            inScopeAlts.filter((a) => a.path !== best.path),
+            best.path
+          );
+          rehomeTrackStmt.run(
+            best.path,
+            remaining,
+            best.format || row.format,
+            best.bitrate ?? row.bitrate,
+            best.file_size ?? row.file_size,
+            row.id
+          );
+          tracksRehomed++;
+        } else {
+          claimedPaths.delete(normalizeRootComparisonPath(row.remote_nfs_path));
+          deletePlaylistTracksStmt.run(row.id);
+          deleteExclusionsStmt.run(row.id);
+          deleteDevicePlaysStmt.run(row.id);
+          deleteTrackStmt.run(row.id);
+          tracksRemoved++;
+        }
+      }
+    });
+
+    runTrackPrune();
+  }
+
+  if (videoRoots.length === 0) {
+    skippedVideosReason = 'No Movies, TV Shows, Music Videos, or Master Share Root is configured.';
+  } else {
+    const videoDb = getVideoDb();
+    const videos = videoDb
+      .prepare('SELECT id, remote_nfs_path FROM videos')
+      .all() as { id: number; remote_nfs_path: string }[];
+    const deletePlaylistVideosStmt = videoDb.prepare('DELETE FROM playlist_videos WHERE video_id = ?');
+    const deleteVideoStmt = videoDb.prepare('DELETE FROM videos WHERE id = ?');
+
+    const runVideoPrune = videoDb.transaction(() => {
+      for (const v of videos) {
+        if (!isPathWithinAnyRoot(v.remote_nfs_path, videoRoots)) {
+          deletePlaylistVideosStmt.run(v.id);
+          deleteVideoStmt.run(v.id);
+          videosRemoved++;
+        }
+      }
+    });
+
+    runVideoPrune();
+  }
+
+  if (tracksRemoved > 0) {
+    recalculateArtistPopularityScores();
+  }
+  if (tracksRemoved > 0 || tracksRehomed > 0 || alternatesCleaned > 0 || videosRemoved > 0) {
+    broadcastBatchCommitted();
+  }
+
+  const result: PruneOutOfScopeResult = {
+    tracksRemoved,
+    tracksRehomed,
+    alternatesCleaned,
+    videosRemoved,
+    audioRoots,
+    videoRoots,
+    ...(skippedTracksReason ? { skippedTracksReason } : {}),
+    ...(skippedVideosReason ? { skippedVideosReason } : {}),
+  };
+
+  logger.info(
+    'INDEXER',
+    `Pruned out-of-scope library items: removed ${tracksRemoved} tracks, rehomed ${tracksRehomed} tracks, cleaned ${alternatesCleaned} alternate lists, removed ${videosRemoved} videos.`,
+    result,
+    Date.now() - start
+  );
+
+  return result;
 }
 
 const activeFsWatchers: fs.FSWatcher[] = [];

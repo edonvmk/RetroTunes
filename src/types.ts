@@ -700,6 +700,7 @@ export type LogSubsystem =
   | 'SYSTEM'
   | 'DB'
   | 'INDEXER'
+  | 'IMPORT'
   | 'CACHE'
   | 'TRANSCODE'
   | 'DEVICE_SYNC'

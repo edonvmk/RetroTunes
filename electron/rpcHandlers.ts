@@ -70,6 +70,7 @@ import {
   syncListenBrainzPopularity,
   cleanAndHydrateAllLibraryTitles,
   deduplicateLibraryTracks,
+  pruneOutOfScopeLibraryItems,
   syncPlexAndAudiobookshelfProgress,
   updateVideoPlaybackProgress,
   updateAudiobookPlaybackProgress,
@@ -165,6 +166,7 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'indexer:recalculateMedians': { key: 'rescanLibrary', min: 1 },
   'indexer:cleanAllTitles': { key: 'rescanLibrary', min: 1 },
   'indexer:deduplicate': { key: 'rescanLibrary', min: 1 },
+  'indexer:pruneOutOfScope': { key: 'rescanLibrary', min: 1 },
   'indexer:scanExtended': { key: 'rescanLibrary', min: 1 },
   'logs:get': { key: 'viewServerLogs', min: 1 },
   'logs:clear': { key: 'viewServerLogs', min: 1 },
@@ -517,6 +519,7 @@ export function registerCoreRpcHandlers(
     cleanAndHydrateAllLibraryTitles(triggerTagSweep)
   );
   registerChannel('indexer:deduplicate', () => deduplicateLibraryTracks());
+  registerChannel('indexer:pruneOutOfScope', () => pruneOutOfScopeLibraryItems());
 
   // --- Local Pre-Cache & 360p Video Transcoder ---
   registerChannel('cache:stats', () => getCacheStats());

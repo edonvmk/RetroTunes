@@ -110,6 +110,8 @@ export interface AudiobookRow {
   author: string;
   narrator: string | null;
   duration: number;
+  current_time_sec?: number;
+  is_finished?: number;
   resume_position_ms: number;
   chapters_json: string | null;
   format: string;
@@ -173,6 +175,9 @@ export interface PlaylistRow {
   egenius_seed_track_id?: number | null;
   egenius_mode?: 'hits' | 'balanced' | 'deep' | null;
   egenius_scene_threshold?: number | null;
+  remote_playlist_id?: number | null;
+  owner_user_id?: number | null;
+  is_shared?: number;
   created_at: string;
 }
 
@@ -731,6 +736,12 @@ export function initDatabase(customPath?: string): Database.Database {
     if (!pCols.some((c) => c.name === 'is_shared')) {
       coreDb.exec('ALTER TABLE playlists ADD COLUMN is_shared INTEGER DEFAULT 0');
     }
+    if (!pCols.some((c) => c.name === 'remote_playlist_id')) {
+      coreDb.exec('ALTER TABLE playlists ADD COLUMN remote_playlist_id INTEGER');
+    }
+    coreDb.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_playlists_remote_id ON playlists(remote_playlist_id) WHERE remote_playlist_id IS NOT NULL;'
+    );
     const ptCols = coreDb.prepare("PRAGMA table_info('playlist_tracks')").all() as { name: string }[];
     if (ptCols.length > 0 && !ptCols.some((c) => c.name === 'id')) {
       coreDb.exec(`
@@ -763,7 +774,7 @@ export function initDatabase(customPath?: string): Database.Database {
     // ignore
   }
 
-  // Delta sync revision triggers in core.sqlite
+  // Delta sync revision triggers in core.sqlite (suppressed during client remote mirror import)
   const bumpRevSql = `
     INSERT INTO settings (key, value, updated_at)
     VALUES ('library_revision', '1', datetime('now'))
@@ -771,8 +782,13 @@ export function initDatabase(customPath?: string): Database.Database {
       value = CAST(COALESCE(CAST(settings.value AS INTEGER), 0) + 1 AS TEXT),
       updated_at = datetime('now');
   `;
+  const notRemoteImportGuard =
+    "COALESCE((SELECT value FROM settings WHERE key = 'sync_applying_remote'), '0') != '1'";
   coreDb.exec(`
-    CREATE TRIGGER IF NOT EXISTS tracks_sync_ai AFTER INSERT ON tracks BEGIN
+    DROP TRIGGER IF EXISTS tracks_sync_ai;
+    CREATE TRIGGER tracks_sync_ai AFTER INSERT ON tracks
+    WHEN ${notRemoteImportGuard}
+    BEGIN
       ${bumpRevSql}
       UPDATE tracks
       SET sync_rev = (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'library_revision')
@@ -780,7 +796,8 @@ export function initDatabase(customPath?: string): Database.Database {
       DELETE FROM sync_tombstones WHERE track_uid = new.track_uid AND new.track_uid IS NOT NULL;
     END;
 
-    CREATE TRIGGER IF NOT EXISTS tracks_sync_au AFTER UPDATE OF
+    DROP TRIGGER IF EXISTS tracks_sync_au;
+    CREATE TRIGGER tracks_sync_au AFTER UPDATE OF
       remote_nfs_path, alternate_paths, local_cache_path, keep_cached,
       title, artist, album, genre, year, track_num, disc_num, duration,
       bitrate, file_size, format, cover_art_path, lrc_path,
@@ -790,15 +807,18 @@ export function initDatabase(customPath?: string): Database.Database {
       artist_rarity_multiplier, discovery_score,
       local_star_rating, is_loved, play_count, last_played,
       exclude_from_smart_playlists, track_uid
-    ON tracks BEGIN
+    ON tracks
+    WHEN ${notRemoteImportGuard}
+    BEGIN
       ${bumpRevSql}
       UPDATE tracks
       SET sync_rev = (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'library_revision')
       WHERE id = new.id;
     END;
 
-    CREATE TRIGGER IF NOT EXISTS tracks_tombstone_ad AFTER DELETE ON tracks
-    WHEN old.track_uid IS NOT NULL AND old.track_uid != ''
+    DROP TRIGGER IF EXISTS tracks_tombstone_ad;
+    CREATE TRIGGER tracks_tombstone_ad AFTER DELETE ON tracks
+    WHEN ${notRemoteImportGuard} AND old.track_uid IS NOT NULL AND old.track_uid != ''
     BEGIN
       ${bumpRevSql}
       INSERT INTO sync_tombstones (track_uid, deleted_rev, deleted_at)
@@ -812,15 +832,24 @@ export function initDatabase(customPath?: string): Database.Database {
         deleted_at = excluded.deleted_at;
     END;
 
-    CREATE TRIGGER IF NOT EXISTS playlists_rev_ai AFTER INSERT ON playlists BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS playlists_rev_au AFTER UPDATE ON playlists BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS playlists_rev_ad AFTER DELETE ON playlists BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS playlist_tracks_rev_ai AFTER INSERT ON playlist_tracks BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS playlist_tracks_rev_au AFTER UPDATE ON playlist_tracks BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS playlist_tracks_rev_ad AFTER DELETE ON playlist_tracks BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS subgenre_matrix_rev_ai AFTER INSERT ON subgenre_affinity_matrix BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS subgenre_matrix_rev_au AFTER UPDATE ON subgenre_affinity_matrix BEGIN ${bumpRevSql} END;
-    CREATE TRIGGER IF NOT EXISTS subgenre_matrix_rev_ad AFTER DELETE ON subgenre_affinity_matrix BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS playlists_rev_ai;
+    CREATE TRIGGER playlists_rev_ai AFTER INSERT ON playlists WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS playlists_rev_au;
+    CREATE TRIGGER playlists_rev_au AFTER UPDATE ON playlists WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS playlists_rev_ad;
+    CREATE TRIGGER playlists_rev_ad AFTER DELETE ON playlists WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS playlist_tracks_rev_ai;
+    CREATE TRIGGER playlist_tracks_rev_ai AFTER INSERT ON playlist_tracks WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS playlist_tracks_rev_au;
+    CREATE TRIGGER playlist_tracks_rev_au AFTER UPDATE ON playlist_tracks WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS playlist_tracks_rev_ad;
+    CREATE TRIGGER playlist_tracks_rev_ad AFTER DELETE ON playlist_tracks WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS subgenre_matrix_rev_ai;
+    CREATE TRIGGER subgenre_matrix_rev_ai AFTER INSERT ON subgenre_affinity_matrix WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS subgenre_matrix_rev_au;
+    CREATE TRIGGER subgenre_matrix_rev_au AFTER UPDATE ON subgenre_affinity_matrix WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
+    DROP TRIGGER IF EXISTS subgenre_matrix_rev_ad;
+    CREATE TRIGGER subgenre_matrix_rev_ad AFTER DELETE ON subgenre_affinity_matrix WHEN ${notRemoteImportGuard} BEGIN ${bumpRevSql} END;
   `);
 
   // Migrate legacy Smart Playlist rules from old 0.35x-5x Rel. Score scale to 0-100
@@ -1451,18 +1480,97 @@ export function backfillTrackUids(): number {
   return updated;
 }
 
+export interface DeltaSyncPlaylistSnapshot {
+  id: number;
+  name: string;
+  is_smart: number;
+  media_type?: 'music' | 'video' | 'mixed';
+  smart_rules_json: string | null;
+  track_limit: number | null;
+  limit_type: string;
+  limit_value: number | null;
+  selection_method: string;
+  keep_cached: number;
+  is_shared?: number;
+  ai_prompt?: string | null;
+  ai_mode?: 'standard' | 'smart' | null;
+  egenius_mode?: 'hits' | 'balanced' | 'deep' | null;
+  egenius_scene_threshold?: number | null;
+  last_regenerated_at?: string | null;
+  track_uids: string[];
+}
+
+export interface DeltaSyncTvEpisodeSnapshot {
+  show_name: string;
+  season: number;
+  episode: number;
+  title: string;
+  tvdb_id: string | null;
+  air_date: string | null;
+  video_remote_nfs_path: string;
+}
+
+export interface DeltaSyncAuxiliaryPayload {
+  playlists: DeltaSyncPlaylistSnapshot[];
+  subgenre_matrix: {
+    genre_x: string;
+    genre_y: string;
+    similarity: number;
+    is_user_locked: number;
+    updated_at: number;
+  }[];
+  videos: VideoRow[];
+  tv_episodes: DeltaSyncTvEpisodeSnapshot[];
+  books: BookRow[];
+  audiobooks: AudiobookRow[];
+  photos: PhotoRow[];
+}
+
+export function getOrCreateServerDbInstanceId(): string {
+  const db = getCoreDb();
+  const row = db
+    .prepare("SELECT value FROM settings WHERE key = 'server_db_instance_id'")
+    .get() as { value: string } | undefined;
+  const existing = row?.value?.trim();
+  if (existing) return existing;
+  const created = crypto.randomBytes(8).toString('hex');
+  db.prepare(
+    `INSERT INTO settings (key, value, updated_at)
+     VALUES ('server_db_instance_id', ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  ).run(created);
+  return created;
+}
+
 export function getDeltaSyncBatch(
   sinceRev = 0,
-  limit = 2000
+  limit = 2000,
+  options?: { includeAuxiliary?: boolean; caller?: CallerContext | null }
 ): {
   current_rev: number;
+  server_db_id: string;
+  total_tracks: number;
   upserted: TrackRow[];
   deleted_uids: string[];
   has_more: boolean;
+  auxiliary?: DeltaSyncAuxiliaryPayload;
 } {
   const db = getCoreDb();
-  const current_rev = getLibraryRevision();
   const safeSince = Math.max(0, Math.floor(sinceRev));
+  if (safeSince === 0) {
+    const needsUidBackfill = db
+      .prepare("SELECT 1 FROM tracks WHERE track_uid IS NULL OR track_uid = '' OR COALESCE(sync_rev, 0) = 0 LIMIT 1")
+      .get();
+    if (needsUidBackfill) {
+      backfillTrackUids();
+    }
+  }
+  const current_rev = getLibraryRevision();
+  const server_db_id = getOrCreateServerDbInstanceId();
+  const totalRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM tracks WHERE track_uid IS NOT NULL AND track_uid != ''")
+    .get() as { cnt: number };
+  const total_tracks = totalRow?.cnt || 0;
   const safeLimit = Math.max(1, Math.min(5000, Math.floor(limit)));
   const rows = db
     .prepare(
@@ -1474,11 +1582,106 @@ export function getDeltaSyncBatch(
   const deletedRows = db
     .prepare('SELECT track_uid FROM sync_tombstones WHERE deleted_rev > ? ORDER BY deleted_rev ASC')
     .all(safeSince) as { track_uid: string }[];
+
+  let auxiliary: DeltaSyncAuxiliaryPayload | undefined;
+  if (!has_more && options?.includeAuxiliary) {
+    const activeCaller = options.caller ?? getCallerContext();
+    const canSeeAllPlaylists = activeCaller.isSuperAdmin || activeCaller.userId === null;
+    const plRows = (
+      canSeeAllPlaylists
+        ? db.prepare('SELECT * FROM playlists ORDER BY is_smart DESC, id ASC').all()
+        : db
+            .prepare(
+              'SELECT * FROM playlists WHERE owner_user_id IS NULL OR owner_user_id = ? OR COALESCE(is_shared, 0) = 1 ORDER BY is_smart DESC, id ASC'
+            )
+            .all(activeCaller.userId)
+    ) as PlaylistRow[];
+    const plTrackStmt = db.prepare(
+      `SELECT t.track_uid
+       FROM playlist_tracks pt
+       JOIN tracks t ON t.id = pt.track_id
+       WHERE pt.playlist_id = ? AND t.track_uid IS NOT NULL AND t.track_uid != ''
+       ORDER BY pt.position ASC, pt.id ASC`
+    );
+    const playlists: DeltaSyncPlaylistSnapshot[] = plRows.map((pl) => ({
+      id: pl.id,
+      name: pl.name,
+      is_smart: pl.is_smart,
+      media_type: pl.media_type,
+      smart_rules_json: pl.smart_rules_json,
+      track_limit: pl.track_limit,
+      limit_type: pl.limit_type,
+      limit_value: pl.limit_value,
+      selection_method: pl.selection_method,
+      keep_cached: pl.keep_cached,
+      is_shared: pl.is_shared,
+      ai_prompt: pl.ai_prompt,
+      ai_mode: pl.ai_mode,
+      egenius_mode: pl.egenius_mode,
+      egenius_scene_threshold: pl.egenius_scene_threshold,
+      last_regenerated_at: pl.last_regenerated_at,
+      track_uids: (plTrackStmt.all(pl.id) as { track_uid: string }[]).map((r) => r.track_uid),
+    }));
+
+    const subgenre_matrix = db
+      .prepare('SELECT genre_x, genre_y, similarity, is_user_locked, updated_at FROM subgenre_affinity_matrix')
+      .all() as DeltaSyncAuxiliaryPayload['subgenre_matrix'];
+
+    const videoDb = getVideoDb();
+    const allVideos = videoDb.prepare('SELECT * FROM videos ORDER BY id ASC').all() as VideoRow[];
+    const videos = activeCaller.isSuperAdmin
+      ? allVideos
+      : allVideos.filter((v) => {
+          if (v.type === 'movie') return activeCaller.permissions.libMovies >= 1;
+          if (v.type === 'tv') return activeCaller.permissions.libTvShows >= 1;
+          return activeCaller.permissions.libMusicVideos >= 1;
+        });
+
+    const allowTv = activeCaller.isSuperAdmin || activeCaller.permissions.libTvShows >= 1;
+    const tv_episodes = allowTv
+      ? (videoDb
+          .prepare(
+            `SELECT te.show_name, te.season, te.episode, te.title, te.tvdb_id, te.air_date,
+                    v.remote_nfs_path AS video_remote_nfs_path
+             FROM tv_episodes te
+             JOIN videos v ON v.id = te.video_id
+             ORDER BY te.id ASC`
+          )
+          .all() as DeltaSyncTvEpisodeSnapshot[])
+      : [];
+
+    const books =
+      activeCaller.isSuperAdmin || activeCaller.permissions.libBooks >= 1
+        ? (videoDb.prepare('SELECT * FROM books ORDER BY id ASC').all() as BookRow[])
+        : [];
+    const audiobooks =
+      activeCaller.isSuperAdmin || activeCaller.permissions.libAudiobooks >= 1
+        ? (videoDb.prepare('SELECT * FROM audiobooks ORDER BY id ASC').all() as AudiobookRow[])
+        : [];
+    const photos =
+      activeCaller.isSuperAdmin || activeCaller.permissions.libPhotos >= 1
+        ? (videoDb.prepare('SELECT * FROM photos ORDER BY id ASC').all() as PhotoRow[])
+        : [];
+
+    auxiliary = {
+      playlists,
+      subgenre_matrix,
+      videos,
+      tv_episodes,
+      books,
+      audiobooks,
+      photos,
+    };
+  }
+
   return {
     current_rev,
+    server_db_id,
+    total_tracks,
     upserted,
     deleted_uids: deletedRows.map((r) => r.track_uid),
     has_more,
+    ...(auxiliary ? { auxiliary } : {}),
   };
 }
 
@@ -1983,7 +2186,7 @@ export function getDatabaseDiagnostics() {
   };
 }
 
-export function rebuildMediaDatabase(): { ok: boolean } {
+export function rebuildMediaDatabase(options?: { skipCheckpoint?: boolean }): { ok: boolean } {
   const coreDb = getCoreDb();
   const videoDb = getVideoDb();
   const cacheDb = getCacheDb();
@@ -1991,24 +2194,28 @@ export function rebuildMediaDatabase(): { ok: boolean } {
   const coreTx = coreDb.transaction(() => {
     coreDb.exec(`
       DELETE FROM playlist_tracks;
+      DELETE FROM playlists WHERE remote_playlist_id IS NOT NULL;
       DELETE FROM tracks;
       DELETE FROM artist_genre_weights;
       DELETE FROM subgenre_affinity_matrix;
+      DELETE FROM settings WHERE key IN ('remote_sync_rev', 'remote_sync_server_url', 'remote_sync_db_id', 'server_db_instance_id', 'indexer_scan_checkpoint');
       INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
     `);
-    const checkpoint = JSON.stringify({
-      inProgress: true,
-      isRebuild: true,
-      completedDirs: [],
-      totalDirs: 0,
-      audioAdded: 0,
-      videoAdded: 0,
-      albumsFound: 0,
-      updatedAt: Date.now(),
-    });
-    coreDb.prepare(
-      "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('indexer_scan_checkpoint', ?, datetime('now'))"
-    ).run(checkpoint);
+    if (!options?.skipCheckpoint) {
+      const checkpoint = JSON.stringify({
+        inProgress: true,
+        isRebuild: true,
+        completedDirs: [],
+        totalDirs: 0,
+        audioAdded: 0,
+        videoAdded: 0,
+        albumsFound: 0,
+        updatedAt: Date.now(),
+      });
+      coreDb.prepare(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('indexer_scan_checkpoint', ?, datetime('now'))"
+      ).run(checkpoint);
+    }
   });
   coreTx();
 

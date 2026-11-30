@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   FolderOpen,
   HardDrive,
@@ -28,9 +28,12 @@ import {
   ServerSidebarVisibility,
 } from '../types';
 import {
+  getConfiguredRemoteServerUrl,
+  getStoredAuthToken,
   invokeRpc,
   loginWithPin,
   logoutServerSession,
+  normalizeServerUrl,
   probeRemoteServerAuth,
   resetSharedEventSource,
   setConfiguredRemoteServerUrl,
@@ -59,6 +62,8 @@ interface PreferencesModalProps {
   onOpenUac?: () => void;
   onProfileUpdated?: () => void;
   onSignedOut?: () => void;
+  onRequestSignIn?: (serverUrl?: string, authInfo?: RemoteAuthInfo | null) => void;
+  onRequestServerSetup?: (serverUrl?: string) => void;
   initialTab?: 'paths' | 'shares' | 'devices' | 'cache' | 'auth' | 'apis' | 'genreMap' | 'actions' | 'about';
 }
 
@@ -82,6 +87,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   onOpenUac,
   onProfileUpdated,
   onSignedOut,
+  onRequestSignIn,
+  onRequestServerSetup,
   initialTab,
 }) => {
   const [tab, setTab] = useState<'paths' | 'shares' | 'devices' | 'cache' | 'auth' | 'apis' | 'genreMap' | 'actions' | 'about'>(initialTab || 'paths');
@@ -148,6 +155,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   }>({ loading: false, info: null, error: null });
   const [remotePinInput, setRemotePinInput] = React.useState('');
   const [remotePinStatus, setRemotePinStatus] = React.useState<string | null>(null);
+  const [remoteSyncBusy, setRemoteSyncBusy] = React.useState(false);
 
   const [profileDisplayName, setProfileDisplayName] = useState(callerMe?.user?.displayName || '');
   const [profileEmail, setProfileEmail] = useState(callerMe?.user?.email || '');
@@ -339,8 +347,18 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     }));
   };
 
+  const sanitizeFormForSave = (raw: AppSettings): Partial<AppSettings> => {
+    const payload: Partial<AppSettings> = {
+      ...raw,
+      dockerServerUrl: normalizeServerUrl(raw.dockerServerUrl),
+    };
+    // Keep persisted remoteServerToken intact; only explicit auth RPCs mutate it.
+    delete payload.remoteServerToken;
+    return payload;
+  };
+
   const handleProbeRemoteServer = async (urlOverride?: string) => {
-    const targetUrl = (urlOverride ?? form.dockerServerUrl ?? '').trim().replace(/\/+$/, '');
+    const targetUrl = normalizeServerUrl(urlOverride ?? form.dockerServerUrl);
     if (!targetUrl) {
       setRemoteProbe({ loading: false, info: null, error: 'Enter a server URL first.' });
       return;
@@ -348,22 +366,13 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     setRemoteProbe({ loading: true, info: null, error: null });
     setRemotePinStatus(null);
     try {
-      let info: RemoteAuthInfo;
-      if (window.rtunesElectron?.invoke) {
-        const res = await invokeRpc<{ ok: boolean; info?: RemoteAuthInfo; error?: string }>(
-          'auth:probeRemoteServer',
-          targetUrl
-        );
-        if (!res.ok || !res.info) {
-          throw new Error(res.error || 'Server probe failed');
-        }
-        info = res.info;
-      } else {
-        info = await probeRemoteServerAuth(targetUrl);
-      }
+      const info = await probeRemoteServerAuth(targetUrl);
+      setConfiguredRemoteServerUrl(targetUrl);
+      resetSharedEventSource();
       setRemoteProbe({ loading: false, info, error: null });
       setForm((prev) => ({
         ...prev,
+        dockerServerUrl: targetUrl,
         authMode: info.authMode || 'standalone',
         authentikIssuerUrl: info.authentikIssuerUrl || prev.authentikIssuerUrl,
         authentikClientId: info.authentikClientId || prev.authentikClientId,
@@ -376,6 +385,38 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         info: null,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  };
+
+  const handleTriggerRemoteSync = async (forceFull = false) => {
+    const targetUrl = normalizeServerUrl(form.dockerServerUrl) || getConfiguredRemoteServerUrl();
+    if (!targetUrl) {
+      setStatusBanner('Enter a remote server URL first.');
+      return;
+    }
+    setRemoteSyncBusy(true);
+    setStatusBanner(forceFull ? 'Running full remote mirror reconciliation...' : 'Syncing library delta from remote server...');
+    try {
+      setConfiguredRemoteServerUrl(targetUrl);
+      const res = await invokeRpc<{
+        ok?: boolean;
+        skipped?: boolean;
+        previousRev?: number;
+        currentRev?: number;
+        upsertedCount?: number;
+        deletedCount?: number;
+      }>('sync:remoteDelta', targetUrl, undefined, forceFull);
+      if (res?.skipped) {
+        setStatusBanner('Remote sync skipped: no valid server URL configured.');
+      } else {
+        setStatusBanner(
+          `Synced rev ${res?.previousRev ?? 0} -> ${res?.currentRev ?? 0} (${res?.upsertedCount ?? 0} upserted, ${res?.deletedCount ?? 0} deleted).`
+        );
+      }
+    } catch (err) {
+      setStatusBanner(`Remote sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRemoteSyncBusy(false);
     }
   };
 
@@ -427,14 +468,15 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const handleSave = async () => {
     setSaving(true);
     try {
-      const updated = await invokeRpc<AppSettings>('settings:save', form);
+      const updated = await invokeRpc<AppSettings>('settings:save', sanitizeFormForSave(form));
       setForm({ ...updated, localPinPlaintext: '' });
+      const normalizedSavedUrl = normalizeServerUrl(updated.dockerServerUrl);
       if (
         (updated.appMode === 'client' || updated.appMode === 'headless-client') &&
         updated.clientSource === 'remote' &&
-        updated.dockerServerUrl
+        normalizedSavedUrl
       ) {
-        setConfiguredRemoteServerUrl(updated.dockerServerUrl);
+        setConfiguredRemoteServerUrl(normalizedSavedUrl);
       } else {
         setConfiguredRemoteServerUrl(null);
       }
@@ -659,7 +701,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                           className="aqua-btn primary"
                           onClick={async () => {
                             try {
-                              await invokeRpc('settings:save', form);
+                              await invokeRpc('settings:save', sanitizeFormForSave(form));
                               const res = await invokeRpc<{ ok: boolean; url: string }>('system:openWebUi');
                               setStatusBanner(
                                 res.ok
@@ -697,7 +739,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                         <input
                           className="aqua-input"
                           style={{ flex: 1 }}
-                          placeholder="http://192.168.1.10:3000 or https://rtunes.yourdomain.com"
+                          placeholder="http://192.168.1.20:8000 or https://rtunes.yourdomain.com"
                           value={form.dockerServerUrl || ''}
                           onChange={(e) => updateField('dockerServerUrl', e.target.value)}
                         />
@@ -708,6 +750,24 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                           onClick={() => void handleProbeRemoteServer()}
                         >
                           {remoteProbe.loading ? 'Detecting...' : 'Detect Server'}
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="aqua-btn"
+                          disabled={remoteSyncBusy}
+                          onClick={() => void handleTriggerRemoteSync(false)}
+                        >
+                          {remoteSyncBusy ? 'Syncing...' : 'Sync Library Now'}
+                        </button>
+                        <button
+                          type="button"
+                          className="aqua-btn"
+                          disabled={remoteSyncBusy}
+                          onClick={() => void handleTriggerRemoteSync(true)}
+                        >
+                          Force Full Re-Sync
                         </button>
                       </div>
                     </div>
@@ -732,14 +792,68 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       >
                         <div style={{ fontSize: 11.5, fontWeight: 700, color: '#0f172a' }}>
                           Detected: {remoteProbe.info.serverName} ({remoteProbe.info.appMode}) •{' '}
-                          {!remoteProbe.info.authGateEnabled || remoteProbe.info.authMode === 'standalone'
+                          {remoteProbe.info.needsSetup
+                            ? 'Needs Initial Master Account Setup'
+                            : !remoteProbe.info.authGateEnabled || remoteProbe.info.authMode === 'standalone'
                             ? 'Direct Server (Open Access)'
+                            : remoteProbe.info.authMode === 'local-accounts'
+                            ? 'Multi-User Account Sign-In'
                             : remoteProbe.info.authMode === 'local-pin'
                             ? 'PIN Unlock Required'
                             : remoteProbe.info.authMode === 'authentik'
                             ? 'Authentik SSO Mode'
                             : 'Reverse Proxy Header Auth'}
                         </div>
+
+                        {remoteProbe.info.needsSetup && (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 11, color: '#854d0e' }}>
+                              This server has not created its master Label account yet.
+                            </span>
+                            {onRequestServerSetup && (
+                              <button
+                                type="button"
+                                className="aqua-btn primary"
+                                onClick={() =>
+                                  onRequestServerSetup(
+                                    normalizeServerUrl(form.dockerServerUrl) || undefined
+                                  )
+                                }
+                              >
+                                Create Master Account...
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {!remoteProbe.info.needsSetup &&
+                          remoteProbe.info.authMode === 'local-accounts' && (
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 11, color: '#334155' }}>
+                                {callerMe && !callerMe.isGuest && callerMe.authSource !== 'local-owner'
+                                  ? `Signed in as ${callerMe.displayName || callerMe.username} (@${callerMe.username})`
+                                  : remoteProbe.info.allowGuestRoadie
+                                  ? 'Guest LAN playback enabled (Roadie). Sign in for full library/sync permissions.'
+                                  : 'Account sign-in required for access.'}
+                              </span>
+                              {onRequestSignIn && (
+                                <button
+                                  type="button"
+                                  className="aqua-btn primary"
+                                  onClick={() =>
+                                    onRequestSignIn(
+                                      normalizeServerUrl(form.dockerServerUrl) || undefined,
+                                      remoteProbe.info
+                                    )
+                                  }
+                                >
+                                  {callerMe && !callerMe.isGuest && callerMe.authSource !== 'local-owner'
+                                    ? 'Switch Account...'
+                                    : 'Sign In with Account...'}
+                                </button>
+                              )}
+                            </div>
+                          )}
 
                         {remoteProbe.info.authGateEnabled && remoteProbe.info.authMode === 'local-pin' && (
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -757,22 +871,15 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                               onClick={async () => {
                                 setRemotePinStatus(null);
                                 try {
-                                  const targetUrl = (form.dockerServerUrl || '').trim();
-                                  const res = window.rtunesElectron?.invoke
-                                    ? await invokeRpc<{ ok: boolean; token?: string; error?: string }>(
-                                        'auth:pinLogin',
-                                        remotePinInput,
-                                        targetUrl
-                                      )
-                                    : await loginWithPin(remotePinInput, targetUrl);
+                                  const targetUrl = normalizeServerUrl(form.dockerServerUrl);
+                                  const res = await loginWithPin(remotePinInput, targetUrl);
                                   if (!res.ok || !res.token) {
                                     setRemotePinStatus(res.error || 'PIN unlock failed.');
                                     return;
                                   }
-                                  setStoredAuthToken(res.token);
-                                  resetSharedEventSource();
                                   setRemotePinInput('');
                                   setRemotePinStatus('PIN verified — bearer token stored.');
+                                  onProfileUpdated?.();
                                 } catch (err) {
                                   setRemotePinStatus(err instanceof Error ? err.message : String(err));
                                 }
@@ -800,7 +907,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                                 type="button"
                                 className="aqua-btn primary"
                                 onClick={async () => {
-                                  await invokeRpc('settings:save', form);
+                                  await invokeRpc('settings:save', sanitizeFormForSave(form));
                                   const next = await invokeRpc<AuthState>('auth:login');
                                   onAuthChanged(next);
                                 }}
@@ -931,7 +1038,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                           disabled={form.desktopServerWebUiEnabled === false}
                           onClick={async () => {
                             try {
-                              await invokeRpc('settings:save', form);
+                              await invokeRpc('settings:save', sanitizeFormForSave(form));
                               const res = await invokeRpc<{ ok: boolean; url: string }>('system:openWebUi');
                               setStatusBanner(
                                 res.ok
@@ -1653,18 +1760,39 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     ))}
                   </div>
                   {isServerContext && callerMe?.authSource !== 'local-owner' && (
-                    <button
-                      type="button"
-                      className="aqua-btn"
-                      style={{ color: '#991b1b' }}
-                      onClick={async () => {
-                        await logoutServerSession(form.dockerServerUrl || undefined);
-                        onSignedOut?.();
-                        onClose();
-                      }}
-                    >
-                      Sign Out
-                    </button>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      {onRequestSignIn && (
+                        <button
+                          type="button"
+                          className={`aqua-btn ${callerMe?.isGuest ? 'primary' : ''}`}
+                          onClick={() => {
+                            const url =
+                              normalizeServerUrl(form.dockerServerUrl) ||
+                              getConfiguredRemoteServerUrl() ||
+                              undefined;
+                            onRequestSignIn(url, remoteProbe.info);
+                          }}
+                        >
+                          {callerMe?.isGuest ? 'Sign In...' : 'Switch Account...'}
+                        </button>
+                      )}
+                      {(!callerMe?.isGuest || Boolean(getStoredAuthToken())) && (
+                        <button
+                          type="button"
+                          className="aqua-btn"
+                          style={{ color: '#991b1b' }}
+                          onClick={async () => {
+                            await logoutServerSession(
+                              normalizeServerUrl(form.dockerServerUrl) || undefined
+                            );
+                            onSignedOut?.();
+                            onClose();
+                          }}
+                        >
+                          Sign Out
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -2065,7 +2193,92 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     </>
                   )}
 
-              {form.authMode === 'local-pin' && (
+                  {isRemoteClient && (
+                    <div
+                      style={{
+                        marginBottom: 12,
+                        padding: 10,
+                        borderRadius: 6,
+                        background: '#f8fafc',
+                        border: '1px solid #cbd5e1',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, color: '#0f172a', fontWeight: 700 }}>
+                        Connected Server:{' '}
+                        <code>
+                          {normalizeServerUrl(form.dockerServerUrl) ||
+                            getConfiguredRemoteServerUrl() ||
+                            'Not configured'}
+                        </code>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: '#334155' }}>
+                        {remoteProbe.info?.needsSetup
+                          ? 'Server setup required: master account has not been created yet.'
+                          : callerMe && !callerMe.isGuest && callerMe.authSource !== 'local-owner'
+                          ? `Signed in as ${callerMe.displayName || callerMe.username} (@${callerMe.username}).`
+                          : 'Currently browsing as Guest (Roadie). Sign in with a server account for full access.'}
+                      </div>
+                      {remoteProbe.error && (
+                        <div style={{ fontSize: 11, color: '#b91c1c', fontWeight: 600 }}>
+                          Probe error: {remoteProbe.error}
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          className="aqua-btn"
+                          disabled={remoteProbe.loading}
+                          onClick={() => void handleProbeRemoteServer()}
+                        >
+                          {remoteProbe.loading ? 'Detecting...' : 'Detect Server'}
+                        </button>
+                        {remoteProbe.info?.needsSetup && onRequestServerSetup && (
+                          <button
+                            type="button"
+                            className="aqua-btn primary"
+                            onClick={() =>
+                              onRequestServerSetup(
+                                normalizeServerUrl(form.dockerServerUrl) ||
+                                  getConfiguredRemoteServerUrl() ||
+                                  undefined
+                              )
+                            }
+                          >
+                            Create Master Account...
+                          </button>
+                        )}
+                        {onRequestSignIn && (
+                          <button
+                            type="button"
+                            className="aqua-btn primary"
+                            onClick={() =>
+                              onRequestSignIn(
+                                normalizeServerUrl(form.dockerServerUrl) ||
+                                  getConfiguredRemoteServerUrl() ||
+                                  undefined,
+                                remoteProbe.info
+                              )
+                            }
+                          >
+                            {callerMe && !callerMe.isGuest && callerMe.authSource !== 'local-owner'
+                              ? 'Switch Account...'
+                              : 'Sign In with Account...'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {isServerRole && canManageUac && form.authMode === 'local-accounts' && (
+                    <div style={{ marginBottom: 12, padding: 10, borderRadius: 6, background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: 11.5, color: '#334155' }}>
+                      Multi-user local accounts are managed in <strong>Access Control</strong> (Label / Band / Roadie roles and per-user permission overrides).
+                    </div>
+                  )}
+
+                  {form.authMode === 'local-pin' && (
                 <div style={{ marginBottom: 12, padding: 10, borderRadius: 6, background: '#f8fafc', border: '1px solid #cbd5e1' }}>
                   <label style={{ display: 'block', fontWeight: 600, marginBottom: 4 }}>
                     {form.hasLocalPin ? 'Update Local Access PIN (leave blank to keep existing PIN):' : 'Set Local Access PIN:'}
@@ -2190,7 +2403,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       <button
                         className="aqua-btn primary"
                         onClick={async () => {
-                          await invokeRpc('settings:save', form);
+                          await invokeRpc('settings:save', sanitizeFormForSave(form));
                           const next = await invokeRpc<AuthState>('auth:login');
                           onAuthChanged(next);
                         }}
@@ -2661,80 +2874,94 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       Import / Upload Media...
                     </button>
                   )}
-                  {!(isServerContext && perms.rescanLibrary === 0) && (
+                  {(isRemoteClient || !(isServerContext && perms.rescanLibrary === 0)) && (
                     <>
                       <button
                         className="aqua-btn"
+                        disabled={remoteSyncBusy}
                         onClick={() => {
-                          onRescanLibrary?.();
-                          setStatusBanner('Background library scan triggered.');
-                        }}
-                      >
-                        Rescan Library Now
-                      </button>
-                      <button
-                        className="aqua-btn"
-                        title="Remove database entries whose files live outside your configured Music / Movies / TV library roots (never deletes files on disk)"
-                        onClick={async () => {
-                          const audioRootSummary = form.musicRootPath || form.nfsSharePath || '(none configured)';
-                          const videoRootSummary =
-                            [form.videoRootPath, form.tvRootPath, form.musicVideosRootPath]
-                              .filter(Boolean)
-                              .join(', ') ||
-                            form.nfsSharePath ||
-                            '(none configured)';
-                          if (
-                            !window.confirm(
-                              `Prune Out-of-Scope Media from SQLite?\n\nThis removes database rows for files outside your configured library roots (no files on disk are deleted; tracks with an in-scope alternate path are rehomed).\n\nAudio Root: ${audioRootSummary}\nVideo Roots: ${videoRootSummary}`
-                            )
-                          ) {
-                            return;
-                          }
-                          setStatusBanner('Pruning out-of-scope tracks and videos from SQLite...');
-                          try {
-                            const res = await invokeRpc<{
-                              tracksRemoved: number;
-                              tracksRehomed: number;
-                              alternatesCleaned: number;
-                              videosRemoved: number;
-                              skippedTracksReason?: string;
-                              skippedVideosReason?: string;
-                            }>('indexer:pruneOutOfScope');
-                            const parts = [
-                              `Removed ${res.tracksRemoved} track(s)`,
-                              res.tracksRehomed > 0 ? `rehomed ${res.tracksRehomed} track(s)` : null,
-                              res.alternatesCleaned > 0
-                                ? `cleaned ${res.alternatesCleaned} alternate source list(s)`
-                                : null,
-                              `removed ${res.videosRemoved} video(s)`,
-                            ].filter(Boolean);
-                            setStatusBanner(`Prune complete: ${parts.join(', ')}.`);
-                          } catch (err) {
-                            setStatusBanner(`Prune failed: ${err instanceof Error ? err.message : String(err)}`);
+                          if (isRemoteClient) {
+                            void handleTriggerRemoteSync(false);
+                          } else {
+                            onRescanLibrary?.();
+                            setStatusBanner('Background library scan triggered.');
                           }
                         }}
                       >
-                        Prune Out-of-Scope Media...
+                        {isRemoteClient
+                          ? remoteSyncBusy
+                            ? 'Syncing...'
+                            : 'Sync Library from Server'
+                          : 'Rescan Library Now'}
                       </button>
+                      {!isRemoteClient && (
+                        <button
+                          className="aqua-btn"
+                          title="Remove database entries whose files live outside your configured Music / Movies / TV library roots (never deletes files on disk)"
+                          onClick={async () => {
+                            const audioRootSummary = form.musicRootPath || form.nfsSharePath || '(none configured)';
+                            const videoRootSummary =
+                              [form.videoRootPath, form.tvRootPath, form.musicVideosRootPath]
+                                .filter(Boolean)
+                                .join(', ') ||
+                              form.nfsSharePath ||
+                              '(none configured)';
+                            if (
+                              !window.confirm(
+                                `Prune Out-of-Scope Media from SQLite?\n\nThis removes database rows for files outside your configured library roots (no files on disk are deleted; tracks with an in-scope alternate path are rehomed).\n\nAudio Root: ${audioRootSummary}\nVideo Roots: ${videoRootSummary}`
+                              )
+                            ) {
+                              return;
+                            }
+                            setStatusBanner('Pruning out-of-scope tracks and videos from SQLite...');
+                            try {
+                              const res = await invokeRpc<{
+                                tracksRemoved: number;
+                                tracksRehomed: number;
+                                alternatesCleaned: number;
+                                videosRemoved: number;
+                                skippedTracksReason?: string;
+                                skippedVideosReason?: string;
+                              }>('indexer:pruneOutOfScope');
+                              const parts = [
+                                `Removed ${res.tracksRemoved} track(s)`,
+                                res.tracksRehomed > 0 ? `rehomed ${res.tracksRehomed} track(s)` : null,
+                                res.alternatesCleaned > 0
+                                  ? `cleaned ${res.alternatesCleaned} alternate source list(s)`
+                                  : null,
+                                `removed ${res.videosRemoved} video(s)`,
+                              ].filter(Boolean);
+                              setStatusBanner(`Prune complete: ${parts.join(', ')}.`);
+                            } catch (err) {
+                              setStatusBanner(`Prune failed: ${err instanceof Error ? err.message : String(err)}`);
+                            }
+                          }}
+                        >
+                          Prune Out-of-Scope Media...
+                        </button>
+                      )}
                     </>
                   )}
-                  {!(isServerContext && perms.rebuildDb === 0) && (
+                  {(isRemoteClient || !(isServerContext && perms.rebuildDb === 0)) && (
                     <button
                       className="aqua-btn"
                       style={{ color: '#b91c1c' }}
                       onClick={async () => {
-                        if (
-                          !window.confirm(
-                            'Rebuild Media Database? This clears all indexed tracks, videos, books, photos, and FTS5 caches, then re-scans your configured folders from scratch. Settings, shares, devices, and playlists are preserved.'
-                          )
-                        ) {
+                        const msg = isRemoteClient
+                          ? 'Rebuild Local Mirror Cache? This clears your local synced tracks, videos, books, photos, and FTS5 caches, then performs a full reconciliation from the remote rTunes Server.'
+                          : 'Rebuild Media Database? This clears all indexed tracks, videos, books, photos, and FTS5 caches, then re-scans your configured folders from scratch. Settings, shares, devices, and playlists are preserved.';
+                        if (!window.confirm(msg)) {
                           return;
                         }
                         await invokeRpc('db:rebuild');
-                        setStatusBanner('Database rebuilt and full background re-scan started.');
+                        setStatusBanner(
+                          isRemoteClient
+                            ? 'Local mirror cleared; full server re-sync started in background.'
+                            : 'Database rebuilt and full background re-scan started.'
+                        );
                       }}
                     >
-                      Rebuild Media Database...
+                      {isRemoteClient ? 'Rebuild Local Mirror Cache...' : 'Rebuild Media Database...'}
                     </button>
                   )}
                   {!(isServerContext && perms.playlists === 0) && (

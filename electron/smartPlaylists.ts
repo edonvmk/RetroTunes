@@ -1,7 +1,10 @@
 import path from 'path';
-import { getCoreDb, getVideoDb, PlaylistRow, TrackRow, VideoRow } from './db';
+import { getCoreDb, getLibraryRevision, getVideoDb, PlaylistRow, TrackRow, VideoRow } from './db';
 import { logger } from './logger';
 import { getMatchingArtistsForSceneFilter, listAllMatrixGenres } from './egenius/genreMatrix';
+
+let smartExclusionRev = 0;
+const smartCountCache = new Map<number, { key: string; count: number }>();
 
 export type SmartField =
   | 'title'
@@ -612,6 +615,38 @@ export function getPlaylistVideos(playlistId: number): VideoRow[] {
   }
 }
 
+export function getPlaylistTrackCountFast(playlist: PlaylistRow): number {
+  const db = getCoreDb();
+  if (!playlist.is_smart) {
+    const row = db
+      .prepare('SELECT COUNT(*) AS c FROM playlist_tracks WHERE playlist_id = ?')
+      .get(playlist.id) as { c: number } | undefined;
+    return row?.c || 0;
+  }
+
+  const cacheKey = `${getLibraryRevision()}:${smartExclusionRev}:${playlist.smart_rules_json || ''}:${playlist.limit_type || ''}:${playlist.limit_value ?? playlist.track_limit ?? ''}:${playlist.selection_method || ''}:${playlist.last_regenerated_at || ''}`;
+  const cached = smartCountCache.get(playlist.id);
+  if (cached && cached.key === cacheKey) {
+    return cached.count;
+  }
+
+  const count = getPlaylistTracks(playlist.id).length;
+  smartCountCache.set(playlist.id, { key: cacheKey, count });
+  return count;
+}
+
+export function getPlaylistVideoCountFast(playlistId: number): number {
+  const db = getVideoDb();
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) AS c FROM playlist_videos WHERE playlist_id = ?')
+      .get(playlistId) as { c: number } | undefined;
+    return row?.c || 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Generates standard relative-path .m3u8 content for ePod sync (Section 5 & Section 6).
  */
@@ -645,6 +680,7 @@ export function ignoreTrackInSmartPlaylist(
   db.prepare(
     'INSERT OR IGNORE INTO smart_playlist_exclusions (smart_playlist_id, track_id) VALUES (?, ?)'
   ).run(String(smartPlaylistId), trackId);
+  smartExclusionRev++;
   return { ok: true };
 }
 
@@ -657,6 +693,7 @@ export function excludeTrackFromAllSmartPlaylists(
     excluded ? 1 : 0,
     trackId
   );
+  smartExclusionRev++;
   return { ok: true };
 }
 
@@ -708,5 +745,6 @@ export function restoreSmartPlaylistExclusion(
       'DELETE FROM smart_playlist_exclusions WHERE smart_playlist_id = ? AND track_id = ?'
     ).run(String(smartPlaylistId), trackId);
   }
+  smartExclusionRev++;
   return { ok: true };
 }

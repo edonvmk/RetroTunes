@@ -1,15 +1,16 @@
-import React, { useState } from 'react';
-import { HardDrive, KeyRound, Lock, Server, ShieldCheck, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { HardDrive, KeyRound, Lock, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import type { RemoteAuthInfo } from '../types';
 import {
+  getConfiguredRemoteServerUrl,
   invokeRpc,
   loginWithPassword,
   loginWithPin,
+  normalizeServerUrl,
   probeRemoteServerAuth,
   resetPasswordWithCode,
   resetSharedEventSource,
   setConfiguredRemoteServerUrl,
-  setStoredAuthToken,
   setupServerMasterAccount,
 } from '../bridge';
 
@@ -203,17 +204,35 @@ export const ServerSetupModal: React.FC<ServerSetupModalProps> = ({
 interface UnifiedAuthModalProps {
   serverUrl?: string;
   authInfo: RemoteAuthInfo | null;
+  onAuthInfoChanged?: (info: RemoteAuthInfo, serverUrl?: string) => void;
+  onSwitchToSetup?: (serverUrl?: string) => void;
   onUnlocked: () => void;
   onClose: () => void;
+}
+
+type AuthModalMode = 'local-accounts' | 'local-pin' | 'authentik';
+
+function resolvePreferredAuthMode(info: RemoteAuthInfo | null): AuthModalMode {
+  if (!info) return 'local-accounts';
+  if (info.authMode === 'local-pin') return 'local-pin';
+  if (info.authMode === 'authentik') return 'authentik';
+  return 'local-accounts';
 }
 
 export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
   serverUrl,
   authInfo,
+  onAuthInfoChanged,
+  onSwitchToSetup,
   onUnlocked,
   onClose,
 }) => {
-  const mode = authInfo?.authMode || 'local-pin';
+  const initialTargetUrl = normalizeServerUrl(serverUrl) || getConfiguredRemoteServerUrl();
+  const [targetUrl, setTargetUrl] = useState(initialTargetUrl);
+  const [localAuthInfo, setLocalAuthInfo] = useState<RemoteAuthInfo | null>(authInfo);
+  const [mode, setMode] = useState<AuthModalMode>(() => resolvePreferredAuthMode(authInfo));
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [pin, setPin] = useState('');
@@ -224,13 +243,54 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setLocalAuthInfo(authInfo);
+    if (authInfo) {
+      setMode(resolvePreferredAuthMode(authInfo));
+    }
+  }, [authInfo]);
+
+  const effectiveTargetUrl = normalizeServerUrl(targetUrl) || normalizeServerUrl(serverUrl) || '';
+
+  const runDetectServer = async (rawUrl?: string) => {
+    const clean = normalizeServerUrl(rawUrl ?? targetUrl);
+    if (!clean) {
+      setProbeError('Enter a server URL (e.g. http://192.168.1.20:8000).');
+      return;
+    }
+    setTargetUrl(clean);
+    setProbing(true);
+    setProbeError(null);
+    try {
+      const info = await probeRemoteServerAuth(clean);
+      setConfiguredRemoteServerUrl(clean);
+      resetSharedEventSource();
+      setLocalAuthInfo(info);
+      setMode(resolvePreferredAuthMode(info));
+      onAuthInfoChanged?.(info, clean);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (initialTargetUrl) {
+      void runDetectServer(initialTargetUrl);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await loginWithPassword(username.trim(), password, serverUrl);
+      const urlForAuth = effectiveTargetUrl || undefined;
+      if (urlForAuth) setConfiguredRemoteServerUrl(urlForAuth);
+      const res = await loginWithPassword(username.trim(), password, urlForAuth);
       if (!res.ok) {
         setError(res.error || 'Invalid username or password.');
         return;
@@ -249,9 +309,10 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
     setError(null);
     setNotice(null);
     try {
+      const urlForAuth = effectiveTargetUrl || undefined;
       const res = await resetPasswordWithCode(
         { username: username.trim(), code: resetCode.trim(), newPassword },
-        serverUrl
+        urlForAuth
       );
       if (!res.ok) {
         setError(res.error || 'Invalid or expired reset code.');
@@ -274,7 +335,9 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const res = await loginWithPin(pin, serverUrl);
+      const urlForAuth = effectiveTargetUrl || undefined;
+      if (urlForAuth) setConfiguredRemoteServerUrl(urlForAuth);
+      const res = await loginWithPin(pin, urlForAuth);
       if (!res.ok) {
         setError(res.error || 'Invalid PIN.');
         return;
@@ -287,15 +350,135 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
     }
   };
 
+  const cancelLabel = localAuthInfo?.allowGuestRoadie ? 'Continue as Guest' : 'Cancel';
+  const showUrlBar = Boolean(serverUrl !== undefined || initialTargetUrl || window.rtunesElectron?.invoke);
+
   return (
     <div className="aqua-modal-backdrop" style={{ zIndex: 10015 }} onClick={onClose}>
-      <div className="aqua-window" style={{ width: 410, maxWidth: '92vw' }} onClick={(e) => e.stopPropagation()}>
+      <div className="aqua-window" style={{ width: 450, maxWidth: '94vw' }} onClick={(e) => e.stopPropagation()}>
         <div className="aqua-window-titlebar">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Lock size={13} /> {authInfo?.serverName ? `Sign In — ${authInfo.serverName}` : 'Server Authentication Required'}
+            <Lock size={13} />{' '}
+            {localAuthInfo?.serverName ? `Sign In — ${localAuthInfo.serverName}` : 'Sign In to RetroTunes Server'}
           </span>
           <button className="aqua-btn" onClick={onClose} style={{ padding: '1px 6px' }}>
             <X size={13} />
+          </button>
+        </div>
+
+        {showUrlBar && (
+          <div
+            style={{
+              padding: '10px 18px 8px',
+              borderBottom: '1px solid #d4dae3',
+              background: '#f3f6fa',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Server size={13} color="#475569" />
+              <input
+                className="aqua-input"
+                style={{ flex: 1, fontSize: 11.5 }}
+                placeholder="http://192.168.1.20:8000"
+                value={targetUrl}
+                onChange={(e) => setTargetUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void runDetectServer();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="aqua-btn"
+                style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                disabled={probing}
+                onClick={() => void runDetectServer()}
+              >
+                <RefreshCw size={11} /> {probing ? 'Probing...' : 'Detect'}
+              </button>
+            </div>
+            {probeError && (
+              <div style={{ fontSize: 11, color: '#b91c1c' }}>
+                Could not probe server ({probeError}). Check host/port or sign in directly below.
+              </div>
+            )}
+            {localAuthInfo?.needsSetup && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  background: '#fefce8',
+                  border: '1px solid #fde047',
+                  fontSize: 11.5,
+                  color: '#854d0e',
+                }}
+              >
+                <span>Server has no master account yet.</span>
+                {onSwitchToSetup && (
+                  <button
+                    type="button"
+                    className="aqua-btn primary"
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    onClick={() => onSwitchToSetup(effectiveTargetUrl || undefined)}
+                  >
+                    Create Master Account...
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div
+          style={{
+            display: 'flex',
+            gap: 4,
+            padding: '10px 18px 0',
+          }}
+        >
+          <button
+            type="button"
+            className={`aqua-btn ${mode === 'local-accounts' ? 'primary' : ''}`}
+            style={{ flex: 1, fontSize: 11 }}
+            onClick={() => {
+              setMode('local-accounts');
+              setError(null);
+            }}
+          >
+            Account Sign-In
+          </button>
+          <button
+            type="button"
+            className={`aqua-btn ${mode === 'local-pin' ? 'primary' : ''}`}
+            style={{ flex: 1, fontSize: 11 }}
+            onClick={() => {
+              setMode('local-pin');
+              setResetMode(false);
+              setError(null);
+            }}
+          >
+            Access PIN
+          </button>
+          <button
+            type="button"
+            className={`aqua-btn ${mode === 'authentik' ? 'primary' : ''}`}
+            style={{ flex: 1, fontSize: 11 }}
+            onClick={() => {
+              setMode('authentik');
+              setResetMode(false);
+              setError(null);
+            }}
+          >
+            Authentik SSO
           </button>
         </div>
 
@@ -333,15 +516,8 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
                 <KeyRound size={12} /> Have a Reset Code?
               </button>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="aqua-btn"
-                  onClick={() => {
-                    setStoredAuthToken(null);
-                    onClose();
-                  }}
-                >
-                  Cancel
+                <button type="button" className="aqua-btn" onClick={onClose}>
+                  {cancelLabel}
                 </button>
                 <button type="submit" className="aqua-btn primary" disabled={busy || !username.trim() || !password}>
                   {busy ? 'Signing In...' : 'Sign In'}
@@ -406,15 +582,8 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
             />
             {error && <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>{error}</div>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button
-                type="button"
-                className="aqua-btn"
-                onClick={() => {
-                  setStoredAuthToken(null);
-                  onClose();
-                }}
-              >
-                Cancel
+              <button type="button" className="aqua-btn" onClick={onClose}>
+                {cancelLabel}
               </button>
               <button type="submit" className="aqua-btn primary" disabled={busy || !pin.trim()}>
                 {busy ? 'Unlocking...' : 'Unlock'}
@@ -426,12 +595,18 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
         {mode === 'authentik' && (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ fontSize: 12, color: '#334155' }}>
-              This server uses <strong>Authentik SSO</strong> ({authInfo?.authentikIssuerUrl || 'OIDC'}).
+              {localAuthInfo?.authentikIssuerUrl ? (
+                <>
+                  This server uses <strong>Authentik SSO</strong> ({localAuthInfo.authentikIssuerUrl}).
+                </>
+              ) : (
+                'Sign in using your configured Authentik OIDC provider.'
+              )}
             </div>
             {error && <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>{error}</div>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="aqua-btn" onClick={onClose}>
-                Cancel
+                {cancelLabel}
               </button>
               {window.rtunesElectron?.invoke && (
                 <button
@@ -480,7 +655,7 @@ export const ClientOnboardingModal: React.FC<ClientOnboardingModalProps> = ({
 
   const handleConnectRemote = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = serverUrl.trim().replace(/\/+$/, '');
+    const clean = normalizeServerUrl(serverUrl);
     if (!clean) {
       setError('Enter your rTunes-Server URL.');
       return;
@@ -488,15 +663,7 @@ export const ClientOnboardingModal: React.FC<ClientOnboardingModalProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const info = window.rtunesElectron?.invoke
-        ? await invokeRpc<{ ok: boolean; info?: RemoteAuthInfo; error?: string }>(
-            'auth:probeRemoteServer',
-            clean
-          ).then((r) => {
-            if (!r.ok || !r.info) throw new Error(r.error || 'Could not reach server');
-            return r.info;
-          })
-        : await probeRemoteServerAuth(clean);
+      const info = await probeRemoteServerAuth(clean);
       setConfiguredRemoteServerUrl(clean);
       resetSharedEventSource();
       await onSelectRemote(clean, info);
@@ -584,7 +751,7 @@ export const ClientOnboardingModal: React.FC<ClientOnboardingModalProps> = ({
               <input
                 className="aqua-input"
                 autoFocus
-                placeholder="http://192.168.1.10:3000 or https://rtunes.yourdomain.com"
+                placeholder="http://192.168.1.20:8000 or https://rtunes.yourdomain.com"
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
               />

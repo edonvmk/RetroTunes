@@ -693,6 +693,7 @@ export interface AuthState {
   user: SsoUserProfile | null;
   accessToken: string | null;
   expiresAt: number | null;
+  remoteServerToken?: string | null;
 }
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';

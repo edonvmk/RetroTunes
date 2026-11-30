@@ -3,7 +3,11 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { emitRendererEvent } from './runtimeBus';
 import { getCoreDb, getVideoDb, CacheJobRow, TrackRow, VideoRow } from './db';
-import { getSettings } from './settings';
+import {
+  getSettings,
+  resolveEffectiveRemoteServerToken,
+  resolveEffectiveRemoteServerUrl,
+} from './settings';
 import { logger } from './logger';
 import { resolveReachableTrackPath } from './trackSources';
 import { detectHardwareEncoder } from './transcoder/binaryManager';
@@ -295,7 +299,27 @@ async function processNextCacheJob(): Promise<void> {
     if (nextJob.item_type === 'audio') {
       const start = Date.now();
       fs.mkdirSync(path.dirname(nextJob.target_path), { recursive: true });
-      fs.copyFileSync(nextJob.source_path, nextJob.target_path);
+      if (nextJob.source_path && fs.existsSync(nextJob.source_path)) {
+        fs.copyFileSync(nextJob.source_path, nextJob.target_path);
+      } else {
+        const remoteUrl = resolveEffectiveRemoteServerUrl();
+        if (!remoteUrl) {
+          throw new Error(`Source file not found: ${nextJob.source_path}`);
+        }
+        const track = coreDb
+          .prepare('SELECT id, track_uid FROM tracks WHERE id = ?')
+          .get(nextJob.item_id) as { id: number; track_uid?: string | null } | undefined;
+        const token = resolveEffectiveRemoteServerToken();
+        const uidParam = track?.track_uid ? `&uid=${encodeURIComponent(track.track_uid)}` : '';
+        const res = await fetch(`${remoteUrl}/track?id=${nextJob.item_id}${uidParam}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal: AbortSignal.timeout(60000),
+        });
+        if (!res.ok) {
+          throw new Error(`Remote track cache download failed (HTTP ${res.status})`);
+        }
+        fs.writeFileSync(nextJob.target_path, Buffer.from(await res.arrayBuffer()));
+      }
       const sz = fs.statSync(nextJob.target_path).size;
 
       videoDb.prepare(`

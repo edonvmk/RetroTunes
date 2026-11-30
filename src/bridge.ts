@@ -21,12 +21,21 @@ export function isDevMode(): boolean {
   return Boolean(import.meta.env?.DEV);
 }
 
+export function normalizeServerUrl(raw?: string | null): string {
+  let cleaned = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  if (!cleaned || cleaned === 'https://rtunes-server.local:8443') return '';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `http://${cleaned}`;
+  }
+  return cleaned;
+}
+
 export function getRpcBaseUrl(): string {
   if (typeof window !== 'undefined') {
     try {
-      const configured = window.localStorage?.getItem('rtunes_server_url')?.trim();
+      const configured = normalizeServerUrl(window.localStorage?.getItem('rtunes_server_url'));
       if (configured) {
-        return configured.replace(/\/+$/, '');
+        return configured;
       }
     } catch {
       // ignore storage errors
@@ -42,7 +51,7 @@ export function getRpcBaseUrl(): string {
 export function getConfiguredRemoteServerUrl(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return window.localStorage?.getItem('rtunes_server_url')?.trim().replace(/\/+$/, '') || '';
+    return normalizeServerUrl(window.localStorage?.getItem('rtunes_server_url'));
   } catch {
     return '';
   }
@@ -51,7 +60,7 @@ export function getConfiguredRemoteServerUrl(): string {
 export function setConfiguredRemoteServerUrl(url: string | null): void {
   if (typeof window === 'undefined') return;
   try {
-    const cleaned = (url || '').trim().replace(/\/+$/, '');
+    const cleaned = normalizeServerUrl(url);
     if (cleaned) {
       window.localStorage?.setItem('rtunes_server_url', cleaned);
     } else {
@@ -71,7 +80,10 @@ export function getStoredAuthToken(): string {
   }
 }
 
-export function setStoredAuthToken(token: string | null): void {
+export async function setStoredAuthToken(
+  token: string | null,
+  explicitServerUrl?: string
+): Promise<void> {
   if (typeof window === 'undefined') return;
   const cleaned = (token || '').trim();
   try {
@@ -84,10 +96,12 @@ export function setStoredAuthToken(token: string | null): void {
     // ignore storage errors
   }
   if (window.rtunesElectron?.invoke) {
-    const remoteUrl = getConfiguredRemoteServerUrl();
-    void window.rtunesElectron
-      .invoke('auth:setRemoteToken', cleaned || '', remoteUrl || undefined)
-      .catch(() => {});
+    const remoteUrl = normalizeServerUrl(explicitServerUrl) || getConfiguredRemoteServerUrl();
+    try {
+      await window.rtunesElectron.invoke('auth:setRemoteToken', cleaned || '', remoteUrl || undefined);
+    } catch {
+      // ignore IPC errors
+    }
   }
 }
 
@@ -107,8 +121,27 @@ function buildAuthHeaders(extra?: Record<string, string>): Record<string, string
   return headers;
 }
 
+function resolveRemoteAuthTarget(serverUrl?: string): { explicit: string; base: string } {
+  const explicit = normalizeServerUrl(serverUrl) || getConfiguredRemoteServerUrl();
+  return {
+    explicit,
+    base: explicit || getRpcBaseUrl(),
+  };
+}
+
 export async function probeRemoteServerAuth(serverUrl?: string): Promise<RemoteAuthInfo> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
+  const { base } = resolveRemoteAuthTarget(serverUrl);
+  if (typeof window !== 'undefined' && window.rtunesElectron?.invoke) {
+    const resp = (await window.rtunesElectron.invoke('auth:probeRemoteServer', base)) as {
+      ok?: boolean;
+      info?: RemoteAuthInfo;
+      error?: string;
+    };
+    if (!resp?.ok || !resp.info) {
+      throw new Error(resp?.error || 'Probe failed');
+    }
+    return resp.info;
+  }
   const res = await fetch(`${base}/api/auth/info`);
   if (!res.ok) {
     throw new Error(`Probe failed (HTTP ${res.status})`);
@@ -120,15 +153,28 @@ export async function loginWithPin(
   pin: string,
   serverUrl?: string
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
-  const res = await fetch(`${base}/api/auth/pin-login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pin }),
-  });
-  const json = (await res.json()) as { ok: boolean; token?: string; error?: string };
-  if (res.ok && json.ok && json.token) {
-    setStoredAuthToken(json.token);
+  const { explicit, base } = resolveRemoteAuthTarget(serverUrl);
+  let json: { ok: boolean; token?: string; error?: string };
+  if (typeof window !== 'undefined' && window.rtunesElectron?.invoke) {
+    json = (await window.rtunesElectron.invoke('auth:pinLogin', pin, explicit || undefined)) as {
+      ok: boolean;
+      token?: string;
+      error?: string;
+    };
+  } else {
+    const res = await fetch(`${base}/api/auth/pin-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin }),
+    });
+    json = (await res.json()) as { ok: boolean; token?: string; error?: string };
+    if (!res.ok) {
+      return { ok: false, error: json?.error || `HTTP ${res.status}` };
+    }
+  }
+  if (json?.ok && json.token) {
+    if (explicit) setConfiguredRemoteServerUrl(explicit);
+    await setStoredAuthToken(json.token, explicit || undefined);
     resetSharedEventSource();
   }
   return json;
@@ -151,21 +197,34 @@ export async function setupServerMasterAccount(
   permissions?: RolePermissions;
   error?: string;
 }> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
-  const res = await fetch(`${base}/api/auth/setup`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const json = (await res.json()) as {
+  const { explicit, base } = resolveRemoteAuthTarget(serverUrl);
+  let json: {
     ok: boolean;
     token?: string;
     user?: UserRecord;
     permissions?: RolePermissions;
     error?: string;
   };
-  if (res.ok && json.ok && json.token) {
-    setStoredAuthToken(json.token);
+  if (typeof window !== 'undefined' && window.rtunesElectron?.invoke) {
+    json = (await window.rtunesElectron.invoke('auth:login', {
+      kind: 'setup',
+      serverUrl: explicit || undefined,
+      ...payload,
+    })) as typeof json;
+  } else {
+    const res = await fetch(`${base}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    json = (await res.json()) as typeof json;
+    if (!res.ok) {
+      return { ok: false, error: json?.error || `HTTP ${res.status}` };
+    }
+  }
+  if (json?.ok && json.token) {
+    if (explicit) setConfiguredRemoteServerUrl(explicit);
+    await setStoredAuthToken(json.token, explicit || undefined);
     resetSharedEventSource();
   }
   return json;
@@ -182,21 +241,35 @@ export async function loginWithPassword(
   permissions?: RolePermissions;
   error?: string;
 }> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
-  const res = await fetch(`${base}/api/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const json = (await res.json()) as {
+  const { explicit, base } = resolveRemoteAuthTarget(serverUrl);
+  let json: {
     ok: boolean;
     token?: string;
     user?: UserRecord;
     permissions?: RolePermissions;
     error?: string;
   };
-  if (res.ok && json.ok && json.token) {
-    setStoredAuthToken(json.token);
+  if (typeof window !== 'undefined' && window.rtunesElectron?.invoke) {
+    json = (await window.rtunesElectron.invoke('auth:login', {
+      kind: 'password',
+      serverUrl: explicit || undefined,
+      username,
+      password,
+    })) as typeof json;
+  } else {
+    const res = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    json = (await res.json()) as typeof json;
+    if (!res.ok) {
+      return { ok: false, error: json?.error || `HTTP ${res.status}` };
+    }
+  }
+  if (json?.ok && json.token) {
+    if (explicit) setConfiguredRemoteServerUrl(explicit);
+    await setStoredAuthToken(json.token, explicit || undefined);
     resetSharedEventSource();
   }
   return json;
@@ -206,7 +279,14 @@ export async function resetPasswordWithCode(
   payload: { username: string; code: string; newPassword: string },
   serverUrl?: string
 ): Promise<{ ok: boolean; error?: string }> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
+  const { explicit, base } = resolveRemoteAuthTarget(serverUrl);
+  if (typeof window !== 'undefined' && window.rtunesElectron?.invoke) {
+    return (await window.rtunesElectron.invoke('auth:login', {
+      kind: 'reset',
+      serverUrl: explicit || undefined,
+      ...payload,
+    })) as { ok: boolean; error?: string };
+  }
   const res = await fetch(`${base}/api/auth/reset-with-code`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -216,16 +296,29 @@ export async function resetPasswordWithCode(
 }
 
 export async function logoutServerSession(serverUrl?: string): Promise<void> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
-  try {
-    await fetch(`${base}/api/auth/logout`, {
-      method: 'POST',
-      headers: buildAuthHeaders(),
-    });
-  } catch {
-    // ignore network errors on logout
+  const { explicit, base } = resolveRemoteAuthTarget(serverUrl);
+  const currentToken = getStoredAuthToken();
+  if (typeof window !== 'undefined' && window.rtunesElectron?.invoke) {
+    try {
+      await window.rtunesElectron.invoke('auth:logout', {
+        kind: 'remote-logout',
+        serverUrl: explicit || undefined,
+        token: currentToken || undefined,
+      });
+    } catch {
+      // ignore IPC errors on logout
+    }
+  } else {
+    try {
+      await fetch(`${base}/api/auth/logout`, {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+      });
+    } catch {
+      // ignore network errors on logout
+    }
   }
-  setStoredAuthToken(null);
+  await setStoredAuthToken(null, explicit || undefined);
   resetSharedEventSource();
 }
 
@@ -274,7 +367,15 @@ export async function postPlaybackSync(
     last_played_at?: string;
   }[]
 ): Promise<{ ok: boolean; current_rev: number; applied: number }> {
-  const base = getConfiguredRemoteServerUrl() || getRpcBaseUrl();
+  const remoteUrl = getConfiguredRemoteServerUrl();
+  if (window.rtunesElectron?.invoke && remoteUrl) {
+    return (await window.rtunesElectron.invoke('sync:playback', updates, remoteUrl)) as {
+      ok: boolean;
+      current_rev: number;
+      applied: number;
+    };
+  }
+  const base = remoteUrl || getRpcBaseUrl();
   const res = await fetch(`${base}/api/sync/playback`, {
     method: 'POST',
     headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -289,9 +390,9 @@ export async function postPlaybackSync(
 export function getMediaBaseUrl(mediaPort?: number): string {
   if (typeof window !== 'undefined') {
     try {
-      const configured = window.localStorage?.getItem('rtunes_server_url')?.trim();
+      const configured = normalizeServerUrl(window.localStorage?.getItem('rtunes_server_url'));
       if (configured) {
-        return configured.replace(/\/+$/, '');
+        return configured;
       }
     } catch {
       // ignore storage errors
@@ -364,8 +465,14 @@ function ensureSharedEventSource(): void {
       if (!parsed.channel) return;
       const set = sseListeners.get(parsed.channel);
       if (set) {
+        const taggedPayload =
+          parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)
+            ? { ...(parsed.payload as Record<string, unknown>), _fromRemoteSse: true }
+            : parsed.payload == null && parsed.channel === 'library:updated'
+            ? { _fromRemoteSse: true }
+            : parsed.payload;
         for (const fn of set) {
-          fn(parsed.payload);
+          fn(taggedPayload);
         }
       }
     } catch {

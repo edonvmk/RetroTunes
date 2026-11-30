@@ -25,6 +25,7 @@ import {
   resolveAppMode,
   normalizeConfiguredServerUrl,
   resolveEffectiveRemoteServerUrl,
+  resolveEffectiveRemoteServerToken,
   verifyLocalPin,
   getStoredLocalPinHash,
   testIntegrationConnection,
@@ -85,7 +86,9 @@ import {
 } from './cacheTranscoder';
 import {
   evaluateSmartPlaylist,
+  getPlaylistTrackCountFast,
   getPlaylistTracks,
+  getPlaylistVideoCountFast,
   getPlaylistVideos,
   regenerateSmartPlaylist,
   ignoreTrackInSmartPlaylist,
@@ -281,6 +284,153 @@ function assertPlaylistWriteAccess(playlistId: number): void {
 
 const UNSUPPORTED_SERVER_CHANNEL = () => ({ supported: false, mode: 'server' as const });
 
+export function isRemoteClientSettings(cfg: AppSettings): boolean {
+  return (
+    (cfg.appMode === 'client' || cfg.appMode === 'headless-client') &&
+    cfg.clientSource === 'remote'
+  );
+}
+
+export function triggerBackgroundRemoteSync(saved: AppSettings): void {
+  if (!isRemoteClientSettings(saved)) return;
+  const url = resolveEffectiveRemoteServerUrl(saved.dockerServerUrl);
+  if (!url) return;
+  void remoteServerProvider.syncDeltaFromRemoteServer(url).catch((err) => {
+    logger.warn('SYSTEM', 'Background remote delta sync error', { error: String(err) });
+  });
+}
+
+export interface RemoteAuthRpcAction {
+  kind: 'password' | 'setup' | 'reset' | 'remote-logout';
+  serverUrl?: string;
+  username?: string;
+  password?: string;
+  displayName?: string;
+  email?: string;
+  accessMode?: 'local-accounts' | 'guest-lan' | 'authentik';
+  allowGuestRoadie?: boolean;
+  code?: string;
+  newPassword?: string;
+  token?: string;
+}
+
+export async function handleRemoteAuthRpcAction(action: RemoteAuthRpcAction): Promise<any> {
+  const base = normalizeConfiguredServerUrl(action?.serverUrl) || resolveEffectiveRemoteServerUrl();
+  if (!base) {
+    if (action?.kind === 'remote-logout') {
+      saveSettings({ remoteServerToken: '' });
+      return { ok: true };
+    }
+    return { ok: false, error: 'Missing remote server URL.' };
+  }
+
+  try {
+    if (action.kind === 'remote-logout') {
+      const tok =
+        (typeof action.token === 'string' && action.token.trim()) ||
+        resolveEffectiveRemoteServerToken();
+      if (tok) {
+        try {
+          await fetch(`${base}/api/auth/logout`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${tok}`,
+            },
+            signal: AbortSignal.timeout(5000),
+          });
+        } catch {
+          // ignore network errors on logout
+        }
+      }
+      saveSettings({ remoteServerToken: '' });
+      return { ok: true };
+    }
+
+    if (action.kind === 'password') {
+      const res = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: action.username || '',
+          password: action.password || '',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        token?: string;
+        user?: any;
+        permissions?: any;
+        error?: string;
+      };
+      if (res.ok && json.ok && json.token) {
+        const saved = saveSettings({
+          remoteServerToken: String(json.token).trim(),
+          dockerServerUrl: base,
+          clientSource: 'remote',
+        });
+        triggerBackgroundRemoteSync(saved);
+      }
+      return res.ok ? json : { ok: false, error: json.error || `HTTP ${res.status}` };
+    }
+
+    if (action.kind === 'setup') {
+      const res = await fetch(`${base}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: action.username || '',
+          displayName: action.displayName,
+          email: action.email,
+          password: action.password || '',
+          accessMode: action.accessMode,
+          allowGuestRoadie: action.allowGuestRoadie,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        token?: string;
+        user?: any;
+        permissions?: any;
+        error?: string;
+      };
+      if (res.ok && json.ok && json.token) {
+        const saved = saveSettings({
+          remoteServerToken: String(json.token).trim(),
+          dockerServerUrl: base,
+          clientSource: 'remote',
+        });
+        triggerBackgroundRemoteSync(saved);
+      }
+      return res.ok ? json : { ok: false, error: json.error || `HTTP ${res.status}` };
+    }
+
+    if (action.kind === 'reset') {
+      const res = await fetch(`${base}/api/auth/reset-with-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: action.username || '',
+          code: action.code || '',
+          newPassword: action.newPassword || '',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      return res.ok ? json : { ok: false, error: json.error || `HTTP ${res.status}` };
+    }
+
+    return { ok: false, error: `Unsupported remote auth action: ${String((action as any)?.kind)}` };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 export function registerCoreRpcHandlers(
   registerChannel: RpcRegisterFn,
   options: { isDev?: boolean; mediaPortGetter?: () => number } = {}
@@ -340,8 +490,11 @@ export function registerCoreRpcHandlers(
   // --- Settings & Connection Testers ---
   registerChannel('settings:get', () => redactSettingsForCaller(getSettings(), getCallerContext()));
   registerChannel('settings:save', (partial: Partial<AppSettings>) => {
-    const saved = saveSettings(partial);
+    const sanitizedPartial = { ...partial };
+    delete sanitizedPartial.remoteServerToken;
+    const saved = saveSettings(sanitizedPartial);
     reconcileBackgroundWatchers(saved.appMode);
+    triggerBackgroundRemoteSync(saved);
     return redactSettingsForCaller(saved, getCallerContext());
   });
   registerChannel('settings:testConnection', (target: any, overrideConfig?: Partial<AppSettings>) =>
@@ -402,7 +555,10 @@ export function registerCoreRpcHandlers(
       }
     }
 
-    emitRendererEvent('library:updated', { current_rev: getLibraryRevision() });
+    emitRendererEvent('library:updated', {
+      current_rev: getLibraryRevision(),
+      source: 'local-track-state',
+    });
     return db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId);
   });
 
@@ -431,7 +587,10 @@ export function registerCoreRpcHandlers(
     if (getSettings().autoCachePlayback) {
       queueTrackCache(trackId, true);
     }
-    emitRendererEvent('library:updated', { current_rev: getLibraryRevision() });
+    emitRendererEvent('library:updated', {
+      current_rev: getLibraryRevision(),
+      source: 'local-track-state',
+    });
     return await hydrateTrackMetadata(trackId, true);
   });
 
@@ -502,8 +661,20 @@ export function registerCoreRpcHandlers(
   });
 
   // --- Indexer & ListenBrainz Popularity ---
-  registerChannel('indexer:scan', (customPaths?: string[]) => runLibraryScan(customPaths));
+  registerChannel('indexer:scan', (customPaths?: string[]) => {
+    if ((!customPaths || customPaths.length === 0) && isRemoteClientSettings(getSettings())) {
+      return remoteServerProvider.syncDeltaFromRemoteServer();
+    }
+    return runLibraryScan(customPaths);
+  });
   registerChannel('db:rebuild', () => {
+    if (isRemoteClientSettings(getSettings())) {
+      rebuildMediaDatabase({ skipCheckpoint: true });
+      void remoteServerProvider
+        .syncDeltaFromRemoteServer(undefined, undefined, { forceFull: true })
+        .catch((err) => logger.warn('SYSTEM', 'Post-rebuild remote sync error', { error: String(err) }));
+      return { ok: true, started: true, mode: 'remote' };
+    }
     rebuildMediaDatabase();
     void runLibraryScan().then(() => scanExtendedMediaSections());
     return { ok: true, started: true };
@@ -571,8 +742,8 @@ export function registerCoreRpcHandlers(
             .all(caller.userId)
     ) as PlaylistRow[];
     return rows.map((pl) => {
-      const tCount = getPlaylistTracks(pl.id).length;
-      const vCount = getPlaylistVideos(pl.id).length;
+      const tCount = getPlaylistTrackCountFast(pl);
+      const vCount = getPlaylistVideoCountFast(pl.id);
       return {
         ...pl,
         media_type: pl.media_type || 'music',
@@ -1064,13 +1235,21 @@ export function registerCoreRpcHandlers(
   registerChannel('sync:delta', (sinceRev = 0, limit = 2000) =>
     getDeltaSyncBatch(Number(sinceRev) || 0, Number(limit) || 2000)
   );
-  registerChannel('sync:playback', (updates: PlaybackDeltaUpdate[]) =>
-    applyPlaybackDeltaSync(Array.isArray(updates) ? updates : [], getCallerContext())
-  );
-  registerChannel('sync:remoteDelta', (serverUrl?: string, authToken?: string) => {
+  registerChannel('sync:playback', (updates: PlaybackDeltaUpdate[], remoteServerUrl?: string) => {
+    if (remoteServerUrl) {
+      return remoteServerProvider.pushPlaybackToRemoteServer(
+        remoteServerUrl,
+        Array.isArray(updates) ? updates : []
+      );
+    }
+    return applyPlaybackDeltaSync(Array.isArray(updates) ? updates : [], getCallerContext());
+  });
+  registerChannel('sync:remoteDelta', (serverUrl?: string, authToken?: string, forceFull?: boolean) => {
     const url = resolveEffectiveRemoteServerUrl(serverUrl);
     if (!url) return { ok: false, skipped: true };
-    return remoteServerProvider.syncDeltaFromRemoteServer(url, authToken);
+    return remoteServerProvider.syncDeltaFromRemoteServer(url, authToken, {
+      forceFull: Boolean(forceFull),
+    });
   });
 
   // --- Standalone/Server auth default (overridden by electron/main.ts in GUI) ---
@@ -1083,36 +1262,73 @@ export function registerCoreRpcHandlers(
     supported: false,
   });
   registerChannel('auth:getState', serverAuth);
-  registerChannel('auth:login', serverAuth);
-  registerChannel('auth:logout', serverAuth);
+  registerChannel('auth:login', async (arg?: any) => {
+    if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
+      return handleRemoteAuthRpcAction(arg);
+    }
+    return serverAuth();
+  });
+  registerChannel('auth:logout', async (arg?: any) => {
+    if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
+      return handleRemoteAuthRpcAction(arg);
+    }
+    return serverAuth();
+  });
   registerChannel('auth:setRemoteToken', (token: string | null, serverUrl?: string) => {
     const cleanedToken = (token || '').trim();
     const cleanedUrl = normalizeConfiguredServerUrl(serverUrl);
-    saveSettings({
+    const saved = saveSettings({
       remoteServerToken: cleanedToken,
       ...(cleanedUrl ? { dockerServerUrl: cleanedUrl, clientSource: 'remote' } : {}),
     });
+    if (cleanedToken) {
+      triggerBackgroundRemoteSync(saved);
+    }
     return { ok: true };
   });
   registerChannel('auth:probeRemoteServer', async (serverUrl: string) => {
-    const base = String(serverUrl || '').trim().replace(/\/+$/, '');
+    const base = normalizeConfiguredServerUrl(serverUrl);
     if (!base) return { ok: false, error: 'Missing server URL.' };
-    const res = await fetch(`${base}/api/auth/info`);
-    if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}` };
+    try {
+      const res = await fetch(`${base}/api/auth/info`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        return { ok: false, error: `HTTP ${res.status}` };
+      }
+      const info = await res.json();
+      return { ok: true, info, serverUrl: base };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
     }
-    const info = await res.json();
-    return { ok: true, info };
   });
   registerChannel('auth:pinLogin', async (pin: string, serverUrl?: string) => {
-    const base = String(serverUrl || '').trim().replace(/\/+$/, '');
+    const base = normalizeConfiguredServerUrl(serverUrl);
     if (base) {
-      const res = await fetch(`${base}/api/auth/pin-login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin }),
-      });
-      return res.json();
+      try {
+        const res = await fetch(`${base}/api/auth/pin-login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin }),
+          signal: AbortSignal.timeout(8000),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          token?: string;
+          error?: string;
+        };
+        if (res.ok && json.ok && json.token) {
+          const saved = saveSettings({
+            remoteServerToken: String(json.token).trim(),
+            dockerServerUrl: base,
+            clientSource: 'remote',
+          });
+          triggerBackgroundRemoteSync(saved);
+        }
+        return res.ok ? json : { ok: false, error: json.error || `HTTP ${res.status}` };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || String(err) };
+      }
     }
     const storedHash = getStoredLocalPinHash();
     const ok = Boolean(storedHash && verifyLocalPin(String(pin || ''), storedHash));

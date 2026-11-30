@@ -1099,6 +1099,10 @@ export async function hydrateTrackMetadata(
   const db = getDb();
   const track = db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow | undefined;
   if (!track) return null;
+  const activeSettings = getSettings();
+  if (!isServerProfile(activeSettings.appMode) && activeSettings.clientSource === 'remote') {
+    return track;
+  }
   if (track.metadata_loaded === 1 && track.duration > 0) return track;
 
   const filePath = resolveReachableTrackPath(track);
@@ -1199,6 +1203,11 @@ export async function hydrateAlbumMetadata(artist: string, album: string): Promi
   const albumTracks = db
     .prepare('SELECT * FROM tracks WHERE artist = ? AND album = ? ORDER BY disc_num ASC, track_num ASC')
     .all(artist, album) as TrackRow[];
+
+  const activeSettings = getSettings();
+  if (!isServerProfile(activeSettings.appMode) && activeSettings.clientSource === 'remote') {
+    return albumTracks;
+  }
 
   let firstCoverExtracted = false;
   for (const t of albumTracks) {

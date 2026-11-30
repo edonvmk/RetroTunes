@@ -6,8 +6,10 @@ import { initDatabase, closeAllDatabases } from './db';
 import {
   getSettings,
   saveSettings,
+  redactSettingsForCaller,
   resolveAppMode,
   resolveEffectiveRemoteServerUrl,
+  resolveEffectiveRemoteServerToken,
 } from './settings';
 import {
   runLibraryScan,
@@ -46,10 +48,19 @@ import {
   logoutAuthentik,
 } from './auth/authentik';
 import { startMediaServer } from './mediaServer';
-import { registerCoreRpcHandlers, RpcHandlerFn } from './rpcHandlers';
+import {
+  registerCoreRpcHandlers,
+  handleRemoteAuthRpcAction,
+  triggerBackgroundRemoteSync,
+  RpcHandlerFn,
+} from './rpcHandlers';
 import { startUnifiedHttpServer, bootHeadlessServer } from './server';
 import { remoteServerProvider } from './providers/remoteServer';
-import { createLocalOwnerCallerContext, runWithCallerContext } from './auth/callerContext';
+import {
+  createLocalOwnerCallerContext,
+  getCallerContext,
+  runWithCallerContext,
+} from './auth/callerContext';
 import { ensureRbacSeeded } from './auth/rbac';
 import { logger } from './logger';
 import { platformDriver } from './platform';
@@ -163,11 +174,14 @@ function registerAllHandlers() {
   // --- Settings save triggers live LAN host server start/stop + watcher reconciliation ---
   registerChannel('settings:save', (partial) => {
     const prevMode = getSettings().appMode;
-    const saved = saveSettings(partial);
+    const sanitizedPartial = { ...(partial || {}) };
+    delete sanitizedPartial.remoteServerToken;
+    const saved = saveSettings(sanitizedPartial);
     syncOptionalLanServer(saved, {
       modeJustChanged: prevMode !== saved.appMode,
     });
     reconcileBackgroundWatchers(saved.appMode);
+    triggerBackgroundRemoteSync(saved);
     if (
       prevMode !== saved.appMode &&
       (saved.appMode === 'headless-client' || saved.appMode === 'headless-server')
@@ -178,13 +192,33 @@ function registerAllHandlers() {
         }
       }
     }
-    return saved;
+    return redactSettingsForCaller(saved, getCallerContext());
   });
 
-  // --- Authentik OIDC SSO ---
+  // --- Authentik OIDC SSO & Desktop Remote Auth ---
   registerChannel('auth:getState', () => getAuthentikAuthState(true));
-  registerChannel('auth:login', () => loginWithAuthentik(true));
-  registerChannel('auth:logout', () => logoutAuthentik(true));
+  ipcMain.removeHandler('auth:getState');
+  ipcMain.handle('auth:getState', async () => {
+    const state = await runWithCallerContext(createLocalOwnerCallerContext(), () =>
+      getAuthentikAuthState(true)
+    );
+    return {
+      ...state,
+      remoteServerToken: resolveEffectiveRemoteServerToken() || null,
+    };
+  });
+  registerChannel('auth:login', async (arg?: any) => {
+    if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
+      return handleRemoteAuthRpcAction(arg);
+    }
+    return loginWithAuthentik(true);
+  });
+  registerChannel('auth:logout', async (arg?: any) => {
+    if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
+      return handleRemoteAuthRpcAction(arg);
+    }
+    return logoutAuthentik(true);
+  });
 }
 
 let activeLanServer: {

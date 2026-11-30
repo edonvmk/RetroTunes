@@ -328,8 +328,11 @@ const SECRET_KEYS: (keyof AppSettings)[] = [
 const KEYCHAIN_SERVICE = 'com.retrotunes.epodsuite';
 
 export function normalizeConfiguredServerUrl(raw?: string | null): string {
-  const cleaned = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  let cleaned = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
   if (!cleaned || cleaned === 'https://rtunes-server.local:8443') return '';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `http://${cleaned}`;
+  }
   return cleaned;
 }
 

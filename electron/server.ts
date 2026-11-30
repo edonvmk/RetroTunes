@@ -333,6 +333,7 @@ export function startUnifiedHttpServer(
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, Authorization');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
       if (req.method === 'OPTIONS') {
         res.writeHead(204);
         res.end();
@@ -600,7 +601,8 @@ export function startUnifiedHttpServer(
             }
             const sinceRev = Number(reqUrl.searchParams.get('since_rev')) || 0;
             const limit = Math.min(5000, Math.max(1, Number(reqUrl.searchParams.get('limit')) || 2000));
-            const payload = getDeltaSyncBatch(sinceRev, limit);
+            const includeAuxiliary = reqUrl.searchParams.get('aux') === '1';
+            const payload = getDeltaSyncBatch(sinceRev, limit, { includeAuxiliary, caller });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(payload));
             return;

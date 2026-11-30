@@ -1,15 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
-  Pause,
-  SkipBack,
-  SkipForward,
-  Volume2,
-  VolumeX,
-  List,
-  Grid,
-  Layers,
-  Search,
   Music,
   Film,
   Tv,
@@ -32,12 +23,12 @@ import {
   Disc,
   CheckCircle2,
   X,
-  FileText,
   Upload,
   BookOpen,
   Headphones,
   Image,
   Video,
+  Layers,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -72,10 +63,14 @@ import {
   formatDuration,
   getConfiguredRemoteServerUrl,
   getMediaBaseUrl,
+  getStoredAuthToken,
   invokeRpc,
+  normalizeServerUrl,
   postPlaybackSync,
   probeRemoteServerAuth,
   resetSharedEventSource,
+  setConfiguredRemoteServerUrl,
+  setStoredAuthToken,
   subscribeEvent,
 } from './bridge';
 import { PreferencesModal } from './components/PreferencesModal';
@@ -97,6 +92,19 @@ import {
   UacViewSelection,
   UacWorkspaceView,
 } from './components/UacWorkspaceView';
+import { LcdPlaybackHeader } from './components/LcdPlaybackHeader';
+import {
+  CoverFlowStage,
+  TableColumnConfig,
+  VirtualizedAlbumGrid,
+  VirtualizedColumnPane,
+  VirtualizedTrackTable,
+  VirtualizedTrackTableHandle,
+} from './components/VirtualizedMediaViews';
+
+export type { TableColumnConfig };
+
+const TRACK_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 const EGeniusAtomIcon: React.FC<{ selected?: boolean; size?: number }> = ({
   selected = false,
@@ -159,33 +167,6 @@ type NavSelection =
   | { kind: 'uac_all_users' }
   | { kind: 'uac_approvals' };
 
-export interface TableColumnConfig {
-  id:
-    | 'track_num'
-    | 'cache'
-    | 'title'
-    | 'duration'
-    | 'artist'
-    | 'album'
-    | 'genre'
-    | 'year'
-    | 'rating'
-    | 'loved'
-    | 'lb_plays'
-    | 'lastfm_plays'
-    | 'audiodb_plays'
-    | 'combined_global_plays'
-    | 'rel_score'
-    | 'rarity_mult'
-    | 'final_score'
-    | 'play_count'
-    | 'format';
-  label: string;
-  visible: boolean;
-  width?: number;
-  sortKey?: keyof TrackRow;
-}
-
 const DEFAULT_TABLE_COLUMNS: TableColumnConfig[] = [
   { id: 'track_num', label: '#', visible: true, width: 52, sortKey: 'track_num' },
   { id: 'cache', label: 'Cache', visible: true, width: 52 },
@@ -237,23 +218,23 @@ export const App: React.FC = () => {
     playlistTracks.forEach((t, i) => map.set(t.id, i + 1));
     return map;
   }, [playlistTracks]);
-  const [draggedPlaylistIdx, setDraggedPlaylistIdx] = useState<number | null>(null);
-  const [dragOverPlaylistIdx, setDragOverPlaylistIdx] = useState<number | null>(null);
-  const [editingPlaylistPos, setEditingPlaylistPos] = useState<{ idx: number; value: string } | null>(null);
 
-  const reorderPlaylistTrack = async (fromIdx: number, toIdx: number) => {
-    if (nav.kind !== 'playlist' || fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
-    if (fromIdx >= playlistTracks.length || toIdx >= playlistTracks.length) return;
-    const next = [...playlistTracks];
-    const [moved] = next.splice(fromIdx, 1);
-    next.splice(toIdx, 0, moved);
-    setPlaylistTracks(next);
-    await invokeRpc(
-      'playlists:reorderTracks',
-      nav.id,
-      next.map((t) => t.id)
-    );
-  };
+  const reorderPlaylistTrack = useCallback(
+    async (fromIdx: number, toIdx: number) => {
+      if (nav.kind !== 'playlist' || fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+      if (fromIdx >= playlistTracks.length || toIdx >= playlistTracks.length) return;
+      const next = [...playlistTracks];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      setPlaylistTracks(next);
+      await invokeRpc(
+        'playlists:reorderTracks',
+        nav.id,
+        next.map((t) => t.id)
+      );
+    },
+    [nav, playlistTracks]
+  );
   const [playlistVideos, setPlaylistVideos] = useState<VideoRow[]>([]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
@@ -264,10 +245,6 @@ export const App: React.FC = () => {
   const [selectedArtist, setSelectedArtist] = useState<string>('All');
   const [selectedAlbum, setSelectedAlbum] = useState<string>('All');
   const [coverFlowIndex, setCoverFlowIndex] = useState<number>(0);
-  const [coverFlowRenderPos, setCoverFlowRenderPos] = useState<number>(0);
-  const coverFlowRenderPosRef = useRef<number>(0);
-  const coverFlowRafRef = useRef<number | null>(null);
-  const coverFlowWheelAccumRef = useRef<number>(0);
 
   // Sorting
   const [sortCol, setSortCol] = useState<keyof TrackRow>('artist');
@@ -282,13 +259,9 @@ export const App: React.FC = () => {
   const analyserRef = useRef<AnalyserNode | null>(null);
   const [currentTrack, setCurrentTrack] = useState<TrackRow | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [showRemainingTime, setShowRemainingTime] = useState(false);
   const [volume, setVolume] = useState(0.85);
   const [isMuted, setIsMuted] = useState(false);
   const [lcdMode, setLcdMode] = useState<'info' | 'spectrum' | 'db_sync' | 'epod_sync'>('info');
-  const [spectrumBars, setSpectrumBars] = useState<number[]>(new Array(28).fill(3));
   const [activeLyrics, setActiveLyrics] = useState<string | null>(null);
   const [showLyricsModal, setShowLyricsModal] = useState(false);
   const [activeVideo, setActiveVideo] = useState<VideoRow | null>(null);
@@ -335,7 +308,11 @@ export const App: React.FC = () => {
   const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean>>({});
   const [deviceCatalogs, setDeviceCatalogs] = useState<Record<string, DeviceCatalog>>({});
   const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([]);
-  const [hoveredTrackId, setHoveredTrackId] = useState<number | null>(null);
+  const selectedTrackIdSet = useMemo(() => new Set(selectedTrackIds), [selectedTrackIds]);
+  const trackTableRef = useRef<VirtualizedTrackTableHandle | null>(null);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshQueuedQueryRef = useRef<string | null>(null);
+  const isInitialSearchMountRef = useRef(true);
   const [smartExclusions, setSmartExclusions] = useState<
     { track: TrackRow; scope: 'playlist' | 'global' }[]
   >([]);
@@ -401,12 +378,24 @@ export const App: React.FC = () => {
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
   const hasRecordedPlayRef = useRef<number | null>(null);
 
-  // Pagination & Configurable Columns + TV Show Selection
-  const [visibleTrackLimit, setVisibleTrackLimit] = useState<number>(3000);
+  // Configurable Columns + TV Show Selection
   const [tableColumns, setTableColumns] = useState<TableColumnConfig[]>(DEFAULT_TABLE_COLUMNS);
   const [showColumnPopover, setShowColumnPopover] = useState<boolean>(false);
   const [selectedTvShow, setSelectedTvShow] = useState<string | null>(null);
   const [selectedTvSeason, setSelectedTvSeason] = useState<number | 'All'>('All');
+
+  const isRemoteClientMode =
+    settings?.appMode === 'client' && settings?.clientSource === 'remote';
+
+  const isDesktopRemoteClient = useMemo(
+    () =>
+      Boolean(
+        window.rtunesElectron &&
+          (settings?.appMode === 'client' || settings?.appMode === 'headless-client') &&
+          settings?.clientSource === 'remote'
+      ),
+    [settings?.appMode, settings?.clientSource]
+  );
 
   const isServerContext = useMemo(() => {
     if (!window.rtunesElectron) return true;
@@ -488,8 +477,8 @@ export const App: React.FC = () => {
     }
   };
 
-  // Initial load & IPC event subscriptions
-  const refreshAllData = async (q = searchQuery) => {
+  // Initial load & IPC event subscriptions (coalesced single-flight)
+  const runRefreshAllData = async (q: string) => {
     try {
       const [port, cfg, rt, auth, pls, devs, cStats] = await Promise.all([
         invokeRpc<number>('media:port'),
@@ -503,7 +492,33 @@ export const App: React.FC = () => {
       setMediaPort(port);
       setSettings(cfg);
       if (rt) setRuntimeInfo(rt);
+      const normalizedRemoteUrl = normalizeServerUrl(cfg.dockerServerUrl);
+      const isRemoteMode =
+        (cfg.appMode === 'client' || cfg.appMode === 'headless-client') &&
+        cfg.clientSource === 'remote' &&
+        Boolean(normalizedRemoteUrl);
+      if (isRemoteMode) {
+        const prevUrl = getConfiguredRemoteServerUrl();
+        const prevToken = getStoredAuthToken();
+        if (prevUrl !== normalizedRemoteUrl) {
+          setConfiguredRemoteServerUrl(normalizedRemoteUrl);
+        }
+        if (auth.remoteServerToken && !prevToken) {
+          await setStoredAuthToken(auth.remoteServerToken, normalizedRemoteUrl);
+        }
+        if (prevUrl !== normalizedRemoteUrl || (auth.remoteServerToken && !prevToken)) {
+          resetSharedEventSource();
+        }
+      }
       void refreshUacState(cfg);
+      if (isRemoteMode) {
+        void probeRemoteServerAuth(normalizedRemoteUrl)
+          .then((info) => {
+            setActiveAuthInfo(info);
+            setOnboardingServerUrl(normalizedRemoteUrl);
+          })
+          .catch(() => {});
+      }
       if (window.rtunesElectron && cfg.hasCompletedOnboarding === false && cfg.appMode === 'client') {
         setShowClientOnboardingModal(true);
       }
@@ -538,6 +553,59 @@ export const App: React.FC = () => {
       setPhotos(phs);
     } finally {
       setInitialLoading(false);
+    }
+  };
+
+  const refreshAllData = (q = searchQuery): Promise<void> => {
+    if (refreshInFlightRef.current) {
+      refreshQueuedQueryRef.current = q;
+      return refreshInFlightRef.current;
+    }
+    const p = (async () => {
+      try {
+        await runRefreshAllData(q);
+        while (refreshQueuedQueryRef.current !== null) {
+          const nextQ = refreshQueuedQueryRef.current;
+          refreshQueuedQueryRef.current = null;
+          await runRefreshAllData(nextQ);
+        }
+      } finally {
+        refreshInFlightRef.current = null;
+        refreshQueuedQueryRef.current = null;
+      }
+    })();
+    refreshInFlightRef.current = p;
+    return p;
+  };
+
+  const openServerAuthModal = async (
+    explicitUrl?: string,
+    explicitInfo?: RemoteAuthInfo | null
+  ) => {
+    const targetUrl =
+      normalizeServerUrl(explicitUrl) ||
+      normalizeServerUrl(settings?.dockerServerUrl) ||
+      getConfiguredRemoteServerUrl() ||
+      undefined;
+    if (targetUrl) {
+      setOnboardingServerUrl(targetUrl);
+    }
+    if (explicitInfo !== undefined) {
+      setActiveAuthInfo(explicitInfo);
+    }
+    try {
+      const info = await probeRemoteServerAuth(targetUrl);
+      setActiveAuthInfo(info);
+      if (info.needsSetup) {
+        setShowServerSetupModal(true);
+      } else {
+        setShowPinUnlockModal(true);
+      }
+    } catch {
+      if (explicitInfo === undefined) {
+        setActiveAuthInfo(null);
+      }
+      setShowPinUnlockModal(true);
     }
   };
 
@@ -681,21 +749,30 @@ export const App: React.FC = () => {
         }
       }
     );
-    const unsubLibraryUpdated = subscribeEvent<{ current_rev?: number }>(
-      'library:updated',
-      () => {
-        const remoteUrl = getConfiguredRemoteServerUrl();
-        if (remoteUrl && window.rtunesElectron) {
-          void invokeRpc('sync:remoteDelta', remoteUrl)
-            .catch(() => {})
-            .finally(() => {
-              void refreshAllData();
-            });
-        } else {
-          void refreshAllData();
-        }
+    const unsubLibraryUpdated = subscribeEvent<{
+      current_rev?: number;
+      source?: string;
+      _fromRemoteSse?: boolean;
+    }>('library:updated', (payload) => {
+      if (payload?.source === 'local-track-state' && !payload?._fromRemoteSse) {
+        void invokeRpc<PlaylistRow[]>('playlists:list')
+          .then((pls) => {
+            if (Array.isArray(pls)) setPlaylists(pls);
+          })
+          .catch(() => {});
+        return;
       }
-    );
+      if (payload?.source === 'remote-delta-applied') {
+        void refreshAllData();
+        return;
+      }
+      const remoteUrl = getConfiguredRemoteServerUrl();
+      if (payload?._fromRemoteSse && remoteUrl && window.rtunesElectron) {
+        void invokeRpc('sync:remoteDelta', remoteUrl).catch(() => {});
+        return;
+      }
+      void refreshAllData();
+    });
     const unsubUacPerms = subscribeEvent('uac:permissions-updated', () => {
       void refreshUacState();
     });
@@ -711,26 +788,11 @@ export const App: React.FC = () => {
 
     const initialRemoteUrl = getConfiguredRemoteServerUrl();
     if (initialRemoteUrl && window.rtunesElectron) {
-      void invokeRpc('sync:remoteDelta', initialRemoteUrl)
-        .then(() => refreshAllData())
-        .catch(() => {});
+      void invokeRpc('sync:remoteDelta', initialRemoteUrl).catch(() => {});
     }
 
     const handleAuthRequired = () => {
-      if (!window.rtunesElectron) {
-        void probeRemoteServerAuth()
-          .then((info) => {
-            setActiveAuthInfo(info);
-            if (info.needsSetup) {
-              setShowServerSetupModal(true);
-            } else {
-              setShowPinUnlockModal(true);
-            }
-          })
-          .catch(() => {
-            setShowPinUnlockModal(true);
-          });
-      }
+      void openServerAuthModal();
     };
     window.addEventListener('rtunes:auth-required', handleAuthRequired);
 
@@ -837,7 +899,10 @@ export const App: React.FC = () => {
 
   // Search debounce via SQLite FTS5
   useEffect(() => {
-    setVisibleTrackLimit(3000);
+    if (isInitialSearchMountRef.current) {
+      isInitialSearchMountRef.current = false;
+      return;
+    }
     const timer = setTimeout(async () => {
       const [trks, vids] = await Promise.all([
         invokeRpc<TrackRow[]>('tracks:search', searchQuery, 200000),
@@ -850,14 +915,17 @@ export const App: React.FC = () => {
   }, [searchQuery]);
 
   useEffect(() => {
-    setVisibleTrackLimit(3000);
+    if (!settings || isRemoteClientMode) return;
     if (selectedArtist !== 'All' && selectedAlbum !== 'All') {
-      void invokeRpc('tracks:hydrateAlbum', selectedArtist, selectedAlbum).then(async () => {
-        const refreshed = await invokeRpc<TrackRow[]>('tracks:search', searchQuery, 200000);
-        setTracks(refreshed);
-      });
+      void invokeRpc<TrackRow[]>('tracks:hydrateAlbum', selectedArtist, selectedAlbum).then(
+        (hydratedRows) => {
+          if (!Array.isArray(hydratedRows) || hydratedRows.length === 0) return;
+          const byId = new Map(hydratedRows.map((r) => [r.id, r]));
+          setTracks((prev) => prev.map((t) => byId.get(t.id) || t));
+        }
+      );
     }
-  }, [selectedArtist, selectedAlbum]);
+  }, [selectedArtist, selectedAlbum, settings, isRemoteClientMode]);
 
   useEffect(() => {
     if (nav.kind === 'playlist') {
@@ -1003,28 +1071,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // Web Audio API Spectrum Visualizer Loop
-  useEffect(() => {
-    if (lcdMode !== 'spectrum' || !isPlaying) return;
-    let rafId = 0;
-    const updateSpectrum = () => {
-      if (analyserRef.current) {
-        const data = new Uint8Array(analyserRef.current.frequencyBinCount);
-        analyserRef.current.getByteFrequencyData(data);
-        const bars: number[] = [];
-        const step = Math.max(1, Math.floor(data.length / 28));
-        for (let i = 0; i < 28; i++) {
-          const val = data[i * step] || 0;
-          bars.push(Math.max(2, Math.round((val / 255) * 28)));
-        }
-        setSpectrumBars(bars);
-      }
-      rafId = requestAnimationFrame(updateSpectrum);
-    };
-    rafId = requestAnimationFrame(updateSpectrum);
-    return () => cancelAnimationFrame(rafId);
-  }, [lcdMode, isPlaying]);
-
   // Active track list based on navigation & column browser filters
   const baseTrackList = nav.kind === 'playlist' ? playlistTracks : tracks;
 
@@ -1088,69 +1134,24 @@ export const App: React.FC = () => {
     return Array.from(map.values());
   }, [baseTrackList]);
 
-  // On-demand hydration when user focuses an album in Cover Flow
+  // On-demand hydration when user focuses an album in Cover Flow (local library only)
   useEffect(() => {
+    if (!settings || isRemoteClientMode) return;
     const activeAlbum = distinctAlbums[coverFlowIndex];
     if (activeAlbum && activeAlbum.tracks.some((t) => !t.metadata_loaded)) {
       const timer = setTimeout(async () => {
-        await invokeRpc('tracks:hydrateAlbum', activeAlbum.artist, activeAlbum.album);
-        const refreshed = await invokeRpc<TrackRow[]>('tracks:search', searchQuery, 200000);
-        setTracks(refreshed);
+        const hydratedRows = await invokeRpc<TrackRow[]>(
+          'tracks:hydrateAlbum',
+          activeAlbum.artist,
+          activeAlbum.album
+        );
+        if (!Array.isArray(hydratedRows) || hydratedRows.length === 0) return;
+        const byId = new Map(hydratedRows.map((r) => [r.id, r]));
+        setTracks((prev) => prev.map((t) => byId.get(t.id) || t));
       }, 180);
       return () => clearTimeout(timer);
     }
-  }, [coverFlowIndex, distinctAlbums.length]);
-
-  // Smoothly sweep Cover Flow 3D position toward target coverFlowIndex
-  useEffect(() => {
-    if (coverFlowRafRef.current !== null) {
-      cancelAnimationFrame(coverFlowRafRef.current);
-      coverFlowRafRef.current = null;
-    }
-
-    const current = coverFlowRenderPosRef.current;
-    const target = coverFlowIndex;
-    const rawDelta = target - current;
-
-    if (Math.abs(rawDelta) < 0.002) {
-      coverFlowRenderPosRef.current = target;
-      setCoverFlowRenderPos(target);
-      return;
-    }
-
-    // For large jumps (e.g., selecting a track far away or dragging the slider),
-    // fast-forward the start of the sweep so it visibly glides through ~18 covers into the target.
-    const startPos =
-      Math.abs(rawDelta) > 20 ? target - Math.sign(rawDelta) * 18 : current;
-    const travel = target - startPos;
-    const durationMs = Math.min(540, Math.max(210, 175 + Math.abs(travel) * 20));
-    const startTime = performance.now();
-
-    const step = (now: number) => {
-      const elapsed = now - startTime;
-      const t = Math.min(1, elapsed / durationMs);
-      // Cubic ease-out for Apple-like decelerating sweep
-      const eased = 1 - Math.pow(1 - t, 3);
-      const nextPos = startPos + travel * eased;
-      coverFlowRenderPosRef.current = nextPos;
-      setCoverFlowRenderPos(nextPos);
-      if (t < 1) {
-        coverFlowRafRef.current = requestAnimationFrame(step);
-      } else {
-        coverFlowRenderPosRef.current = target;
-        setCoverFlowRenderPos(target);
-        coverFlowRafRef.current = null;
-      }
-    };
-
-    coverFlowRafRef.current = requestAnimationFrame(step);
-    return () => {
-      if (coverFlowRafRef.current !== null) {
-        cancelAnimationFrame(coverFlowRafRef.current);
-        coverFlowRafRef.current = null;
-      }
-    };
-  }, [coverFlowIndex]);
+  }, [coverFlowIndex, distinctAlbums.length, settings, isRemoteClientMode]);
 
   // Grouped TV Shows hierarchy (Show -> Seasons -> Episodes)
   const groupedTvShows = useMemo(() => {
@@ -1189,30 +1190,34 @@ export const App: React.FC = () => {
   }, [videos]);
 
   const filteredTracks = useMemo(() => {
-    let list = [...baseTrackList];
+    let list = baseTrackList;
     if (viewMode === 'list') {
-      if (selectedGenre !== 'All') list = list.filter((t) => t.genre === selectedGenre);
-      if (selectedArtist !== 'All') list = list.filter((t) => t.artist === selectedArtist);
-      if (selectedAlbum !== 'All') list = list.filter((t) => t.album === selectedAlbum);
-    } else if (viewMode === 'coverflow' && distinctAlbums[coverFlowIndex]) {
-      // Highlight or filter if desired; in Cover Flow, all tracks are shown or filtered by selected album
+      if (selectedGenre !== 'All' || selectedArtist !== 'All' || selectedAlbum !== 'All') {
+        list = baseTrackList.filter(
+          (t) =>
+            (selectedGenre === 'All' || t.genre === selectedGenre) &&
+            (selectedArtist === 'All' || t.artist === selectedArtist) &&
+            (selectedAlbum === 'All' || t.album === selectedAlbum)
+        );
+      }
     }
 
-    // Preserve playlist added/position order by default when viewing a playlist
-    if (nav.kind === 'playlist' && sortCol === 'artist' && sortAsc) {
+    // Preserve playlist added/position order or SQLite default artist/album/disc/track order
+    if (sortCol === 'artist' && sortAsc) {
       return list;
     }
 
+    const sorted = [...list];
     if (nav.kind === 'playlist' && sortCol === 'track_num') {
-      list.sort((a, b) => {
+      sorted.sort((a, b) => {
         const pa = playlistPositionMap.get(a.id) ?? 0;
         const pb = playlistPositionMap.get(b.id) ?? 0;
         return sortAsc ? pa - pb : pb - pa;
       });
-      return list;
+      return sorted;
     }
 
-    list.sort((a, b) => {
+    sorted.sort((a, b) => {
       const va = a[sortCol];
       const vb = b[sortCol];
       if (va === vb) return (a.track_num || 0) - (b.track_num || 0);
@@ -1221,87 +1226,134 @@ export const App: React.FC = () => {
       const cmp =
         typeof va === 'number' && typeof vb === 'number'
           ? va - vb
-          : String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' });
+          : TRACK_COLLATOR.compare(String(va), String(vb));
       return sortAsc ? cmp : -cmp;
     });
 
-    return list;
+    return sorted;
   }, [baseTrackList, nav.kind, viewMode, selectedGenre, selectedArtist, selectedAlbum, sortCol, sortAsc, playlistPositionMap]);
 
-  const getArtworkUrl = (coverArtPath?: string | null) => {
-    const base = getMediaBaseUrl(mediaPort);
-    if (!coverArtPath || !base) return null;
-    return appendAuthTokenParam(`${base}/artwork?path=${encodeURIComponent(coverArtPath)}`);
-  };
+  const filteredTrackIndexMap = useMemo(() => {
+    const map = new Map<number, number>();
+    filteredTracks.forEach((t, i) => map.set(t.id, i));
+    return map;
+  }, [filteredTracks]);
 
-  const openTrackContextMenu = (
-    e: React.MouseEvent,
-    track: TrackRow,
-    playlist?: PlaylistRow
-  ) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setSelectedTrackIds([track.id]);
-    setContextMenu({
-      x: e.clientX,
-      y: e.clientY,
-      kind: playlist ? (playlist.is_smart ? 'smart_track' : 'playlist_track') : 'track',
-      track,
-      playlistId: playlist?.id,
-    });
-  };
-
-  const jumpToLibraryTrack = (target: TrackRow) => {
-    setNav({ kind: 'music' });
-    setSearchQuery('');
-    setSelectedGenre('All');
-    setSelectedArtist('All');
-    setSelectedAlbum('All');
-    setSelectedTrackIds([target.id]);
-    const idxInAll = tracks.findIndex((t) => t.id === target.id);
-    if (idxInAll >= visibleTrackLimit) {
-      setVisibleTrackLimit(idxInAll + 100);
+  const { totalBytes, totalDurationSec } = useMemo(() => {
+    let bytes = 0;
+    let secs = 0;
+    for (let i = 0; i < filteredTracks.length; i++) {
+      bytes += filteredTracks[i].file_size || 0;
+      secs += filteredTracks[i].duration || 0;
     }
-    const albumIdx = distinctAlbums.findIndex(
-      (a) =>
-        a.album.toLowerCase() === (target.album || '').toLowerCase() &&
-        a.artist.toLowerCase() === (target.artist || '').toLowerCase()
-    );
-    if (albumIdx >= 0) {
-      setCoverFlowIndex(albumIdx);
-    }
-    setTimeout(() => {
-      const row = document.querySelector(`tr[data-track-id="${target.id}"]`);
-      row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    }, 60);
-  };
+    return { totalBytes: bytes, totalDurationSec: secs };
+  }, [filteredTracks]);
 
-  const handleLcdArtistClick = (artistName: string) => {
-    if (!artistName) return;
-    if (settings?.lcdArtistClickBehavior === 'filter') {
+  const { movieCount, musicVideoCount } = useMemo(() => {
+    let movies = 0;
+    let mvs = 0;
+    for (let i = 0; i < videos.length; i++) {
+      if (videos[i].type === 'movie') movies++;
+      else if (videos[i].type === 'music_video') mvs++;
+    }
+    return { movieCount: movies, musicVideoCount: mvs };
+  }, [videos]);
+
+  const getArtworkUrl = useCallback(
+    (coverArtPath?: string | null) => {
+      if (!coverArtPath) return null;
+      if (window.rtunesElectron && mediaPort && /^[a-zA-Z]:[\\/]/.test(coverArtPath)) {
+        return `http://127.0.0.1:${mediaPort}/artwork?path=${encodeURIComponent(coverArtPath)}`;
+      }
+      const base = getMediaBaseUrl(mediaPort);
+      if (!base) return null;
+      return appendAuthTokenParam(`${base}/artwork?path=${encodeURIComponent(coverArtPath)}`);
+    },
+    [mediaPort]
+  );
+
+  const openTrackContextMenu = useCallback(
+    (e: React.MouseEvent, track: TrackRow, playlist?: PlaylistRow) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setSelectedTrackIds([track.id]);
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        kind: playlist ? (playlist.is_smart ? 'smart_track' : 'playlist_track') : 'track',
+        track,
+        playlistId: playlist?.id,
+      });
+    },
+    []
+  );
+
+  const filteredTracksRef = useRef<TrackRow[]>(filteredTracks);
+  filteredTracksRef.current = filteredTracks;
+  const filteredTrackIndexMapRef = useRef<Map<number, number>>(filteredTrackIndexMap);
+  filteredTrackIndexMapRef.current = filteredTrackIndexMap;
+  const currentTrackRef = useRef<TrackRow | null>(currentTrack);
+  currentTrackRef.current = currentTrack;
+
+  const jumpToLibraryTrack = useCallback(
+    (target: TrackRow) => {
       setNav({ kind: 'music' });
       setSearchQuery('');
       setSelectedGenre('All');
+      setSelectedArtist('All');
       setSelectedAlbum('All');
-      setSelectedArtist(artistName);
-      if (viewMode === 'coverflow') {
-        setViewMode('list');
+      setSelectedTrackIds([target.id]);
+      const albumIdx = distinctAlbums.findIndex(
+        (a) =>
+          a.album.toLowerCase() === (target.album || '').toLowerCase() &&
+          a.artist.toLowerCase() === (target.artist || '').toLowerCase()
+      );
+      if (albumIdx >= 0) {
+        setCoverFlowIndex(albumIdx);
       }
-      return;
-    }
-    const targetLower = artistName.trim().toLowerCase();
-    const firstMatch =
-      tracks.find((t) => (t.artist || '').trim().toLowerCase() === targetLower) || currentTrack;
-    if (firstMatch) {
-      jumpToLibraryTrack(firstMatch);
-    }
-  };
+      setTimeout(() => {
+        const idx = filteredTrackIndexMapRef.current.get(target.id);
+        if (idx !== undefined) {
+          trackTableRef.current?.scrollToIndex(idx);
+        }
+      }, 80);
+    },
+    [distinctAlbums]
+  );
+
+  const handleLcdArtistClick = useCallback(
+    (artistName: string) => {
+      if (!artistName) return;
+      if (settings?.lcdArtistClickBehavior === 'filter') {
+        setNav({ kind: 'music' });
+        setSearchQuery('');
+        setSelectedGenre('All');
+        setSelectedAlbum('All');
+        setSelectedArtist(artistName);
+        if (viewMode === 'coverflow') {
+          setViewMode('list');
+        }
+        return;
+      }
+      const targetLower = artistName.trim().toLowerCase();
+      const firstMatch =
+        tracks.find((t) => (t.artist || '').trim().toLowerCase() === targetLower) || currentTrack;
+      if (firstMatch) {
+        jumpToLibraryTrack(firstMatch);
+      }
+    },
+    [settings?.lcdArtistClickBehavior, viewMode, tracks, currentTrack, jumpToLibraryTrack]
+  );
 
   // Dual-buffer next-track preloader helpers
-  const buildTrackStreamUrl = (track: TrackRow, base: string) =>
-    appendAuthTokenParam(
+  const buildTrackStreamUrl = (track: TrackRow, base: string) => {
+    if (window.rtunesElectron && mediaPort && track.local_cache_path) {
+      return `http://127.0.0.1:${mediaPort}/track?id=${track.id}`;
+    }
+    return appendAuthTokenParam(
       `${base}/track?id=${track.id}${track.track_uid ? `&uid=${encodeURIComponent(track.track_uid)}` : ''}`
     );
+  };
 
   const resetPreloader = () => {
     preloadedTrackKeyRef.current = null;
@@ -1363,10 +1415,12 @@ export const App: React.FC = () => {
       await audioRef.current.play();
       setIsPlaying(true);
       hasRecordedPlayRef.current = null;
-      const hydrated = await invokeRpc<TrackRow>('tracks:hydrate', track.id);
-      if (hydrated) {
-        setTracks((prev) => prev.map((t) => (t.id === hydrated.id ? hydrated : t)));
-        setCurrentTrack(hydrated);
+      if (!isRemoteClientMode) {
+        const hydrated = await invokeRpc<TrackRow>('tracks:hydrate', track.id);
+        if (hydrated) {
+          setTracks((prev) => prev.map((t) => (t.id === hydrated.id ? hydrated : t)));
+          setCurrentTrack(hydrated);
+        }
       }
       const lrc = await invokeRpc<string | null>('tracks:getLyrics', track.id);
       setActiveLyrics(lrc);
@@ -1392,7 +1446,7 @@ export const App: React.FC = () => {
 
   const playNext = () => {
     if (!currentTrack || filteredTracks.length === 0) return;
-    const idx = filteredTracks.findIndex((t) => t.id === currentTrack.id);
+    const idx = filteredTrackIndexMap.get(currentTrack.id) ?? -1;
     const nextIdx = (idx + 1) % filteredTracks.length;
     void playTrack(filteredTracks[nextIdx]);
   };
@@ -1403,7 +1457,7 @@ export const App: React.FC = () => {
       audioRef.current.currentTime = 0;
       return;
     }
-    const idx = filteredTracks.findIndex((t) => t.id === currentTrack.id);
+    const idx = filteredTrackIndexMap.get(currentTrack.id) ?? 0;
     const prevIdx = (idx - 1 + filteredTracks.length) % filteredTracks.length;
     void playTrack(filteredTracks[prevIdx]);
   };
@@ -1468,13 +1522,48 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleToggleTrackCache = async (track: TrackRow) => {
+  const handleToggleTrackCache = useCallback(async (track: TrackRow) => {
     const nextKeep = !track.keep_cached;
     if (!checkLocalCacheQuotaBeforePin(nextKeep)) return;
-    await invokeRpc('cache:toggleTrack', track.id, nextKeep);
-    const refreshed = await invokeRpc<TrackRow[]>('tracks:search', searchQuery, 200000);
-    setTracks(refreshed);
-  };
+    const nextKeepNum = nextKeep ? 1 : 0;
+    setTracks((prev) =>
+      prev.map((t) => (t.id === track.id ? { ...t, keep_cached: nextKeepNum } : t))
+    );
+    setPlaylistTracks((prev) =>
+      prev.map((t) => (t.id === track.id ? { ...t, keep_cached: nextKeepNum } : t))
+    );
+    const stats = await invokeRpc<CacheStats>('cache:toggleTrack', track.id, nextKeep);
+    if (stats) {
+      setCacheStats(stats);
+    }
+  }, [effectivePerms.localCacheTier, effectivePerms.localCacheLimitMb, cacheStats?.usedBytes]);
+
+  const handleRemoveTrackFromPlaylist = useCallback(
+    async (playlist: PlaylistRow, track: TrackRow) => {
+      await invokeRpc('playlists:removeTrack', playlist.id, track.id);
+      const [trks, updatedPls] = await Promise.all([
+        invokeRpc<TrackRow[]>('playlists:getTracks', playlist.id),
+        invokeRpc<PlaylistRow[]>('playlists:list'),
+      ]);
+      setPlaylistTracks(trks);
+      setPlaylists(updatedPls);
+      showToast(`Removed "${track.title}" from "${playlist.name}".`);
+    },
+    []
+  );
+
+  const handleRemoveVideoFromPlaylist = useCallback(
+    async (playlistId: number, videoId: number) => {
+      await invokeRpc('playlists:removeVideo', playlistId, videoId);
+      const [updatedVids, updatedPls] = await Promise.all([
+        invokeRpc<VideoRow[]>('playlists:getVideos', playlistId),
+        invokeRpc<PlaylistRow[]>('playlists:list'),
+      ]);
+      setPlaylistVideos(updatedVids);
+      setPlaylists(updatedPls);
+    },
+    []
+  );
 
   const saveColumnConfig = async (nextCols: TableColumnConfig[]) => {
     setTableColumns(nextCols);
@@ -1504,18 +1593,41 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSortHeader = (col: keyof TrackRow) => {
-    if (sortCol === col) {
-      setSortAsc(!sortAsc);
-    } else {
-      setSortCol(col);
+  const handleSortHeader = useCallback((col: keyof TrackRow) => {
+    setSortCol((prevCol) => {
+      if (prevCol === col) {
+        setSortAsc((prevAsc) => !prevAsc);
+        return prevCol;
+      }
       setSortAsc(true);
-    }
-  };
+      return col;
+    });
+  }, []);
 
-  // Summary stats for bottom metal bar
-  const totalBytes = filteredTracks.reduce((acc, t) => acc + (t.file_size || 0), 0);
-  const totalDurationSec = filteredTracks.reduce((acc, t) => acc + (t.duration || 0), 0);
+  const handleHeaderTrackContextMenu = useCallback(
+    (e: React.MouseEvent, track: TrackRow) => {
+      const activePl = nav.kind === 'playlist' ? playlists.find((p) => p.id === nav.id) : undefined;
+      openTrackContextMenu(e, track, activePl);
+    },
+    [nav, playlists, openTrackContextMenu]
+  );
+
+  const handleVolumeChange = useCallback((nextVol: number) => {
+    setVolume(nextVol);
+    setIsMuted(false);
+    if (audioRef.current) audioRef.current.volume = nextVol;
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setIsMuted((prevMute) => {
+      const nextMute = !prevMute;
+      if (audioRef.current) audioRef.current.volume = nextMute ? 0 : volume;
+      return nextMute;
+    });
+  }, [volume]);
+
+  const handleOpenLyricsModal = useCallback(() => setShowLyricsModal(true), []);
+  const handleOpenPreferencesModal = useCallback(() => setShowPreferences(true), []);
 
   return (
     <div className="rtunes-app">
@@ -1525,15 +1637,15 @@ export const App: React.FC = () => {
         crossOrigin="anonymous"
         onTimeUpdate={() => {
           const ct = audioRef.current?.currentTime || 0;
-          const dur = audioRef.current?.duration || currentTrack?.duration || 0;
-          setCurrentTime(ct);
+          const activeTrack = currentTrackRef.current;
+          const dur = audioRef.current?.duration || activeTrack?.duration || 0;
           if (
-            currentTrack &&
-            hasRecordedPlayRef.current !== currentTrack.id &&
+            activeTrack &&
+            hasRecordedPlayRef.current !== activeTrack.id &&
             ((dur > 0 && ct >= dur * 0.5) || ct >= 240)
           ) {
-            hasRecordedPlayRef.current = currentTrack.id;
-            void invokeRpc<TrackRow>('tracks:recordPlay', currentTrack.id).then((updated) => {
+            hasRecordedPlayRef.current = activeTrack.id;
+            void invokeRpc<TrackRow>('tracks:recordPlay', activeTrack.id).then((updated) => {
               if (updated) {
                 setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
                 setCurrentTrack(updated);
@@ -1551,16 +1663,17 @@ export const App: React.FC = () => {
           }
 
           // Preload next queued track into standby buffer at 75% progress or 15s remaining
+          const list = filteredTracksRef.current;
           if (
-            currentTrack &&
-            filteredTracks.length > 1 &&
+            activeTrack &&
+            list.length > 1 &&
             dur > 0 &&
             (ct >= dur * 0.75 || dur - ct <= 15) &&
             preloadAudioRef.current
           ) {
-            const idx = filteredTracks.findIndex((t) => t.id === currentTrack.id);
-            const nextTrack = idx >= 0 ? filteredTracks[(idx + 1) % filteredTracks.length] : null;
-            if (nextTrack && nextTrack.id !== currentTrack.id) {
+            const idx = filteredTrackIndexMapRef.current.get(activeTrack.id) ?? -1;
+            const nextTrack = idx >= 0 ? list[(idx + 1) % list.length] : null;
+            if (nextTrack && nextTrack.id !== activeTrack.id) {
               const nextKey = String(nextTrack.track_uid || nextTrack.id);
               const base = getMediaBaseUrl(mediaPort);
               if (base && preloadedTrackKeyRef.current !== nextKey) {
@@ -1574,7 +1687,6 @@ export const App: React.FC = () => {
             }
           }
         }}
-        onLoadedMetadata={() => setDuration(audioRef.current?.duration || currentTrack?.duration || 0)}
         onEnded={playNext}
       />
       <audio
@@ -1587,407 +1699,38 @@ export const App: React.FC = () => {
       {/* =====================================================================
           TOP BRUSHED METAL BAR & INSET GREEN-YELLOW LCD PANEL (Section 1 & 2)
           ===================================================================== */}
-      <header className="top-chrome">
-        {/* Left: Transport & Volume */}
-        <div className="transport-cluster no-drag">
-          <div className="transport-buttons">
-            <button className="metal-circle-btn" onClick={playPrev} title="Previous Track">
-              <SkipBack size={13} fill="#2f353f" />
-            </button>
-            <button
-              className="metal-circle-btn play-main"
-              onClick={togglePlayPause}
-              title={isPlaying ? 'Pause' : 'Play'}
-            >
-              {isPlaying ? (
-                <Pause size={16} fill="#2f353f" />
-              ) : (
-                <Play size={16} fill="#2f353f" style={{ marginLeft: 2 }} />
-              )}
-            </button>
-            <button className="metal-circle-btn" onClick={playNext} title="Next Track">
-              <SkipForward size={13} fill="#2f353f" />
-            </button>
-          </div>
-
-          <div className="volume-control">
-            <button
-              style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0, color: '#363d48' }}
-              onClick={() => {
-                const nextMute = !isMuted;
-                setIsMuted(nextMute);
-                if (audioRef.current) audioRef.current.volume = nextMute ? 0 : volume;
-              }}
-            >
-              {isMuted || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
-            </button>
-            <input
-              type="range"
-              className="aqua-slider"
-              min={0}
-              max={1}
-              step={0.01}
-              value={isMuted ? 0 : volume}
-              onChange={(e) => {
-                const v = parseFloat(e.target.value);
-                setVolume(v);
-                setIsMuted(false);
-                if (audioRef.current) audioRef.current.volume = v;
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Center: Inset Green-Yellow Retro LCD Display */}
-        <div
-          className="lcd-panel no-drag"
-          onContextMenu={(e) => {
-            if (!currentTrack) return;
-            const activePlaylist =
-              nav.kind === 'playlist' ? playlists.find((p) => p.id === nav.id) : undefined;
-            openTrackContextMenu(e, currentTrack, activePlaylist);
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 2,
-              marginRight: 8,
-            }}
-          >
-            <div style={{ display: 'flex', gap: 2 }}>
-              <button
-                className="lcd-mode-btn"
-                style={{
-                  width: 'auto',
-                  height: 15,
-                  padding: '0 4px',
-                  fontSize: 8.5,
-                  fontWeight: 700,
-                  marginRight: 0,
-                  background: lcdMode === 'info' ? 'rgba(30,43,24,0.28)' : 'rgba(30,43,24,0.08)',
-                }}
-                onClick={() => setLcdMode('info')}
-                title="Show Currently Playing"
-              >
-                PLAY
-              </button>
-              <button
-                className="lcd-mode-btn"
-                style={{
-                  width: 'auto',
-                  height: 15,
-                  padding: '0 4px',
-                  fontSize: 8.5,
-                  fontWeight: 700,
-                  marginRight: 0,
-                  background: lcdMode === 'spectrum' ? 'rgba(30,43,24,0.28)' : 'rgba(30,43,24,0.08)',
-                }}
-                onClick={() => setLcdMode('spectrum')}
-                title="Show Real-Time Audio Spectrum"
-              >
-                EQ
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 2 }}>
-              <button
-                className="lcd-mode-btn"
-                style={{
-                  width: 'auto',
-                  height: 15,
-                  padding: '0 4px',
-                  fontSize: 8.5,
-                  fontWeight: 700,
-                  marginRight: 0,
-                  background: lcdMode === 'db_sync' ? 'rgba(30,43,24,0.28)' : 'rgba(30,43,24,0.08)',
-                }}
-                onClick={() => setLcdMode('db_sync')}
-                title="Show Database Indexing & Hydration Status"
-              >
-                {indexProgress.running ? 'DB●' : 'DB'}
-              </button>
-              <button
-                className="lcd-mode-btn"
-                style={{
-                  width: 'auto',
-                  height: 15,
-                  padding: '0 4px',
-                  fontSize: 8.5,
-                  fontWeight: 700,
-                  marginRight: 0,
-                  background: lcdMode === 'epod_sync' ? 'rgba(30,43,24,0.28)' : 'rgba(30,43,24,0.08)',
-                }}
-                onClick={() => setLcdMode('epod_sync')}
-                title="Show ePod Sync Status"
-              >
-                {syncProgress.running ? 'ePod●' : 'ePod'}
-              </button>
-            </div>
-          </div>
-
-          {lcdMode === 'db_sync' ? (
-            <div className="lcd-content">
-              <div className="lcd-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span>
-                  {indexProgress.running
-                    ? indexProgress.phase === 'artists'
-                      ? 'DB Sync — Step 1/3: Scanning Artists...'
-                      : indexProgress.phase === 'albums'
-                      ? 'DB Sync — Step 2/3: Building Album Directory...'
-                      : 'DB Sync — Step 3/3: Indexing Songs...'
-                    : `DB Sync Idle (${tracks.length.toLocaleString()} Songs • ${videos.length.toLocaleString()} Videos)`}
-                </span>
-                {indexProgress.running ? (
-                  <button
-                    className="aqua-btn"
-                    style={{ padding: '0 6px', fontSize: 9.5, height: 16 }}
-                    onClick={() => void invokeRpc('indexer:cancel')}
-                  >
-                    Stop
-                  </button>
-                ) : (
-                  <button
-                    className="aqua-btn"
-                    style={{ padding: '0 6px', fontSize: 9.5, height: 16 }}
-                    onClick={() => void invokeRpc('indexer:scan')}
-                  >
-                    Rescan
-                  </button>
-                )}
-              </div>
-              <div className="lcd-subtitle">
-                {indexProgress.running
-                  ? indexProgress.currentFile
-                  : indexProgress.currentFile || 'Library SQLite + FTS5 index verified & up to date'}
-              </div>
-              <div className="lcd-scrubber-track" style={{ width: '90%' }}>
-                <div
-                  className="lcd-scrubber-fill"
-                  style={{
-                    width: `${
-                      indexProgress.running
-                        ? indexProgress.total > 0
-                          ? Math.min(100, Math.round((indexProgress.processed / Math.max(1, indexProgress.total)) * 100))
-                          : 50
-                        : 100
-                    }%`,
-                  }}
-                />
-              </div>
-            </div>
-          ) : lcdMode === 'epod_sync' ? (
-            <div className="lcd-content">
-              <div className="lcd-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span>
-                  {syncProgress.running
-                    ? `ePod Sync: ${syncProgress.stage} (${syncProgress.processed}/${syncProgress.total})`
-                    : devices.length > 0
-                    ? `ePod Ready: ${devices[0].name} (${syncProgress.stage || 'Idle'})`
-                    : 'No ePod Connected'}
-                </span>
-                {syncProgress.running ? (
-                  <button
-                    className="aqua-btn"
-                    style={{ padding: '0 6px', fontSize: 9.5, height: 16 }}
-                    onClick={() => void invokeRpc('devices:cancelSync')}
-                  >
-                    Stop
-                  </button>
-                ) : devices.length > 0 ? (
-                  <button
-                    className="aqua-btn"
-                    style={{ padding: '0 6px', fontSize: 9.5, height: 16 }}
-                    onClick={() => void invokeRpc('devices:sync', devices[0].uuid)}
-                  >
-                    Sync Now
-                  </button>
-                ) : null}
-              </div>
-              <div className="lcd-subtitle">
-                {syncProgress.running
-                  ? syncProgress.currentFile
-                  : syncProgress.currentFile ||
-                    (devices.length > 0
-                      ? `Mounted at ${devices[0].mount_path}`
-                      : 'Connect your ePod or USB player to sync')}
-              </div>
-              <div className="lcd-scrubber-track" style={{ width: '90%' }}>
-                <div
-                  className="lcd-scrubber-fill"
-                  style={{
-                    width: `${
-                      syncProgress.running && syncProgress.total > 0
-                        ? Math.min(100, Math.round((syncProgress.processed / Math.max(1, syncProgress.total)) * 100))
-                        : syncProgress.tracksSynced > 0 || syncProgress.videosSynced > 0
-                        ? 100
-                        : 0
-                    }%`,
-                  }}
-                />
-              </div>
-            </div>
-          ) : lcdMode === 'spectrum' && isPlaying ? (
-            <div className="lcd-content">
-              <div className="lcd-title" style={{ fontSize: 10 }}>
-                {currentTrack ? `${currentTrack.artist} — ${currentTrack.title}` : 'Spectrum Analyzer'}
-              </div>
-              <div className="lcd-spectrum-bars">
-                {spectrumBars.map((h, idx) => (
-                  <div key={idx} className="lcd-spec-bar" style={{ height: `${h}px` }} />
-                ))}
-              </div>
-            </div>
-          ) : currentTrack ? (
-            <div className="lcd-content">
-              <div className="lcd-title">
-                <span
-                  onClick={() => jumpToLibraryTrack(currentTrack)}
-                  title="Click to jump to this song in Library"
-                  style={{ cursor: 'pointer' }}
-                  onMouseEnter={(e) => (e.currentTarget.style.textDecoration = 'underline')}
-                  onMouseLeave={(e) => (e.currentTarget.style.textDecoration = 'none')}
-                >
-                  {currentTrack.title}
-                </span>
-                <span
-                  style={{
-                    marginLeft: 8,
-                    fontSize: 9,
-                    padding: '0 4px',
-                    borderRadius: 3,
-                    background: currentTrack.local_cache_path ? '#365314' : '#4d5742',
-                    color: '#ecfccb',
-                  }}
-                >
-                  {currentTrack.local_cache_path ? 'SSD CACHED' : 'NFS MASTER'}
-                </span>
-              </div>
-              <div className="lcd-subtitle">
-                <span
-                  onClick={() => handleLcdArtistClick(currentTrack.artist)}
-                  title={
-                    settings?.lcdArtistClickBehavior === 'filter'
-                      ? `Filter library to ${currentTrack.artist}`
-                      : `Jump to ${currentTrack.artist}'s first song in Library`
-                  }
-                  style={{ cursor: 'pointer' }}
-                  onMouseEnter={(e) => (e.currentTarget.style.textDecoration = 'underline')}
-                  onMouseLeave={(e) => (e.currentTarget.style.textDecoration = 'none')}
-                >
-                  {currentTrack.artist}
-                </span>
-                {' — '}
-                <span>{currentTrack.album}</span>
-              </div>
-              <div className="lcd-scrubber-row">
-                <span className="lcd-time">{formatDuration(currentTime)}</span>
-                <div
-                  className="lcd-scrubber-track"
-                  onClick={(e) => {
-                    if (!audioRef.current || !duration) return;
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                    audioRef.current.currentTime = pct * duration;
-                    setCurrentTime(pct * duration);
-                  }}
-                >
-                  <div
-                    className="lcd-scrubber-fill"
-                    style={{
-                      width: `${duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%`,
-                    }}
-                  />
-                  <div
-                    className="lcd-scrubber-diamond"
-                    style={{
-                      left: `${duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%`,
-                    }}
-                  />
-                </div>
-                <span
-                  className="lcd-time"
-                  onClick={() => setShowRemainingTime(!showRemainingTime)}
-                  title="Click to toggle Remaining / Total Time"
-                >
-                  {showRemainingTime
-                    ? `-${formatDuration(Math.max(0, duration - currentTime))}`
-                    : formatDuration(duration)}
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div className="lcd-content">
-              <div className="lcd-title" style={{ fontSize: 13, letterSpacing: 0.4 }}>
-                RetroTunes
-              </div>
-              <div className="lcd-subtitle" style={{ marginBottom: 0 }}>
-                {tracks.length.toLocaleString()} Songs • {distinctAlbums.length.toLocaleString()} Albums
-              </div>
-            </div>
-          )}
-
-          {activeLyrics && (
-            <button
-              className="lcd-mode-btn"
-              style={{ marginLeft: 8, marginRight: 0, width: 'auto', padding: '0 6px', fontSize: 10, fontWeight: 700 }}
-              onClick={() => setShowLyricsModal(true)}
-              title="View Synchronized .LRC Karaoke Lyrics"
-            >
-              <FileText size={11} style={{ marginRight: 3 }} /> .LRC
-            </button>
-          )}
-        </div>
-
-        {/* Right: View Switcher, SSO Badge, Preferences, Diagnostics & Search */}
-        <div className="top-right-controls no-drag">
-          <div className="segmented-group" title="Switch Library View Mode">
-            <button
-              className={`segmented-btn ${viewMode === 'list' ? 'active' : ''}`}
-              onClick={() => setViewMode('list')}
-            >
-              <List size={13} /> List
-            </button>
-            <button
-              className={`segmented-btn ${viewMode === 'grid' ? 'active' : ''}`}
-              onClick={() => setViewMode('grid')}
-            >
-              <Grid size={13} /> Grid
-            </button>
-            <button
-              className={`segmented-btn ${viewMode === 'coverflow' ? 'active' : ''}`}
-              onClick={() => setViewMode('coverflow')}
-            >
-              <Layers size={13} /> Cover Flow
-            </button>
-          </div>
-
-          <button
-            className="aqua-btn"
-            onClick={() => setShowPreferences(true)}
-            title="Open Aqua Preferences & API Connection Testers"
-          >
-            <Settings size={13} /> Prefs
-          </button>
-
-          <div className="aqua-pill-search">
-            <Search size={12} color="#64748b" />
-            <input
-              placeholder="Search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            {searchQuery && (
-              <button
-                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
-                onClick={() => setSearchQuery('')}
-              >
-                <X size={11} color="#64748b" />
-              </button>
-            )}
-          </div>
-        </div>
-      </header>
+      <LcdPlaybackHeader
+        audioRef={audioRef}
+        analyserRef={analyserRef}
+        currentTrack={currentTrack}
+        isPlaying={isPlaying}
+        volume={volume}
+        isMuted={isMuted}
+        lcdMode={lcdMode}
+        setLcdMode={setLcdMode}
+        indexProgress={indexProgress}
+        syncProgress={syncProgress}
+        trackCount={tracks.length}
+        videoCount={videos.length}
+        albumCount={distinctAlbums.length}
+        devices={devices}
+        activeLyrics={activeLyrics}
+        viewMode={viewMode}
+        setViewMode={setViewMode}
+        searchQuery={searchQuery}
+        setSearchQuery={setSearchQuery}
+        lcdArtistClickBehavior={settings?.lcdArtistClickBehavior}
+        onPlayPrev={playPrev}
+        onTogglePlayPause={togglePlayPause}
+        onPlayNext={playNext}
+        onVolumeChange={handleVolumeChange}
+        onToggleMute={handleToggleMute}
+        onOpenTrackContextMenu={handleHeaderTrackContextMenu}
+        onJumpToTrack={jumpToLibraryTrack}
+        onLcdArtistClick={handleLcdArtistClick}
+        onOpenLyrics={handleOpenLyricsModal}
+        onOpenPreferences={handleOpenPreferencesModal}
+      />
 
       {/* =====================================================================
           MAIN WORKSPACE: SOURCE LIST SIDEBAR + CONTENT VIEW
@@ -2052,7 +1795,7 @@ export const App: React.FC = () => {
                         <Film size={14} color={nav.kind === 'movies' ? '#fff' : '#7c3aed'} />
                         <span className="source-item-label">Movies</span>
                       </div>
-                      <span className="source-badge">{videos.filter((v) => v.type === 'movie').length}</span>
+                      <span className="source-badge">{movieCount}</span>
                     </div>
                   )}
 
@@ -2078,9 +1821,7 @@ export const App: React.FC = () => {
                         <Video size={14} color={nav.kind === 'music_videos' ? '#fff' : '#db2777'} />
                         <span className="source-item-label">Music Videos</span>
                       </div>
-                      <span className="source-badge">
-                        {videos.filter((v) => v.type === 'music_video').length}
-                      </span>
+                      <span className="source-badge">{musicVideoCount}</span>
                     </div>
                   )}
 
@@ -3156,13 +2897,39 @@ export const App: React.FC = () => {
                       <FolderSearch size={12} /> Import Music...
                     </button>
                   )}
-                  {effectivePerms.rescanLibrary > 0 && (
+                  {(isDesktopRemoteClient ? effectivePerms.libMusic > 0 : effectivePerms.rescanLibrary > 0) && (
                     <button
                       className="aqua-btn"
-                      onClick={() => void invokeRpc('indexer:scan')}
+                      onClick={() => {
+                        if (isDesktopRemoteClient) {
+                          void invokeRpc<{
+                            ok: boolean;
+                            upsertedCount?: number;
+                            deletedCount?: number;
+                            currentRev?: number;
+                          }>('sync:remoteDelta')
+                            .then((res) => {
+                              showToast(
+                                `Server sync complete (${res.upsertedCount ?? 0} updated, ${res.deletedCount ?? 0} removed, rev ${res.currentRev ?? 0}).`
+                              );
+                            })
+                            .catch((err) => {
+                              showToast(
+                                `Server sync failed: ${err instanceof Error ? err.message : String(err)}`
+                              );
+                            });
+                        } else {
+                          void invokeRpc('indexer:scan');
+                        }
+                      }}
                       disabled={indexProgress.running}
                     >
-                      <RefreshCw size={12} /> Rescan Library
+                      <RefreshCw size={12} />{' '}
+                      {isDesktopRemoteClient
+                        ? indexProgress.running
+                          ? 'Syncing...'
+                          : 'Sync Server'
+                        : 'Rescan Library'}
                     </button>
                   )}
                   {effectivePerms.libMusic >= 2 && (
@@ -3181,848 +2948,99 @@ export const App: React.FC = () => {
 
               {/* Cover Flow 3D Stage (when in Cover Flow mode) */}
               {viewMode === 'coverflow' && (
-                <div
-                  className="coverflow-stage"
-                  onWheel={(e) => {
-                    if (distinctAlbums.length === 0) return;
-                    const primaryDelta =
-                      Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-                    if (Math.abs(primaryDelta) < 1) return;
-                    coverFlowWheelAccumRef.current += primaryDelta;
-                    const stepThreshold = 36;
-                    if (Math.abs(coverFlowWheelAccumRef.current) >= stepThreshold) {
-                      const steps = Math.trunc(coverFlowWheelAccumRef.current / stepThreshold);
-                      coverFlowWheelAccumRef.current -= steps * stepThreshold;
-                      setCoverFlowIndex((i) =>
-                        Math.max(0, Math.min(distinctAlbums.length - 1, i + steps))
-                      );
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowLeft') {
-                      setCoverFlowIndex((i) => Math.max(0, i - 1));
-                    } else if (e.key === 'ArrowRight') {
-                      setCoverFlowIndex((i) => Math.min(distinctAlbums.length - 1, i + 1));
-                    }
-                  }}
-                  tabIndex={0}
-                >
-                  {distinctAlbums.length === 0 ? (
-                    <div
-                      style={{
-                        flex: 1,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: '#cbd5e1',
-                        gap: 8,
-                      }}
-                    >
-                      <Disc size={44} color="#60a5fa" />
-                      <div style={{ fontWeight: 700, fontSize: 13 }}>
-                        Cover Flow Ready — Library Currently Empty
-                      </div>
-                      <div style={{ fontSize: 11, color: '#94a3b8' }}>
-                        Click "Scan Folder / Import Media..." or configure your NFS/SMB Music Root in Preferences to populate Cover Flow.
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="coverflow-3d-viewport">
-                        {distinctAlbums.map((alb, idx) => {
-                          const offset = idx - coverFlowRenderPos;
-                          const absOffset = Math.abs(offset);
-                          if (absOffset > 6.5) return null;
-                          const clamped = Math.max(-1, Math.min(1, offset));
-                          const translateX = offset * 56 + clamped * 52;
-                          const translateZ =
-                            55 - Math.min(1, absOffset) * 145 - Math.max(0, absOffset - 1) * 18;
-                          const rotateY = -clamped * 58;
-                          const zIndex = Math.round(30 - absOffset * 2);
-                          const opacity = absOffset > 5 ? Math.max(0, 1 - (absOffset - 5) * 0.7) : 1;
-                          const artUrl = getArtworkUrl(alb.coverArtPath);
-
-                          return (
-                            <div
-                              key={`${alb.artist}-${alb.album}`}
-                              className="coverflow-card"
-                              style={{
-                                transform: `translate3d(${translateX.toFixed(2)}px, 0, ${translateZ.toFixed(2)}px) rotateY(${rotateY.toFixed(2)}deg)`,
-                                zIndex,
-                                opacity,
-                              }}
-                              onClick={() => setCoverFlowIndex(idx)}
-                              onDoubleClick={() => {
-                                if (alb.tracks[0]) void playTrack(alb.tracks[0]);
-                              }}
-                            >
-                              {artUrl ? (
-                                <img src={artUrl} alt={alb.album} />
-                              ) : (
-                                <div
-                                  className="cf-fallback"
-                                  style={{
-                                    background: 'linear-gradient(135deg, #1e3a8a 0%, #0f172a 100%)',
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    padding: 10,
-                                    textAlign: 'center',
-                                    color: '#e2e8f0',
-                                  }}
-                                >
-                                  <Disc size={36} color="#93c5fd" />
-                                  <span style={{ fontSize: 10, fontWeight: 700, marginTop: 6 }}>
-                                    {alb.album}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-
-                      {distinctAlbums[coverFlowIndex] && (
-                        <div className="coverflow-caption">
-                          <div className="coverflow-caption-title">
-                            {distinctAlbums[coverFlowIndex].album}
-                          </div>
-                          <div className="coverflow-caption-artist">
-                            {distinctAlbums[coverFlowIndex].artist}
-                          </div>
-                        </div>
-                      )}
-
-                      <input
-                        type="range"
-                        className="aqua-slider coverflow-scrollbar"
-                        min={0}
-                        max={Math.max(0, distinctAlbums.length - 1)}
-                        value={coverFlowIndex}
-                        onChange={(e) => setCoverFlowIndex(Number(e.target.value))}
-                      />
-                    </>
-                  )}
-                </div>
+                <CoverFlowStage
+                  distinctAlbums={distinctAlbums}
+                  coverFlowIndex={coverFlowIndex}
+                  onChangeIndex={setCoverFlowIndex}
+                  getArtworkUrl={getArtworkUrl}
+                  onPlayTrack={(t) => void playTrack(t)}
+                />
               )}
 
               {/* Column Browser (when in List mode) */}
               {viewMode === 'list' && (
                 <div className="column-browser">
-                  <div className="column-pane">
-                    <div className="column-pane-header">Genres ({genres.length - 1})</div>
-                    <div className="column-pane-list">
-                      {genres.map((g) => (
-                        <div
-                          key={g}
-                          className={`column-pane-item ${selectedGenre === g ? 'selected' : ''}`}
-                          onClick={() => {
-                            setSelectedGenre(g);
-                            setSelectedArtist('All');
-                            setSelectedAlbum('All');
-                          }}
-                        >
-                          {g === 'All' ? `All (${genres.length - 1} Genres)` : g}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="column-pane">
-                    <div className="column-pane-header">Artists ({artists.length - 1})</div>
-                    <div className="column-pane-list">
-                      {artists.map((a) => (
-                        <div
-                          key={a}
-                          className={`column-pane-item ${selectedArtist === a ? 'selected' : ''}`}
-                          onClick={() => {
-                            setSelectedArtist(a);
-                            setSelectedAlbum('All');
-                          }}
-                        >
-                          {a === 'All' ? `All (${artists.length - 1} Artists)` : a}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="column-pane">
-                    <div className="column-pane-header">Albums ({albums.length - 1})</div>
-                    <div className="column-pane-list">
-                      {albums.map((alb) => (
-                        <div
-                          key={alb}
-                          className={`column-pane-item ${selectedAlbum === alb ? 'selected' : ''}`}
-                          onClick={() => setSelectedAlbum(alb)}
-                        >
-                          {alb === 'All' ? `All (${albums.length - 1} Albums)` : alb}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                  <VirtualizedColumnPane
+                    title={`Genres (${genres.length - 1})`}
+                    items={genres}
+                    selectedValue={selectedGenre}
+                    allLabel={`All (${genres.length - 1} Genres)`}
+                    onSelect={(g) => {
+                      setSelectedGenre(g);
+                      setSelectedArtist('All');
+                      setSelectedAlbum('All');
+                    }}
+                  />
+                  <VirtualizedColumnPane
+                    title={`Artists (${artists.length - 1})`}
+                    items={artists}
+                    selectedValue={selectedArtist}
+                    allLabel={`All (${artists.length - 1} Artists)`}
+                    onSelect={(a) => {
+                      setSelectedArtist(a);
+                      setSelectedAlbum('All');
+                    }}
+                  />
+                  <VirtualizedColumnPane
+                    title={`Albums (${albums.length - 1})`}
+                    items={albums}
+                    selectedValue={selectedAlbum}
+                    allLabel={`All (${albums.length - 1} Albums)`}
+                    onSelect={setSelectedAlbum}
+                  />
                 </div>
               )}
 
-              {/* Album Grid View OR Striped rTunes Table */}
+              {/* Virtualized Album Grid View OR Virtualized Striped rTunes Table */}
               {viewMode === 'grid' ? (
-                <div
-                  style={{
-                    flex: 1,
-                    overflowY: 'auto',
-                    padding: 18,
-                    background: '#1e2229',
-                    color: '#f8fafc',
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))',
-                    gap: 18,
-                    alignContent: 'start',
-                  }}
-                >
-                  {distinctAlbums.length === 0 ? (
-                    <div style={{ gridColumn: '1 / -1', textAlign: 'center', padding: 48, color: '#94a3b8' }}>
-                      No albums indexed yet. Use "Scan Folder / Import Media..." above to index your library.
-                    </div>
-                  ) : (
-                    distinctAlbums.map((alb) => {
-                      const artUrl = getArtworkUrl(alb.coverArtPath);
-                      return (
-                        <div
-                          key={`${alb.artist}-${alb.album}`}
-                          style={{ cursor: 'pointer', textAlign: 'center' }}
-                          onClick={() => {
-                            if (alb.tracks.some((t) => !t.metadata_loaded || !t.cover_art_path)) {
-                              void invokeRpc('tracks:hydrateAlbum', alb.artist, alb.album);
-                            }
-                          }}
-                          onDoubleClick={() => {
-                            if (alb.tracks[0]) void playTrack(alb.tracks[0]);
-                          }}
-                        >
-                          <div
-                            style={{
-                              width: '100%',
-                              aspectRatio: '1/1',
-                              background: '#0f172a',
-                              borderRadius: 4,
-                              boxShadow: '0 6px 14px rgba(0,0,0,0.55)',
-                              overflow: 'hidden',
-                              marginBottom: 6,
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            {artUrl ? (
-                              <img
-                                src={artUrl}
-                                alt={alb.album}
-                                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                              />
-                            ) : (
-                              <Disc size={40} color="#64748b" />
-                            )}
-                          </div>
-                          <div style={{ fontWeight: 700, fontSize: 11.5 }}>{alb.album}</div>
-                          <div style={{ fontSize: 10.5, color: '#94a3b8' }}>{alb.artist}</div>
-                        </div>
+                <VirtualizedAlbumGrid
+                  albums={distinctAlbums}
+                  getArtworkUrl={getArtworkUrl}
+                  onClickAlbum={(alb) => {
+                    if (
+                      !isRemoteClientMode &&
+                      alb.tracks.some((t) => !t.metadata_loaded || !t.cover_art_path)
+                    ) {
+                      void invokeRpc<TrackRow[]>('tracks:hydrateAlbum', alb.artist, alb.album).then(
+                        (hydratedRows) => {
+                          if (!Array.isArray(hydratedRows) || hydratedRows.length === 0) return;
+                          const byId = new Map(hydratedRows.map((r) => [r.id, r]));
+                          setTracks((prev) => prev.map((t) => byId.get(t.id) || t));
+                        }
                       );
-                    })
-                  )}
-                </div>
+                    }
+                  }}
+                  onPlayTrack={(t) => void playTrack(t)}
+                />
               ) : (
-                <div className="rtunes-table-container">
-                  <table className="rtunes-table">
-                    <thead>
-                      <tr>
-                        {visibleTrackColumns.map((col) => (
-                          <th
-                            key={col.id}
-                            style={col.width ? { width: col.width } : undefined}
-                            className={col.sortKey && sortCol === col.sortKey ? 'sorted' : ''}
-                            onClick={() => {
-                              if (col.sortKey) handleSortHeader(col.sortKey);
-                            }}
-                            title={col.label}
-                          >
-                            {col.label}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredTracks.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={Math.max(1, visibleTrackColumns.length)}
-                            style={{ textAlign: 'center', padding: 36, color: '#64748b' }}
-                          >
-                            No tracks in this view. Configure your NFS/SMB Music Root in Preferences or click{' '}
-                            <strong>"Import Music..."</strong> above.
-                          </td>
-                        </tr>
-                      ) : (
-                        <>
-                          {filteredTracks.slice(0, visibleTrackLimit).map((track, idx) => {
-                            const isCurrent = currentTrack?.id === track.id;
-                            const isSelectedRow = selectedTrackIds.includes(track.id);
-                            const activePlaylist =
-                              nav.kind === 'playlist'
-                                ? playlists.find((p) => p.id === nav.id)
-                                : undefined;
-                            const visibleCols = visibleTrackColumns;
-                            return (
-                              <tr
-                                key={nav.kind === 'playlist' ? `${track.id}-${idx}` : track.id}
-                                data-track-id={track.id}
-                                className={isCurrent || isSelectedRow ? 'active-row' : ''}
-                                style={
-                                  dragOverPlaylistIdx === idx &&
-                                  nav.kind === 'playlist' &&
-                                  !activePlaylist?.is_smart
-                                    ? { boxShadow: 'inset 0 2px 0 #2563eb' }
-                                    : undefined
-                                }
-                                draggable
-                                onMouseEnter={() => setHoveredTrackId(track.id)}
-                                onMouseLeave={() =>
-                                  setHoveredTrackId((prev) => (prev === track.id ? null : prev))
-                                }
-                                onClick={(e) => {
-                                  if (e.ctrlKey || e.metaKey) {
-                                    setSelectedTrackIds((prev) =>
-                                      prev.includes(track.id)
-                                        ? prev.filter((id) => id !== track.id)
-                                        : [...prev, track.id]
-                                    );
-                                  } else {
-                                    setSelectedTrackIds([track.id]);
-                                  }
-                                }}
-                                onContextMenu={(e) => openTrackContextMenu(e, track, activePlaylist)}
-                                onDragStart={(e) => {
-                                  if (nav.kind === 'playlist' && !activePlaylist?.is_smart) {
-                                    setDraggedPlaylistIdx(idx);
-                                  }
-                                  const payload = JSON.stringify({ kind: 'track', id: track.id, title: track.title });
-                                  e.dataTransfer.effectAllowed = 'copyMove';
-                                  e.dataTransfer.setData('text/plain', String(track.id));
-                                  e.dataTransfer.setData('application/x-rtunes-media', payload);
-                                  e.dataTransfer.setData('application/json', payload);
-                                }}
-                                onDragEnter={(e) => {
-                                  if (
-                                    nav.kind === 'playlist' &&
-                                    !activePlaylist?.is_smart &&
-                                    draggedPlaylistIdx !== null
-                                  ) {
-                                    e.preventDefault();
-                                  }
-                                }}
-                                onDragOver={(e) => {
-                                  if (
-                                    nav.kind === 'playlist' &&
-                                    !activePlaylist?.is_smart &&
-                                    draggedPlaylistIdx !== null
-                                  ) {
-                                    e.preventDefault();
-                                    e.dataTransfer.dropEffect = 'move';
-                                    if (dragOverPlaylistIdx !== idx) {
-                                      setDragOverPlaylistIdx(idx);
-                                    }
-                                  }
-                                }}
-                                onDrop={(e) => {
-                                  if (
-                                    nav.kind === 'playlist' &&
-                                    !activePlaylist?.is_smart &&
-                                    draggedPlaylistIdx !== null
-                                  ) {
-                                    e.preventDefault();
-                                    const from = draggedPlaylistIdx;
-                                    setDraggedPlaylistIdx(null);
-                                    setDragOverPlaylistIdx(null);
-                                    void reorderPlaylistTrack(from, idx);
-                                  }
-                                }}
-                                onDragEnd={() => {
-                                  setDraggedPlaylistIdx(null);
-                                  setDragOverPlaylistIdx(null);
-                                }}
-                                onDoubleClick={() => void playTrack(track)}
-                              >
-                                {visibleCols.map((col) => {
-                                  switch (col.id) {
-                                    case 'track_num': {
-                                      const canEditPos =
-                                        nav.kind === 'playlist' && !activePlaylist?.is_smart;
-                                      const playlistPos = playlistPositionMap.get(track.id) ?? idx + 1;
-                                      const playlistIdx = playlistPos - 1;
-                                      const isEditingThis =
-                                        canEditPos && editingPlaylistPos?.idx === playlistIdx;
-                                      const commitPos = () => {
-                                        if (!editingPlaylistPos) return;
-                                        const parsed = Number(editingPlaylistPos.value);
-                                        setEditingPlaylistPos(null);
-                                        if (Number.isFinite(parsed)) {
-                                          const targetIdx = Math.max(
-                                            0,
-                                            Math.min(playlistTracks.length - 1, Math.round(parsed) - 1)
-                                          );
-                                          void reorderPlaylistTrack(playlistIdx, targetIdx);
-                                        }
-                                      };
-                                      return (
-                                        <td
-                                          key={col.id}
-                                          title={canEditPos ? 'Click to edit playlist position' : undefined}
-                                          style={{
-                                            textAlign: 'right',
-                                            color: isCurrent || isSelectedRow ? '#fff' : '#64748b',
-                                            cursor: canEditPos ? 'pointer' : undefined,
-                                          }}
-                                          onClick={(e) => {
-                                            if (!canEditPos) return;
-                                            e.stopPropagation();
-                                            setEditingPlaylistPos({ idx: playlistIdx, value: String(playlistPos) });
-                                          }}
-                                        >
-                                          {isEditingThis ? (
-                                            <input
-                                              type="text"
-                                              inputMode="numeric"
-                                              autoFocus
-                                              className="aqua-pos-input"
-                                              value={editingPlaylistPos.value}
-                                              onClick={(e) => e.stopPropagation()}
-                                              onChange={(e) =>
-                                                setEditingPlaylistPos({
-                                                  idx: playlistIdx,
-                                                  value: e.target.value.replace(/[^0-9]/g, ''),
-                                                })
-                                              }
-                                              onBlur={commitPos}
-                                              onKeyDown={(e) => {
-                                                if (e.key === 'Enter') {
-                                                  e.preventDefault();
-                                                  commitPos();
-                                                } else if (e.key === 'Escape') {
-                                                  e.preventDefault();
-                                                  setEditingPlaylistPos(null);
-                                                }
-                                              }}
-                                            />
-                                          ) : isCurrent && isPlaying ? (
-                                            <span
-                                              className="aqua-playing-speaker"
-                                              title="Now Playing"
-                                              style={{
-                                                filter:
-                                                  isCurrent || isSelectedRow
-                                                    ? 'drop-shadow(0 1px 0 rgba(0,0,0,0.45))'
-                                                    : 'drop-shadow(0 1px 0 rgba(255,255,255,0.8))',
-                                              }}
-                                            >
-                                              <svg
-                                                width="13"
-                                                height="13"
-                                                viewBox="0 0 16 16"
-                                                fill="none"
-                                                aria-label="Playing"
-                                              >
-                                                <path
-                                                  d="M2.5 6.2H5.2L9.2 2.8V13.2L5.2 9.8H2.5V6.2Z"
-                                                  fill={isCurrent || isSelectedRow ? '#ffffff' : '#334155'}
-                                                />
-                                                <path
-                                                  d="M11.2 5.3C12 6.1 12.4 7 12.4 8C12.4 9 12 9.9 11.2 10.7"
-                                                  stroke={isCurrent || isSelectedRow ? '#dbeafe' : '#2563eb'}
-                                                  strokeWidth="1.5"
-                                                  strokeLinecap="round"
-                                                />
-                                                <path
-                                                  d="M13 3.6C14.3 4.8 14.9 6.3 14.9 8C14.9 9.7 14.3 11.2 13 12.4"
-                                                  stroke={isCurrent || isSelectedRow ? '#dbeafe' : '#2563eb'}
-                                                  strokeWidth="1.5"
-                                                  strokeLinecap="round"
-                                                />
-                                              </svg>
-                                            </span>
-                                          ) : nav.kind === 'playlist' ? (
-                                            playlistPos
-                                          ) : (
-                                            track.track_num || idx + 1
-                                          )}
-                                        </td>
-                                      );
-                                    }
-                                    case 'cache':
-                                      return (
-                                        <td key={col.id} style={{ textAlign: 'center' }}>
-                                          <input
-                                            type="checkbox"
-                                            checked={Boolean(track.keep_cached || track.local_cache_path)}
-                                            onChange={() => void handleToggleTrackCache(track)}
-                                            title="Keep Cached Locally on SSD for instant ePod sync"
-                                          />
-                                        </td>
-                                      );
-                                    case 'title':
-                                      return (
-                                        <td key={col.id} style={{ fontWeight: isCurrent ? 700 : 500 }}>
-                                          <div
-                                            style={{
-                                              display: 'flex',
-                                              alignItems: 'center',
-                                              justifyContent: 'space-between',
-                                              gap: 6,
-                                            }}
-                                          >
-                                            <span
-                                              style={{
-                                                flex: 1,
-                                                minWidth: 0,
-                                                overflow: 'hidden',
-                                                textOverflow: 'ellipsis',
-                                                whiteSpace: 'nowrap',
-                                              }}
-                                            >
-                                              {track.title}
-                                            </span>
-                                            {activePlaylist &&
-                                              !activePlaylist.is_smart &&
-                                              hoveredTrackId === track.id && (
-                                                <button
-                                                  type="button"
-                                                  title="Remove from Playlist"
-                                                  onClick={async (e) => {
-                                                    e.stopPropagation();
-                                                    await invokeRpc(
-                                                      'playlists:removeTrack',
-                                                      activePlaylist.id,
-                                                      track.id
-                                                    );
-                                                    const trks = await invokeRpc<TrackRow[]>(
-                                                      'playlists:getTracks',
-                                                      activePlaylist.id
-                                                    );
-                                                    setPlaylistTracks(trks);
-                                                    const updatedPls =
-                                                      await invokeRpc<PlaylistRow[]>('playlists:list');
-                                                    setPlaylists(updatedPls);
-                                                    showToast(
-                                                      `Removed "${track.title}" from "${activePlaylist.name}".`
-                                                    );
-                                                  }}
-                                                  style={{
-                                                    border: 'none',
-                                                    background: 'rgba(239,68,68,0.12)',
-                                                    color: isCurrent || isSelectedRow ? '#fff' : '#dc2626',
-                                                    borderRadius: 4,
-                                                    padding: '0 5px',
-                                                    fontSize: 12,
-                                                    fontWeight: 700,
-                                                    cursor: 'pointer',
-                                                    lineHeight: 1.3,
-                                                    flexShrink: 0,
-                                                  }}
-                                                >
-                                                  ×
-                                                </button>
-                                              )}
-                                          </div>
-                                        </td>
-                                      );
-                                    case 'duration':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {formatDuration(track.duration)}
-                                        </td>
-                                      );
-                                    case 'artist':
-                                      return <td key={col.id}>{track.artist}</td>;
-                                    case 'album':
-                                      return <td key={col.id}>{track.album}</td>;
-                                    case 'genre':
-                                      return <td key={col.id}>{track.genre}</td>;
-                                    case 'year':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {track.year || '—'}
-                                        </td>
-                                      );
-                                    case 'rating':
-                                      return (
-                                        <td key={col.id}>
-                                          <div className="star-rating">
-                                            {[1, 2, 3, 4, 5].map((star) => (
-                                              <span
-                                                key={star}
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  const nextVal = track.local_star_rating === star ? 0 : star;
-                                                  void handleRateTrack(track.id, nextVal);
-                                                }}
-                                              >
-                                                {star <= track.local_star_rating ? (
-                                                  '★'
-                                                ) : (
-                                                  <span className="star-dot">•</span>
-                                                )}
-                                              </span>
-                                            ))}
-                                          </div>
-                                        </td>
-                                      );
-                                    case 'loved':
-                                      return (
-                                        <td key={col.id} style={{ textAlign: 'center' }}>
-                                          <span
-                                            style={{
-                                              cursor: 'pointer',
-                                              color: track.is_loved
-                                                ? isCurrent
-                                                  ? '#fecdd3'
-                                                  : '#e11d48'
-                                                : '#94a3b8',
-                                              fontSize: 13,
-                                            }}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              void handleRateTrack(
-                                                track.id,
-                                                track.local_star_rating,
-                                                !track.is_loved
-                                              );
-                                            }}
-                                            title="Toggle Loved & Push Feedback to ListenBrainz"
-                                          >
-                                            {track.is_loved ? '♥' : '♡'}
-                                          </span>
-                                        </td>
-                                      );
-                                    case 'lb_plays':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {(track.global_listen_count || 0).toLocaleString()}
-                                        </td>
-                                      );
-                                    case 'lastfm_plays':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {(track.lastfm_plays || 0).toLocaleString()}
-                                        </td>
-                                      );
-                                    case 'audiodb_plays':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {(track.audiodb_plays || 0).toLocaleString()}
-                                        </td>
-                                      );
-                                    case 'combined_global_plays': {
-                                      const gTotal =
-                                        track.combined_global_plays ??
-                                        (track.global_listen_count || 0) +
-                                          (track.lastfm_plays || 0) +
-                                          (track.audiodb_plays || 0);
-                                      return (
-                                        <td key={col.id}>
-                                          <span
-                                            style={{
-                                              fontFamily: 'var(--font-mono)',
-                                              fontSize: 10.5,
-                                              fontWeight: 600,
-                                              padding: '1px 6px',
-                                              borderRadius: 9,
-                                              background: isCurrent ? 'rgba(255,255,255,0.22)' : '#e0f2fe',
-                                              color: isCurrent ? '#fff' : '#0369a1',
-                                            }}
-                                          >
-                                            {gTotal.toLocaleString()}
-                                          </span>
-                                        </td>
-                                      );
-                                    }
-                                    case 'rel_score':
-                                      return (
-                                        <td key={col.id}>
-                                          <span
-                                            style={{
-                                              fontFamily: 'var(--font-mono)',
-                                              fontSize: 10.5,
-                                              fontWeight: 700,
-                                              padding: '1px 5px',
-                                              borderRadius: 4,
-                                              background:
-                                                track.artist_relative_popularity_score >= 65
-                                                  ? isCurrent
-                                                    ? 'rgba(255,255,255,0.25)'
-                                                    : '#dcfce7'
-                                                  : 'transparent',
-                                              color:
-                                                track.artist_relative_popularity_score >= 65 && !isCurrent
-                                                  ? '#166534'
-                                                  : 'inherit',
-                                            }}
-                                          >
-                                            {track.artist_relative_popularity_score.toFixed(1)}
-                                          </span>
-                                        </td>
-                                      );
-                                    case 'rarity_mult':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {(track.artist_rarity_multiplier ?? 1.0).toFixed(2)}×
-                                        </td>
-                                      );
-                                    case 'final_score':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11, fontWeight: 700 }}>
-                                          {(track.discovery_score ?? 0).toFixed(1)}
-                                        </td>
-                                      );
-                                    case 'play_count':
-                                      return (
-                                        <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                                          {track.play_count}
-                                        </td>
-                                      );
-                                    case 'format':
-                                      return (
-                                        <td key={col.id} style={{ fontSize: 10.5 }}>
-                                          {track.format} {track.bitrate ? `${track.bitrate}k` : ''}
-                                        </td>
-                                      );
-                                    default:
-                                      return <td key={col.id} />;
-                                  }
-                                })}
-                              </tr>
-                            );
-                          })}
-                          {filteredTracks.length > visibleTrackLimit && (
-                            <tr>
-                              <td
-                                colSpan={Math.max(1, visibleTrackColumns.length)}
-                                style={{
-                                  textAlign: 'center',
-                                  padding: '10px 14px',
-                                  background: '#e2e8f0',
-                                  borderTop: '1px solid #cbd5e1',
-                                }}
-                              >
-                                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-                                  <span style={{ fontSize: 11.5, fontWeight: 600, color: '#334155' }}>
-                                    Showing {visibleTrackLimit.toLocaleString()} of{' '}
-                                    {filteredTracks.length.toLocaleString()} songs in view
-                                  </span>
-                                  <button
-                                    className="aqua-btn primary"
-                                    onClick={() => setVisibleTrackLimit((prev) => prev + 5000)}
-                                  >
-                                    Show +5,000 More Songs
-                                  </button>
-                                  <button
-                                    className="aqua-btn"
-                                    onClick={() => setVisibleTrackLimit(filteredTracks.length)}
-                                  >
-                                    Show All ({filteredTracks.length.toLocaleString()})
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </>
-                      )}
-                    </tbody>
-                  </table>
-
-                  {/* Mixed / Video Playlist Videos Section */}
-                  {nav.kind === 'playlist' && playlistVideos.length > 0 && (
-                    <div style={{ borderTop: '2px solid #94a3b8', background: '#f8fafc' }}>
-                      <div
-                        style={{
-                          padding: '6px 12px',
-                          background: 'linear-gradient(180deg, #e2e8f0 0%, #cbd5e1 100%)',
-                          fontWeight: 700,
-                          fontSize: 11.5,
-                          color: '#1e293b',
-                          borderBottom: '1px solid #94a3b8',
-                        }}
-                      >
-                        Movies & TV Episodes in Playlist ({playlistVideos.length})
-                      </div>
-                      <table className="rtunes-table">
-                        <thead>
-                          <tr>
-                            <th style={{ width: 65 }}>Play</th>
-                            <th style={{ width: 75 }}>Type</th>
-                            <th>Title</th>
-                            <th style={{ width: 160 }}>Show / Year</th>
-                            <th style={{ width: 90 }}>Duration</th>
-                            <th style={{ width: 70 }}>Remove</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {playlistVideos.map((v) => (
-                            <tr
-                              key={`plv-${v.id}`}
-                              onDoubleClick={async () => {
-                                setActiveVideo(v);
-                                await invokeRpc('videos:markWatched', v.id, true);
-                              }}
-                            >
-                              <td>
-                                <button
-                                  className="aqua-btn primary"
-                                  style={{ padding: '1px 7px' }}
-                                  onClick={async () => {
-                                    setActiveVideo(v);
-                                    await invokeRpc('videos:markWatched', v.id, true);
-                                  }}
-                                >
-                                  <Play size={11} /> Play
-                                </button>
-                              </td>
-                              <td style={{ textTransform: 'uppercase', fontSize: 10.5, fontWeight: 700 }}>
-                                {v.type}
-                              </td>
-                              <td style={{ fontWeight: 600 }}>{v.title}</td>
-                              <td>
-                                {v.type === 'tv'
-                                  ? `${v.show_name || ''} ${
-                                      v.season === 0
-                                        ? '(Special)'
-                                        : v.season
-                                        ? `S${String(v.season).padStart(2, '0')}E${String(v.episode || 1).padStart(2, '0')}`
-                                        : ''
-                                    }`
-                                  : v.year || '—'}
-                              </td>
-                              <td style={{ fontFamily: 'var(--font-mono)' }}>{formatDuration(v.duration)}</td>
-                              <td>
-                                <button
-                                  className="aqua-btn"
-                                  style={{ padding: '1px 6px', color: '#b91c1c' }}
-                                  onClick={async () => {
-                                    await invokeRpc('playlists:removeVideo', nav.id, v.id);
-                                    const updatedVids = await invokeRpc<VideoRow[]>('playlists:getVideos', nav.id);
-                                    setPlaylistVideos(updatedVids);
-                                    const updatedPls = await invokeRpc<PlaylistRow[]>('playlists:list');
-                                    setPlaylists(updatedPls);
-                                  }}
-                                >
-                                  ✕
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
+                <VirtualizedTrackTable
+                  ref={trackTableRef}
+                  tracks={filteredTracks}
+                  visibleColumns={visibleTrackColumns}
+                  sortCol={sortCol}
+                  onSortHeader={handleSortHeader}
+                  currentTrackId={currentTrack?.id ?? null}
+                  isPlaying={isPlaying}
+                  selectedTrackIdSet={selectedTrackIdSet}
+                  isPlaylistView={nav.kind === 'playlist'}
+                  activePlaylist={
+                    nav.kind === 'playlist'
+                      ? playlists.find((p) => p.id === nav.id)
+                      : undefined
+                  }
+                  playlistTracksLength={playlistTracks.length}
+                  playlistPositionMap={playlistPositionMap}
+                  playlistVideos={playlistVideos}
+                  onReorderPlaylistTrack={reorderPlaylistTrack}
+                  onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+                  onSelectTracks={setSelectedTrackIds}
+                  onOpenTrackContextMenu={openTrackContextMenu}
+                  onPlayTrack={(t) => void playTrack(t)}
+                  onToggleTrackCache={(t) => void handleToggleTrackCache(t)}
+                  onRateTrack={(id, stars, isLoved) => void handleRateTrack(id, stars, isLoved)}
+                  onPlayVideo={setActiveVideo}
+                  onRemoveVideoFromPlaylist={handleRemoveVideoFromPlaylist}
+                />
               )}
             </>
           )}
@@ -5646,8 +4664,24 @@ export const App: React.FC = () => {
             void refreshUacState();
           }}
           onSignedOut={() => {
-            setShowPinUnlockModal(true);
+            void openServerAuthModal();
             void refreshUacState();
+          }}
+          onRequestSignIn={(url, info) => {
+            setShowPreferences(false);
+            setPrefsInitialTab('paths');
+            void openServerAuthModal(url, info);
+          }}
+          onRequestServerSetup={(url) => {
+            setShowPreferences(false);
+            setPrefsInitialTab('paths');
+            const clean =
+              normalizeServerUrl(url) ||
+              normalizeServerUrl(settings?.dockerServerUrl) ||
+              getConfiguredRemoteServerUrl() ||
+              undefined;
+            if (clean) setOnboardingServerUrl(clean);
+            setShowServerSetupModal(true);
           }}
           onOpenUpload={() => {
             setShowPreferences(false);
@@ -5673,8 +4707,13 @@ export const App: React.FC = () => {
             setShowSmartModal(true);
           }}
           onRescanLibrary={() => {
-            void invokeRpc('indexer:scan');
-            showToast('Library scan started in background.');
+            if (isDesktopRemoteClient) {
+              void invokeRpc('sync:remoteDelta').catch(() => {});
+              showToast('Syncing library delta from remote server...');
+            } else {
+              void invokeRpc('indexer:scan');
+              showToast('Library scan started in background.');
+            }
           }}
           onDevicesChanged={() => {
             void invokeRpc<DeviceInfo[]>('devices:list').then(setDevices);
@@ -6808,9 +5847,16 @@ export const App: React.FC = () => {
           serverUrl={onboardingServerUrl}
           onClose={onboardingServerUrl ? () => setShowServerSetupModal(false) : undefined}
           onCompleted={() => {
+            const remoteUrl =
+              onboardingServerUrl ||
+              normalizeServerUrl(settings?.dockerServerUrl) ||
+              getConfiguredRemoteServerUrl();
             setShowServerSetupModal(false);
             setOnboardingServerUrl(undefined);
             resetSharedEventSource();
+            if (remoteUrl && window.rtunesElectron) {
+              void invokeRpc('sync:remoteDelta', remoteUrl).catch(() => {});
+            }
             void refreshAllData();
           }}
         />
@@ -6820,11 +5866,27 @@ export const App: React.FC = () => {
         <UnifiedAuthModal
           serverUrl={onboardingServerUrl}
           authInfo={activeAuthInfo}
+          onAuthInfoChanged={(info, url) => {
+            setActiveAuthInfo(info);
+            if (url) setOnboardingServerUrl(url);
+          }}
+          onSwitchToSetup={(url) => {
+            setShowPinUnlockModal(false);
+            if (url) setOnboardingServerUrl(url);
+            setShowServerSetupModal(true);
+          }}
           onClose={() => setShowPinUnlockModal(false)}
           onUnlocked={() => {
+            const remoteUrl =
+              onboardingServerUrl ||
+              normalizeServerUrl(settings?.dockerServerUrl) ||
+              getConfiguredRemoteServerUrl();
             setShowPinUnlockModal(false);
             setOnboardingServerUrl(undefined);
             resetSharedEventSource();
+            if (remoteUrl && window.rtunesElectron) {
+              void invokeRpc('sync:remoteDelta', remoteUrl).catch(() => {});
+            }
             void refreshAllData();
           }}
         />

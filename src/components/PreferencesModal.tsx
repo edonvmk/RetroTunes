@@ -41,6 +41,7 @@ import { GenreMapTab } from './GenreMapTab';
 
 interface PreferencesModalProps {
   settings: AppSettings;
+  runtimeInfo?: RuntimeModeInfo | null;
   authState: AuthState;
   callerMe?: CallerMeResponse | null;
   effectivePermissions?: RolePermissions;
@@ -63,6 +64,7 @@ interface PreferencesModalProps {
 
 export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   settings,
+  runtimeInfo: initialRuntimeInfo = null,
   authState,
   callerMe,
   effectivePermissions,
@@ -138,7 +140,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
   const [autoOpenOnMtp, setAutoOpenOnMtp] = React.useState(false);
   const [credentialStoreLabel, setCredentialStoreLabel] = React.useState('OS Credential Store');
-  const [runtimeInfo, setRuntimeInfo] = React.useState<RuntimeModeInfo | null>(null);
+  const [runtimeInfo, setRuntimeInfo] = React.useState<RuntimeModeInfo | null>(initialRuntimeInfo);
   const [remoteProbe, setRemoteProbe] = React.useState<{
     loading: boolean;
     info: RemoteAuthInfo | null;
@@ -256,6 +258,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (initialRuntimeInfo) {
+      setRuntimeInfo(initialRuntimeInfo);
+    }
+  }, [initialRuntimeInfo]);
+
   const effectiveAppMode: AppProfile = runtimeInfo?.isModeLocked
     ? runtimeInfo.appMode
     : form.appMode || 'client';
@@ -264,6 +272,11 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const isHeadlessServer = effectiveAppMode === 'headless-server';
   const isClientRole = !isServerRole;
   const isRemoteClient = isClientRole && form.clientSource === 'remote';
+  const isDockerMode = Boolean(runtimeInfo?.isDocker);
+  const isRuntimePendingInWebUi = !runtimeInfo && !window.rtunesElectron?.invoke;
+  const isProfileLocked = runtimeInfo ? runtimeInfo.isModeLocked : isRuntimePendingInWebUi;
+  const hideProfileSectionAboveWatchers =
+    isDockerMode || (isRuntimePendingInWebUi && isHeadlessServer);
   const perms = effectivePermissions || DEFAULT_LOCAL_OWNER_PERMISSIONS;
   const canManageUac = Boolean(callerMe?.isSuperAdmin || perms.manageUac >= 1);
 
@@ -529,136 +542,140 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
             <>
               {/* Application Profile & Role */}
               <div className="epod-capacity-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                  <strong>Application Profile &amp; Role</strong>
-                  {runtimeInfo?.isModeLocked ? (
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        fontWeight: 700,
-                        padding: '2px 8px',
-                        borderRadius: 10,
-                        background: '#dbeafe',
-                        color: '#1e40af',
-                        border: '1px solid #93c5fd',
-                      }}
-                    >
-                      Locked by {runtimeInfo.lockReason === 'docker' ? 'Docker Container' : 'CLI Flag'} ({effectiveAppMode})
-                    </span>
-                  ) : (
-                    <span style={{ fontSize: 11, color: '#475569' }}>
-                      Desktop GUI Profile
-                    </span>
-                  )}
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: isClientRole ? '1fr 1fr' : '1fr', gap: 10 }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      Application Profile:
-                    </label>
-                    <select
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      disabled={Boolean(runtimeInfo?.isModeLocked)}
-                      value={effectiveAppMode}
-                      onChange={(e) => updateField('appMode', e.target.value as AppProfile)}
-                    >
-                      {runtimeInfo?.isModeLocked ? (
-                        <option value={effectiveAppMode}>
-                          {effectiveAppMode === 'headless-server'
-                            ? 'Headless Server (Authoritative HTTP Server & Web UI)'
-                            : 'Headless Client (Local HTTP Client Web UI)'}
-                        </option>
+                {!hideProfileSectionAboveWatchers && (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                      <strong>Application Profile &amp; Role</strong>
+                      {isProfileLocked ? (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: 10,
+                            background: '#dbeafe',
+                            color: '#1e40af',
+                            border: '1px solid #93c5fd',
+                          }}
+                        >
+                          Locked by {runtimeInfo?.lockReason === 'docker' ? 'Docker Container' : 'CLI Flag'} ({effectiveAppMode})
+                        </span>
                       ) : (
-                        <>
-                          <option value="client">Client Mode (Standalone Desktop Player or Remote Client)</option>
-                          <option value="headless-client">
-                            Headless Client Mode (Background Local Daemon + Default Web Browser UI)
-                          </option>
-                          <option value="desktop-server">
-                            Desktop Server Mode (GUI + LAN Web UI &amp; Media Streaming Host)
-                          </option>
-                          <option value="headless-server">
-                            Headless Server Mode (Background Authoritative Server + Default Web Browser UI)
-                          </option>
-                        </>
+                        <span style={{ fontSize: 11, color: '#475569' }}>
+                          Desktop GUI Profile
+                        </span>
                       )}
-                    </select>
-                  </div>
-
-                  {isClientRole && (
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                        Library Source:
-                      </label>
-                      <select
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={form.clientSource || 'local'}
-                        onChange={(e) => updateField('clientSource', e.target.value as 'local' | 'remote')}
-                      >
-                        <option value="local">Local Library (Direct Disk / Mounted NAS Shares)</option>
-                        <option value="remote">Remote rTunes-Server (LAN / HTTPS Companion)</option>
-                      </select>
                     </div>
-                  )}
-                </div>
 
-                {(effectiveAppMode === 'headless-client' || effectiveAppMode === 'headless-server') && (
-                  <div
-                    style={{
-                      marginTop: 12,
-                      padding: '8px 10px',
-                      borderRadius: 6,
-                      background: '#f8fafc',
-                      border: '1px solid #cbd5e1',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 12,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <label style={{ fontSize: 11.5, fontWeight: 600, color: '#1e293b' }}>
-                        Default Web Browser on Headless Launch:
-                      </label>
-                      <select
-                        className="aqua-input"
-                        value={form.headlessAutoOpenBrowser ? 'auto-open' : 'do-not-open'}
-                        onChange={(e) =>
-                          updateField('headlessAutoOpenBrowser', e.target.value === 'auto-open')
-                        }
-                      >
-                        <option value="do-not-open">
-                          Do Not Open Browser Automatically (Default — or pass --no-open-browser)
-                        </option>
-                        <option value="auto-open">
-                          Auto-Open Default Web Browser (--open-browser)
-                        </option>
-                      </select>
+                    <div style={{ display: 'grid', gridTemplateColumns: isClientRole ? '1fr 1fr' : '1fr', gap: 10 }}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+                          Application Profile:
+                        </label>
+                        <select
+                          className="aqua-input"
+                          style={{ width: '100%' }}
+                          disabled={isProfileLocked}
+                          value={effectiveAppMode}
+                          onChange={(e) => updateField('appMode', e.target.value as AppProfile)}
+                        >
+                          {isProfileLocked ? (
+                            <option value={effectiveAppMode}>
+                              {effectiveAppMode === 'headless-server'
+                                ? 'Headless Server (Authoritative HTTP Server & Web UI)'
+                                : 'Headless Client (Local HTTP Client Web UI)'}
+                            </option>
+                          ) : (
+                            <>
+                              <option value="client">Client Mode (Standalone Desktop Player or Remote Client)</option>
+                              <option value="headless-client">
+                                Headless Client Mode (Background Local Daemon + Default Web Browser UI)
+                              </option>
+                              <option value="desktop-server">
+                                Desktop Server Mode (GUI + LAN Web UI &amp; Media Streaming Host)
+                              </option>
+                              <option value="headless-server">
+                                Headless Server Mode (Background Authoritative Server + Default Web Browser UI)
+                              </option>
+                            </>
+                          )}
+                        </select>
+                      </div>
+
+                      {isClientRole && (
+                        <div>
+                          <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+                            Library Source:
+                          </label>
+                          <select
+                            className="aqua-input"
+                            style={{ width: '100%' }}
+                            value={form.clientSource || 'local'}
+                            onChange={(e) => updateField('clientSource', e.target.value as 'local' | 'remote')}
+                          >
+                            <option value="local">Local Library (Direct Disk / Mounted NAS Shares)</option>
+                            <option value="remote">Remote rTunes-Server (LAN / HTTPS Companion)</option>
+                          </select>
+                        </div>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      className="aqua-btn primary"
-                      onClick={async () => {
-                        try {
-                          await invokeRpc('settings:save', form);
-                          const res = await invokeRpc<{ ok: boolean; url: string }>('system:openWebUi');
-                          setStatusBanner(
-                            res.ok
-                              ? `Launched Headless Web UI at ${res.url}`
-                              : `Headless Web UI active at ${res.url}`
-                          );
-                        } catch (err) {
-                          setStatusBanner(err instanceof Error ? err.message : String(err));
-                        }
-                      }}
-                    >
-                      Launch Web UI Now
-                    </button>
-                  </div>
+
+                    {(effectiveAppMode === 'headless-client' || effectiveAppMode === 'headless-server') && (
+                      <div
+                        style={{
+                          marginTop: 12,
+                          padding: '8px 10px',
+                          borderRadius: 6,
+                          background: '#f8fafc',
+                          border: '1px solid #cbd5e1',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 12,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <label style={{ fontSize: 11.5, fontWeight: 600, color: '#1e293b' }}>
+                            Default Web Browser on Headless Launch:
+                          </label>
+                          <select
+                            className="aqua-input"
+                            value={form.headlessAutoOpenBrowser ? 'auto-open' : 'do-not-open'}
+                            onChange={(e) =>
+                              updateField('headlessAutoOpenBrowser', e.target.value === 'auto-open')
+                            }
+                          >
+                            <option value="do-not-open">
+                              Do Not Open Browser Automatically (Default — or pass --no-open-browser)
+                            </option>
+                            <option value="auto-open">
+                              Auto-Open Default Web Browser (--open-browser)
+                            </option>
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          className="aqua-btn primary"
+                          onClick={async () => {
+                            try {
+                              await invokeRpc('settings:save', form);
+                              const res = await invokeRpc<{ ok: boolean; url: string }>('system:openWebUi');
+                              setStatusBanner(
+                                res.ok
+                                  ? `Launched Headless Web UI at ${res.url}`
+                                  : `Headless Web UI active at ${res.url}`
+                              );
+                            } catch (err) {
+                              setStatusBanner(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                        >
+                          Launch Web UI Now
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {isRemoteClient && (
@@ -827,9 +844,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 {isServerRole && (
                   <div
                     style={{
-                      marginTop: 12,
-                      paddingTop: 12,
-                      borderTop: '1px solid #d5dce6',
+                      marginTop: hideProfileSectionAboveWatchers ? 0 : 12,
+                      paddingTop: hideProfileSectionAboveWatchers ? 0 : 12,
+                      borderTop: hideProfileSectionAboveWatchers ? 'none' : '1px solid #d5dce6',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 12,

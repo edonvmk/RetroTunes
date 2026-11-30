@@ -60,6 +60,7 @@ import {
   RemoteAuthInfo,
   RolePermissions,
   RoleRecord,
+  RuntimeModeInfo,
   SyncProgress,
   TrackRow,
   UserRecord,
@@ -211,6 +212,7 @@ export const App: React.FC = () => {
   // Core backend state
   const [mediaPort, setMediaPort] = useState<number>(0);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeModeInfo | null>(null);
   const [authState, setAuthState] = useState<AuthState>({
     authenticated: false,
     mode: 'standalone',
@@ -489,9 +491,10 @@ export const App: React.FC = () => {
   // Initial load & IPC event subscriptions
   const refreshAllData = async (q = searchQuery) => {
     try {
-      const [port, cfg, auth, pls, devs, cStats] = await Promise.all([
+      const [port, cfg, rt, auth, pls, devs, cStats] = await Promise.all([
         invokeRpc<number>('media:port'),
         invokeRpc<AppSettings>('settings:get'),
+        invokeRpc<RuntimeModeInfo>('system:runtimeInfo').catch(() => null),
         invokeRpc<AuthState>('auth:getState'),
         invokeRpc<PlaylistRow[]>('playlists:list'),
         invokeRpc<DeviceInfo[]>('devices:list'),
@@ -499,6 +502,7 @@ export const App: React.FC = () => {
       ]);
       setMediaPort(port);
       setSettings(cfg);
+      if (rt) setRuntimeInfo(rt);
       void refreshUacState(cfg);
       if (window.rtunesElectron && cfg.hasCompletedOnboarding === false && cfg.appMode === 'client') {
         setShowClientOnboardingModal(true);
@@ -5618,6 +5622,7 @@ export const App: React.FC = () => {
       {showPreferences && settings && (
         <PreferencesModal
           settings={settings}
+          runtimeInfo={runtimeInfo}
           authState={authState}
           callerMe={callerMe}
           effectivePermissions={effectivePerms}

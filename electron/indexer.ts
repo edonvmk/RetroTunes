@@ -654,6 +654,7 @@ export async function runLibraryScan(
 
     interface ExistingTrackIndexEntry {
       id: number;
+      track_uid?: string | null;
       remote_nfs_path: string;
       alternate_paths: string | null;
       format: string;
@@ -668,7 +669,7 @@ export async function runLibraryScan(
       .prepare(
         'SELECT id, track_uid, remote_nfs_path, alternate_paths, artist, album, title, format, bitrate, file_size FROM tracks'
       )
-      .all() as (ExistingTrackIndexEntry & { track_uid?: string | null; artist: string; album: string; title: string })[]) {
+      .all() as (ExistingTrackIndexEntry & { artist: string; album: string; title: string })[]) {
       if (row.track_uid) seenTrackUids.add(row.track_uid);
       existingByPath.set(row.remote_nfs_path, row);
       const sub = extractCanonicalMediaSubpath(row.remote_nfs_path);
@@ -711,7 +712,12 @@ export async function runLibraryScan(
         const lrcPath = albumObj.lrcFiles.has(potentialLrc) ? potentialLrc : null;
         const artistName = parsed.artist || albumObj.artistName;
 
-        if (!existingByPath.has(audioPath)) {
+        const existing = existingByPath.get(audioPath);
+        if (existing) {
+          if (existing.remote_nfs_path !== audioPath) {
+            continue;
+          }
+        } else {
           const subpath = extractCanonicalMediaSubpath(audioPath);
           const matchKey = buildTrackMatchKey(artistName, parsed.album, parsed.title);
           const matched =
@@ -756,7 +762,7 @@ export async function runLibraryScan(
           }
         }
 
-        let uid = computeTrackUid({
+        let uid = existing?.track_uid || computeTrackUid({
           artist: artistName,
           album: parsed.album,
           disc_num: parsed.discNum,
@@ -764,11 +770,12 @@ export async function runLibraryScan(
           title: parsed.title,
           duration: 0,
         });
-        if (!existingByPath.has(audioPath)) {
+        if (!existing?.track_uid) {
           if (seenTrackUids.has(uid)) {
             uid = crypto.createHash('sha256').update(`${uid}|${audioPath}`).digest('hex').slice(0, 32);
           }
           seenTrackUids.add(uid);
+          if (existing) existing.track_uid = uid;
         }
 
         const info = fastInsertTrack.run({
@@ -784,10 +791,11 @@ export async function runLibraryScan(
           cover_art_path: albumObj.folderCoverPath,
           lrc_path: lrcPath,
         });
-        if (!existingByPath.has(audioPath)) {
+        if (!existing) {
           const insertedId = Number(info.lastInsertRowid);
           const entry: ExistingTrackIndexEntry = {
             id: insertedId,
+            track_uid: uid,
             remote_nfs_path: audioPath,
             alternate_paths: '[]',
             format: parsed.format,

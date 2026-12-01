@@ -32,12 +32,13 @@ function weightedSampleFromPool(pool: ScoredCandidate[], count: number): ScoredC
 export function sequenceMix(
   seedTrack: TrackRow,
   scoredCandidates: ScoredCandidate[],
-  limit: 25 | 50
+  limit: 25 | 50,
+  options: { minArtistGap?: number; maxPerAlbum?: number } = {}
 ): { tracks: TrackRow[]; scored: ScoredCandidate[] } {
   const seedArtistKey = normalizeArtistKey(seedTrack.artist);
   const maxOtherArtistTracks = limit === 25 ? 1 : 2;
   const maxSeedArtistTotal = 2; // Position #1 + at most 1 more
-  const maxPerAlbumOther = limit === 50 ? 1 : 1;
+  const maxPerAlbumOther = Math.max(1, options.maxPerAlbum ?? 1);
 
   // Take top 120 scored candidates for temperature sampling, and keep the rest as overflow
   const topPool = scoredCandidates.slice(0, 120);
@@ -112,7 +113,7 @@ export function sequenceMix(
   const orderedPool = [...hop1Bucket, ...hop2Bucket, ...finishBucket];
   const sequenced: ScoredCandidate[] = [];
   const recentArtists: string[] = [seedArtistKey];
-  const COOLDOWN_WINDOW = 8;
+  const COOLDOWN_WINDOW = Math.max(0, Math.min(25, options.minArtistGap ?? 8));
 
   const pending = [...orderedPool];
   while (pending.length > 0 && sequenced.length < limit - 1) {

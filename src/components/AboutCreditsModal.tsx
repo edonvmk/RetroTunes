@@ -60,6 +60,9 @@ export const FossCreditsContent: React.FC = () => (
           <strong>music-metadata</strong> — Pure JavaScript ID3v2, Vorbis, FLAC, and MP4/M4A audio tag and cover art parser by Borewit (MIT License).
         </li>
         <li>
+          <strong>bliss-rs (bliss-audio) &amp; Symphonia</strong> — Pure-Rust acoustic analysis &amp; audio decoding backend powering <code>rtunes-sonic</code> 8D Sonic DNA vectors and Z-order indexing (GPL-3.0 / MPL-2.0).
+        </li>
+        <li>
           <strong>libmtp & libusb</strong> — Media Transfer Protocol (MTP) USB responder and transport libraries powering the native <code>rtunes-mtp</code> sidecar (LGPL-2.1+).
         </li>
       </ul>

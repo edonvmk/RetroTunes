@@ -615,6 +615,7 @@ export function deleteUser(userId: number): { ok: boolean } {
   }
   db.transaction(() => {
     db.prepare('DELETE FROM user_play_history WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM user_egenius_profiles WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM users WHERE id = ?').run(userId);
   })();
   return { ok: true };

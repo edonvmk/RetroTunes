@@ -29,14 +29,23 @@ export interface TrackRow {
   theaudiodb_id?: string | null;
   lidarr_id?: string | null;
   global_listen_count: number;
+  lb_unique_listeners?: number;
   lastfm_plays?: number;
   audiodb_plays?: number;
+  audiodb_listeners?: number;
   combined_global_plays?: number;
   popularity_updated_at?: number;
+  artist_top_track_plays?: number;
+  artist_total_plays?: number;
   artist_median_listen_count: number;
   artist_relative_popularity_score: number;
   artist_rarity_multiplier?: number;
   discovery_score?: number;
+  sonic_dna?: string;
+  sonic_zorder?: number | null;
+  sonic_features_json?: string;
+  csls_r_k?: number;
+  sonic_analyzed_at?: string | null;
   local_star_rating: number;
   is_loved: number;
   play_count: number;
@@ -655,6 +664,11 @@ export interface AppSettings {
   lastfmApiKey?: string;
   theAudioDbApiKey?: string;
 
+  autoStarOnLove?: number | null;
+  autoStarOnDislike?: number | null;
+  autoLoveOnStarMin?: number | null;
+  autoDislikeOnStarMax?: number | null;
+
   plexUrl?: string;
   plexToken?: string;
 
@@ -841,3 +855,57 @@ export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
   viewRemoteRbac: 1,
   manageUac: 1,
 };
+
+export type EGeniusProfileTier = 'basic' | 'advanced' | 'formula' | 'script';
+
+export interface EGeniusProfileConfig {
+  tier: EGeniusProfileTier;
+  basic?: {
+    sonicSimilarity: number;
+    genreCohesion: number;
+    sceneDiscovery: number;
+    popularityBias: number;
+    eraProximity: number;
+    personalTaste: number;
+  };
+  advanced?: {
+    wSonic: number;
+    wGenre: number;
+    wScene: number;
+    wPopularity: number;
+    wEra: number;
+    wTaste: number;
+    wVariant: number;
+    alpha: number;
+    useCsls: boolean;
+    popMode: 'linear' | 'log_ratio';
+    normalization: 'relative' | 'absolute';
+    minArtistGap: number;
+    maxPerAlbum: number;
+  };
+  formula?: {
+    filter?: string;
+    score: string;
+    minArtistGap?: number;
+    maxPerAlbum?: number;
+  };
+  script?: {
+    code: string;
+    includeDisliked?: boolean;
+    minArtistGap?: number;
+    maxPerAlbum?: number;
+  };
+}
+
+export interface EGeniusProfileRecord {
+  id: number;
+  userId: number;
+  name: string;
+  description: string;
+  tier: EGeniusProfileTier;
+  config: EGeniusProfileConfig;
+  isDefault: boolean;
+  isBuiltIn?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}

@@ -278,6 +278,12 @@ export interface AppSettings {
   lastfmApiKey?: string;
   theAudioDbApiKey?: string;
 
+  // Optional 3-state Feedback <-> Star Coupling (all null/disabled by default)
+  autoStarOnLove?: number | null;
+  autoStarOnDislike?: number | null;
+  autoLoveOnStarMin?: number | null;
+  autoDislikeOnStarMax?: number | null;
+
   plexUrl?: string;
   plexToken?: string;
 
@@ -450,7 +456,11 @@ export function getDefaultSettings(): AppSettings {
     personalListenbrainzToken: '',
     personalListenbrainzUsername: '',
     lastfmApiKey: '',
-    theAudioDbApiKey: '2',
+    theAudioDbApiKey: '123',
+    autoStarOnLove: null,
+    autoStarOnDislike: null,
+    autoLoveOnStarMin: null,
+    autoDislikeOnStarMax: null,
 
     plexUrl: 'http://localhost:32400',
     plexToken: '',

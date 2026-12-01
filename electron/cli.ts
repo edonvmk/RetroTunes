@@ -28,6 +28,7 @@ import {
   syncDevice,
 } from './deviceSync';
 import { deduplicateLibraryTracks, pruneOutOfScopeLibraryItems, runLibraryScan, syncListenBrainzPopularity } from './indexer';
+import { runBackgroundSonicAnalysis } from './sonicAnalyzer';
 import { getCacheStats } from './cacheTranscoder';
 import {
   approvePendingStoreRequest,
@@ -152,10 +153,11 @@ Library, Playlists, Store & Devices:
   db scan [--path <dir>] [--json]
   db rebuild [--json]
   db update-popularity [--force] [--limit <n>] [--json]
+  db analyze-sonic [--limit <n>] [--json]
   db deduplicate [--json]
   db prune-out-of-scope [--json]
   db rebuild-genre-matrix [--lastfm-weight <0-100>] [--reset-stuck] [--json]
-  playlist egenius --track-id <id> [--limit 25|50] [--mode hits|balanced|deep] [--offline] [--explain] [--json]
+  playlist egenius --track-id <id> [--limit 25|50] [--mode hits|balanced|deep] [--profile-id <id>] [--offline] [--explain] [--json]
   artist-map --genre "<genre>" [--min 0.55] [--artist "<name>"] [--json]
   genre-map --genre "<genre>" [--min 0.55] [--artist "<name>"] [--json]
   store queue [--json]
@@ -688,11 +690,14 @@ async function cmdPlaylistEgenius(flags: Record<string, string | boolean>, asJso
   const limit: 25 | 50 = rawLimit === 50 ? 50 : 25;
   const rawMode = String(flags.mode || 'balanced').toLowerCase();
   const mode: MixDepthMode = rawMode === 'hits' || rawMode === 'deep' ? rawMode : 'balanced';
+  const profileId =
+    flags['profile-id'] || flags.profileId ? Number(flags['profile-id'] || flags.profileId) : undefined;
 
   const mix = await generateMix({
     seedTrackId: trackId,
     limit,
     mode,
+    profileId,
     offlineOnly: Boolean(flags.offline),
   });
 
@@ -830,6 +835,14 @@ async function main() {
       process.exitCode = 0;
       return;
     }
+    if (group === 'db' && sub === 'analyze-sonic') {
+      initDatabase();
+      const limit = flags.limit ? Number(flags.limit) : 250;
+      const res = await runBackgroundSonicAnalysis({ limit });
+      out(res, asJson);
+      process.exitCode = res.ok ? 0 : 1;
+      return;
+    }
     if (group === 'db' && sub === 'deduplicate') {
       initDatabase();
       const res = deduplicateLibraryTracks();
@@ -837,11 +850,27 @@ async function main() {
       process.exitCode = 0;
       return;
     }
+    if (group === 'db' && sub === 'analyze-sonic') {
+      initDatabase();
+      const limit = flags.limit ? Number(flags.limit) : 250;
+      const res = await runBackgroundSonicAnalysis({ limit });
+      out(res, asJson);
+      process.exitCode = res.ok ? 0 : 1;
+      return;
+    }
     if (group === 'db' && sub === 'prune-out-of-scope') {
       initDatabase();
       const res = pruneOutOfScopeLibraryItems();
       out({ ok: true, ...res }, asJson);
       process.exitCode = 0;
+      return;
+    }
+    if (group === 'db' && sub === 'analyze-sonic') {
+      initDatabase();
+      const limit = flags.limit ? Number(flags.limit) : 250;
+      const res = await runBackgroundSonicAnalysis({ limit });
+      out(res, asJson);
+      process.exitCode = res.ok ? 0 : 1;
       return;
     }
     if (group === 'db' && sub === 'rebuild-genre-matrix') {
@@ -857,6 +886,14 @@ async function main() {
       });
       out({ ok: true, ...res }, asJson);
       process.exitCode = 0;
+      return;
+    }
+    if (group === 'db' && sub === 'analyze-sonic') {
+      initDatabase();
+      const limit = flags.limit ? Number(flags.limit) : 250;
+      const res = await runBackgroundSonicAnalysis({ limit });
+      out(res, asJson);
+      process.exitCode = res.ok ? 0 : 1;
       return;
     }
     if (group === 'artist-map') {

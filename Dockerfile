@@ -23,6 +23,14 @@ COPY electron ./electron
 
 RUN npm run build:server && npx vite build && npm prune --omit=dev
 
+# --- Stage 1B: Build Pure-Rust bliss-rs Sonic Analyzer (rtunes-sonic) ---
+FROM rust:1-bookworm AS bliss-builder
+
+WORKDIR /build
+
+COPY native/bliss-analyzer ./native/bliss-analyzer
+RUN cargo build --release --manifest-path native/bliss-analyzer/Cargo.toml
+
 # --- Stage 2: Minimal Headless rTunes-Server Runtime ---
 FROM node:22-bookworm-slim AS runner
 
@@ -44,6 +52,7 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-electron ./dist-electron
+COPY --from=bliss-builder /build/native/bliss-analyzer/target/release/rtunes-sonic /usr/local/bin/rtunes-sonic
 
 RUN mkdir -p /config /media /app/.data && chmod 0777 /config /app/.data
 

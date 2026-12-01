@@ -17,6 +17,7 @@ import {
 import { AppProfile, getSettings, isServerProfile } from './settings';
 import { logger, LogSubsystem } from './logger';
 import { rebuildGenreMatrix } from './egenius/genreMatrix';
+import { runBackgroundSonicAnalysis } from './sonicAnalyzer';
 import {
   buildTrackMatchKey,
   extractCanonicalMediaSubpath,
@@ -1062,6 +1063,11 @@ export async function runLibraryScan(
     if (settings.metadataHydrationMode === 'hybrid' && !cancelRequested && allowLocalTrickle) {
       void startBackgroundMetadataTrickle();
     }
+    if (allowLocalTrickle && !cancelRequested) {
+      setTimeout(() => {
+        void runBackgroundSonicAnalysis({ limit: 200 }).catch(() => {});
+      }, 1500);
+    }
 
     return {
       audioAdded,
@@ -1374,7 +1380,7 @@ export async function syncListenBrainzPopularity(options: {
   let popularityUpdated = 0;
 
   const updateListenCountByMbid = db.prepare(
-    'UPDATE tracks SET global_listen_count = ? WHERE mbid_recording = ?'
+    'UPDATE tracks SET global_listen_count = ?, lb_unique_listeners = COALESCE(?, lb_unique_listeners) WHERE mbid_recording = ?'
   );
 
   // STEP 1: Immediately batch-query all tracks that already have mbid_recording in SQLite (100 MBIDs per request!)
@@ -1406,12 +1412,15 @@ export async function syncListenBrainzPopularity(options: {
           const popData = (await res.json()) as {
             recording_mbid: string;
             total_listen_count: number | null;
+            total_user_count?: number | null;
           }[];
 
           const tx = db.transaction(() => {
             for (const item of popData) {
               if (item.recording_mbid && typeof item.total_listen_count === 'number') {
-                const info = updateListenCountByMbid.run(item.total_listen_count, item.recording_mbid);
+                const listeners =
+                  typeof item.total_user_count === 'number' ? Math.max(0, Math.floor(item.total_user_count)) : null;
+                const info = updateListenCountByMbid.run(item.total_listen_count, listeners, item.recording_mbid);
                 popularityUpdated += info.changes;
               }
             }
@@ -1453,7 +1462,18 @@ export async function syncListenBrainzPopularity(options: {
     'SELECT id, title, mbid_recording, global_listen_count FROM tracks WHERE artist = ?'
   );
   const updateTrackPopAndMbid = db.prepare(
-    'UPDATE tracks SET global_listen_count = ?, mbid_recording = COALESCE(mbid_recording, ?), mbid_artist = COALESCE(mbid_artist, ?) WHERE id = ?'
+    `UPDATE tracks
+     SET global_listen_count = ?,
+         lb_unique_listeners = COALESCE(?, lb_unique_listeners),
+         mbid_recording = COALESCE(mbid_recording, ?),
+         mbid_artist = COALESCE(mbid_artist, ?)
+     WHERE id = ?`
+  );
+  const updateArtistTotalsStmt = db.prepare(
+    `UPDATE tracks
+     SET artist_top_track_plays = MAX(COALESCE(artist_top_track_plays, 0), ?),
+         artist_total_plays = MAX(COALESCE(artist_total_plays, 0), ?)
+     WHERE artist = ?`
   );
 
   for (let idx = 0; idx < artistsToSync.length; idx++) {
@@ -1507,19 +1527,29 @@ export async function syncListenBrainzPopularity(options: {
           recording_mbid?: string;
           recording_name?: string;
           total_listen_count?: number | null;
+          total_user_count?: number | null;
         }[];
 
         if (Array.isArray(recordings) && recordings.length > 0) {
-          const normMap = new Map<string, { mbid: string | null; count: number }>();
+          const normMap = new Map<string, { mbid: string | null; count: number; listeners: number | null }>();
+          let artistTopTrackPlays = 0;
+          let artistTotalPlays = 0;
           for (const rec of recordings) {
+            if (typeof rec.total_listen_count === 'number' && rec.total_listen_count >= 0) {
+              artistTopTrackPlays = Math.max(artistTopTrackPlays, rec.total_listen_count);
+              artistTotalPlays += rec.total_listen_count;
+            }
             if (!rec.recording_name || typeof rec.total_listen_count !== 'number') continue;
             const key = normalizeSongTitle(rec.recording_name);
             if (!key) continue;
             const existing = normMap.get(key);
+            const listeners =
+              typeof rec.total_user_count === 'number' ? Math.max(0, Math.floor(rec.total_user_count)) : null;
             if (!existing || rec.total_listen_count > existing.count) {
               normMap.set(key, {
                 mbid: rec.recording_mbid || null,
                 count: rec.total_listen_count,
+                listeners,
               });
             }
           }
@@ -1532,11 +1562,20 @@ export async function syncListenBrainzPopularity(options: {
           }[];
 
           const tx = db.transaction(() => {
+            if (artistTopTrackPlays > 0 || artistTotalPlays > 0) {
+              updateArtistTotalsStmt.run(artistTopTrackPlays, artistTotalPlays, artRow.artist);
+            }
             for (const lt of localTracks) {
               const normTitle = normalizeSongTitle(lt.title);
               const matched = normMap.get(normTitle);
               if (matched) {
-                updateTrackPopAndMbid.run(matched.count, matched.mbid, artistMbid, lt.id);
+                updateTrackPopAndMbid.run(
+                  matched.count,
+                  matched.listeners,
+                  matched.mbid,
+                  artistMbid,
+                  lt.id
+                );
                 popularityUpdated++;
                 if (!lt.mbid_recording && matched.mbid) mbidsResolved++;
               }
@@ -1562,18 +1601,19 @@ export async function syncListenBrainzPopularity(options: {
   const nowSec = Math.floor(Date.now() / 1000);
   const ttlCutoff = nowSec - 30 * 24 * 60 * 60;
   const trackBatchLimit = Math.max(1, Math.min(500, options.limit ?? 120));
-  const lastfmKey = settings.lastfmApiKey?.trim() || '';
-  const audiodbKey = settings.theAudioDbApiKey?.trim() || '2';
+  let lastfmKey = settings.lastfmApiKey?.trim() || '';
+  const audiodbKey = settings.theAudioDbApiKey?.trim() || '123';
+  let lastfmDisabledReasonLogged = false;
 
   const tracksToHydrate = db
     .prepare(
       options.force
-        ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays
+        ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
            FROM tracks
            WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
            ORDER BY artist_relative_popularity_score DESC, id ASC
            LIMIT ?`
-        : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays
+        : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
            FROM tracks
            WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
              AND COALESCE(popularity_updated_at, 0) < ?
@@ -1588,12 +1628,14 @@ export async function syncListenBrainzPopularity(options: {
       global_listen_count: number;
       lastfm_plays: number;
       audiodb_plays: number;
+      audiodb_listeners: number;
     }[];
 
   const updateMultiSourceStmt = db.prepare(`
     UPDATE tracks
     SET lastfm_plays = ?,
         audiodb_plays = ?,
+        audiodb_listeners = ?,
         combined_global_plays = COALESCE(global_listen_count, 0) + ? + ?,
         popularity_updated_at = ?
     WHERE id = ?
@@ -1607,6 +1649,7 @@ export async function syncListenBrainzPopularity(options: {
       chunk.map(async (tr) => {
         let lfmPlays = tr.lastfm_plays || 0;
         let adbPlays = tr.audiodb_plays || 0;
+        let adbListeners = tr.audiodb_listeners || 0;
 
         if (lastfmKey) {
           const lfmUrl = tr.mbid_recording
@@ -1618,29 +1661,60 @@ export async function syncListenBrainzPopularity(options: {
               )}&track=${encodeURIComponent(tr.title)}&autocorrect=1&api_key=${encodeURIComponent(
                 lastfmKey
               )}&format=json`;
-          const lfmData = await fetchJsonWithBackoff(lfmUrl);
-          const pc = Number(lfmData?.track?.playcount);
-          if (Number.isFinite(pc) && pc >= 0) {
-            lfmPlays = Math.floor(pc);
+          try {
+            const lfmRes = await fetch(lfmUrl, { headers: { Accept: 'application/json' } });
+            const lfmData = (await lfmRes.json().catch(() => null)) as any;
+            if (lfmRes.status === 403 || lfmData?.error === 33) {
+              lastfmKey = '';
+              if (!lastfmDisabledReasonLogged) {
+                lastfmDisabledReasonLogged = true;
+                logger.warn(
+                  'LISTENBRAINZ',
+                  'Last.fm API returned Error 33 (Pro Required); skipping Last.fm track lookups for this pass.'
+                );
+              }
+            } else if (lfmRes.ok) {
+              const pc = Number(lfmData?.track?.playcount);
+              if (Number.isFinite(pc) && pc >= 0) {
+                lfmPlays = Math.floor(pc);
+              }
+            }
+          } catch {
+            // ignore transient Last.fm error
           }
         }
 
-        const adbUrl = tr.mbid_recording
-          ? `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
+        let adbData: any = null;
+        if (tr.mbid_recording) {
+          adbData = await fetchJsonWithBackoff(
+            `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
               audiodbKey
             )}/track-mb.php?i=${encodeURIComponent(tr.mbid_recording)}`
-          : `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
+          );
+        }
+        if (!Array.isArray(adbData?.track) || adbData.track.length === 0) {
+          adbData = await fetchJsonWithBackoff(
+            `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
               audiodbKey
-            )}/searchtrack.php?s=${encodeURIComponent(tr.artist)}&t=${encodeURIComponent(tr.title)}`;
-        const adbData = await fetchJsonWithBackoff(adbUrl);
+            )}/searchtrack.php?s=${encodeURIComponent(tr.artist)}&t=${encodeURIComponent(tr.title)}`
+          );
+        }
         const adbTrack = Array.isArray(adbData?.track) ? adbData.track[0] : null;
         const adbCount = Number(adbTrack?.intTotalPlays);
         if (Number.isFinite(adbCount) && adbCount >= 0) {
           adbPlays = Math.floor(adbCount);
         }
+        const adbListCount = Number(adbTrack?.intTotalListeners);
+        if (Number.isFinite(adbListCount) && adbListCount >= 0) {
+          adbListeners = Math.floor(adbListCount);
+        }
 
-        updateMultiSourceStmt.run(lfmPlays, adbPlays, lfmPlays, adbPlays, nowSec, tr.id);
-        if (lfmPlays > (tr.lastfm_plays || 0) || adbPlays > (tr.audiodb_plays || 0)) {
+        updateMultiSourceStmt.run(lfmPlays, adbPlays, adbListeners, lfmPlays, adbPlays, nowSec, tr.id);
+        if (
+          lfmPlays > (tr.lastfm_plays || 0) ||
+          adbPlays > (tr.audiodb_plays || 0) ||
+          adbListeners > (tr.audiodb_listeners || 0)
+        ) {
           popularityUpdated++;
         }
       })

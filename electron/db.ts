@@ -40,14 +40,23 @@ export interface TrackRow {
   theaudiodb_id?: string | null;
   lidarr_id?: string | null;
   global_listen_count: number;
+  lb_unique_listeners?: number;
   lastfm_plays?: number;
   audiodb_plays?: number;
+  audiodb_listeners?: number;
   combined_global_plays?: number;
   popularity_updated_at?: number;
+  artist_top_track_plays?: number;
+  artist_total_plays?: number;
   artist_median_listen_count: number;
   artist_relative_popularity_score: number;
   artist_rarity_multiplier?: number;
   discovery_score?: number;
+  sonic_dna?: string;
+  sonic_zorder?: number | null;
+  sonic_features_json?: string;
+  csls_r_k?: number;
+  sonic_analyzed_at?: string | null;
   local_star_rating: number;
   is_loved: number;
   play_count: number;
@@ -481,8 +490,17 @@ export function initDatabase(customPath?: string): Database.Database {
       mbid_recording TEXT,
       mbid_artist TEXT,
       global_listen_count INTEGER DEFAULT 0,
+      lb_unique_listeners INTEGER DEFAULT 0,
+      audiodb_listeners INTEGER DEFAULT 0,
+      artist_top_track_plays INTEGER DEFAULT 0,
+      artist_total_plays INTEGER DEFAULT 0,
       artist_median_listen_count REAL DEFAULT 0,
       artist_relative_popularity_score REAL DEFAULT 0,
+      sonic_dna TEXT DEFAULT '',
+      sonic_zorder INTEGER,
+      sonic_features_json TEXT DEFAULT '',
+      csls_r_k REAL DEFAULT 0,
+      sonic_analyzed_at TEXT,
       local_star_rating INTEGER DEFAULT 0,
       is_loved INTEGER DEFAULT 0,
       play_count INTEGER DEFAULT 0,
@@ -678,10 +696,19 @@ export function initDatabase(customPath?: string): Database.Database {
     for (const [col, sqlType] of [
       ['lastfm_plays', 'INTEGER DEFAULT 0'],
       ['audiodb_plays', 'INTEGER DEFAULT 0'],
+      ['lb_unique_listeners', 'INTEGER DEFAULT 0'],
+      ['audiodb_listeners', 'INTEGER DEFAULT 0'],
+      ['artist_top_track_plays', 'INTEGER DEFAULT 0'],
+      ['artist_total_plays', 'INTEGER DEFAULT 0'],
       ['combined_global_plays', 'INTEGER DEFAULT 0'],
       ['popularity_updated_at', 'INTEGER DEFAULT 0'],
       ['artist_rarity_multiplier', 'REAL DEFAULT 1.0'],
       ['discovery_score', 'REAL DEFAULT 0'],
+      ['sonic_dna', "TEXT DEFAULT ''"],
+      ['sonic_zorder', 'INTEGER'],
+      ['sonic_features_json', "TEXT DEFAULT ''"],
+      ['csls_r_k', 'REAL DEFAULT 0'],
+      ['sonic_analyzed_at', 'TEXT'],
       ['alternate_paths', "TEXT DEFAULT '[]'"],
     ] as const) {
       if (!cols.some((c) => c.name === col)) {
@@ -693,6 +720,8 @@ export function initDatabase(customPath?: string): Database.Database {
       CREATE INDEX IF NOT EXISTS idx_tracks_sync_rev ON tracks(sync_rev);
       CREATE INDEX IF NOT EXISTS idx_tracks_combined_global ON tracks(combined_global_plays DESC);
       CREATE INDEX IF NOT EXISTS idx_tracks_discovery_score ON tracks(discovery_score DESC);
+      CREATE INDEX IF NOT EXISTS idx_tracks_sonic_zorder ON tracks(sonic_zorder);
+      CREATE INDEX IF NOT EXISTS idx_tracks_sonic_dna ON tracks(sonic_dna);
       CREATE INDEX IF NOT EXISTS idx_tracks_mbid_rec ON tracks(mbid_recording) WHERE mbid_recording IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_mbid_art ON tracks(mbid_artist) WHERE mbid_artist IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_mbid_rel ON tracks(mbid_release) WHERE mbid_release IS NOT NULL;
@@ -739,6 +768,9 @@ export function initDatabase(customPath?: string): Database.Database {
     }
     if (!pCols.some((c) => c.name === 'egenius_scene_threshold')) {
       coreDb.exec('ALTER TABLE playlists ADD COLUMN egenius_scene_threshold REAL DEFAULT 0.55');
+    }
+    if (!pCols.some((c) => c.name === 'egenius_profile_id')) {
+      coreDb.exec('ALTER TABLE playlists ADD COLUMN egenius_profile_id INTEGER');
     }
     if (!pCols.some((c) => c.name === 'owner_user_id')) {
       coreDb.exec('ALTER TABLE playlists ADD COLUMN owner_user_id INTEGER');
@@ -812,9 +844,11 @@ export function initDatabase(customPath?: string): Database.Database {
       title, artist, album, genre, year, track_num, disc_num, duration,
       bitrate, file_size, format, cover_art_path, lrc_path,
       mbid_recording, mbid_artist, mbid_release, mbid_release_group, isrc,
-      global_listen_count, lastfm_plays, audiodb_plays, combined_global_plays,
+      global_listen_count, lb_unique_listeners, lastfm_plays, audiodb_plays, audiodb_listeners, combined_global_plays,
+      artist_top_track_plays, artist_total_plays,
       artist_median_listen_count, artist_relative_popularity_score,
       artist_rarity_multiplier, discovery_score,
+      sonic_dna, sonic_zorder, sonic_features_json, csls_r_k, sonic_analyzed_at,
       local_star_rating, is_loved, play_count, last_played,
       exclude_from_smart_playlists, track_uid
     ON tracks
@@ -1322,6 +1356,19 @@ export function initDatabase(customPath?: string): Database.Database {
       created_at TEXT DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_user_play_history_queue ON user_play_history(user_id, scrobbled_at, played_at);
+
+    CREATE TABLE IF NOT EXISTS user_egenius_profiles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL DEFAULT 0,
+      name TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      tier TEXT NOT NULL DEFAULT 'basic',
+      profile_json TEXT NOT NULL,
+      is_default INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_egenius_profiles_uid ON user_egenius_profiles(user_id);
   `);
 
   coreDbInstance = coreDb;
@@ -1875,7 +1922,7 @@ export function recalculateArtistPopularityScores(): { artistsUpdated: number; t
   // Compute each artist's studio baseline + peak/total global popularity for rarity ranking
   const artistStats = new Map<
     string,
-    { smoothedMedian: number; peakOrTotalLog: number; hasGlobal: boolean }
+    { smoothedMedian: number; peakOrTotalLog: number; hasGlobal: boolean; peakPlays: number; sumPlays: number }
   >();
   let minLogPop = Infinity;
   let maxLogPop = -Infinity;
@@ -1906,6 +1953,7 @@ export function recalculateArtistPopularityScores(): { artistsUpdated: number; t
     );
 
     const peakPlays = rows.reduce((mx, r) => Math.max(mx, r.combined_global_plays || 0), 0);
+    const sumPlays = rows.reduce((acc, r) => acc + (r.combined_global_plays || 0), 0);
     const hasGlobal = peakPlays > 0;
     const peakOrTotalLog = hasGlobal ? Math.log10(Math.max(1, peakPlays)) : 0;
 
@@ -1914,7 +1962,7 @@ export function recalculateArtistPopularityScores(): { artistsUpdated: number; t
       if (peakOrTotalLog > maxLogPop) maxLogPop = peakOrTotalLog;
     }
 
-    artistStats.set(artist, { smoothedMedian, peakOrTotalLog, hasGlobal });
+    artistStats.set(artist, { smoothedMedian, peakOrTotalLog, hasGlobal, peakPlays, sumPlays });
   }
 
   const logSpan = Number.isFinite(minLogPop) && maxLogPop > minLogPop ? maxLogPop - minLogPop : 1;
@@ -1924,7 +1972,9 @@ export function recalculateArtistPopularityScores(): { artistsUpdated: number; t
     SET artist_median_listen_count = ?,
         artist_relative_popularity_score = ?,
         artist_rarity_multiplier = ?,
-        discovery_score = ?
+        discovery_score = ?,
+        artist_top_track_plays = MAX(COALESCE(artist_top_track_plays, 0), ?),
+        artist_total_plays = MAX(COALESCE(artist_total_plays, 0), ?)
     WHERE id = ?
   `);
 
@@ -1954,6 +2004,8 @@ export function recalculateArtistPopularityScores(): { artistsUpdated: number; t
           relScore,
           rarityMult,
           discoveryScore,
+          st.peakPlays,
+          st.sumPlays,
           r.id
         );
         tracksUpdated++;

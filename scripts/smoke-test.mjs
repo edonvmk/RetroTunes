@@ -382,6 +382,285 @@ async function main() {
   assert.strictEqual(syncCli.status, 0, `cli client sync failed: ${syncCli.stderr}`);
   logPass('6. headless-client Web UI (200 vs 404) & cli.js client sync');
 
+  // 7. Sonic & Listener Schema + Graceful rtunes-sonic Fallback
+  await stopChild(serverChild);
+  serverChild = null;
+
+  const coreDb3 = new Database(path.join(serverDataDir, 'core.sqlite'));
+  const usersDb3 = new Database(path.join(serverDataDir, 'users.sqlite'));
+  const trackColNames = coreDb3.prepare("PRAGMA table_info('tracks')").all().map((c) => c.name);
+  for (const col of [
+    'lb_unique_listeners',
+    'audiodb_listeners',
+    'artist_top_track_plays',
+    'artist_total_plays',
+    'sonic_dna',
+    'sonic_zorder',
+    'sonic_features_json',
+    'csls_r_k',
+    'sonic_analyzed_at',
+  ]) {
+    assert.ok(trackColNames.includes(col), `tracks missing Pass 6A column: ${col}`);
+  }
+  const hasUserEgeniusProfiles = Boolean(
+    usersDb3.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='user_egenius_profiles'").get()
+  );
+  assert.strictEqual(hasUserEgeniusProfiles, true, 'users.sqlite missing user_egenius_profiles table');
+
+  // Seed additional tracks with Sonic DNA & genres for Pass 6A AST + taste_likeliness verification
+  const seedTrack2Uid = 'smoke-sonic-rock-1';
+  const seedTrack3Uid = 'smoke-sonic-pop-dislike';
+  const seedTrack4Uid = 'smoke-sonic-rock-cand';
+  const insTrack = coreDb3.prepare(`
+    INSERT INTO tracks (
+      track_uid, title, artist, album, genre, year, duration,
+      remote_nfs_path, format, sync_rev,
+      sonic_dna, sonic_zorder, sonic_features_json, csls_r_k,
+      global_listen_count, lb_unique_listeners, combined_global_plays,
+      artist_top_track_plays, artist_total_plays, artist_relative_popularity_score
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FLAC', 10, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const idSeed = Number(
+    insTrack.run(
+      seedTrack2Uid,
+      'Iron Riff',
+      'Anchor Band',
+      'Heavy Vol 1',
+      'Alternative Rock; Post-Grunge',
+      2005,
+      240,
+      '/media/anchor_iron.flac',
+      'C9B8A798',
+      2863311530,
+      JSON.stringify({ v: [0.8, 0.6, 0.7, 0.5, 0.65, 0.45, 0.6, 0.55], bpm: 132, lufs: -9 }),
+      0.72,
+      40000,
+      5000,
+      40000,
+      120000,
+      450000,
+      68.0
+    ).lastInsertRowid
+  );
+  const idDisliked = Number(
+    insTrack.run(
+      seedTrack3Uid,
+      'Skip Pop',
+      'Anchor Band',
+      'Heavy Vol 2',
+      'Alternative Rock',
+      2006,
+      220,
+      '/media/anchor_skip.flac',
+      '22222222',
+      572662306,
+      JSON.stringify({ v: [0.15, 0.2, 0.1, 0.2, 0.15, 0.2, 0.15, 0.15], bpm: 78, lufs: -18 }),
+      0.4,
+      10000,
+      2000,
+      10000,
+      120000,
+      450000,
+      42.0
+    ).lastInsertRowid
+  );
+  const idMatch = Number(
+    insTrack.run(
+      seedTrack4Uid,
+      'Steel Echo',
+      'Kindred Band',
+      'Riffs Vol 1',
+      'Alternative Rock; Post-Grunge',
+      2006,
+      235,
+      '/media/kindred_steel.flac',
+      'C9B8A790',
+      2863311520,
+      JSON.stringify({ v: [0.81, 0.61, 0.69, 0.52, 0.64, 0.46, 0.59, 0.56], bpm: 134, lufs: -8.8 }),
+      0.73,
+      35000,
+      4100,
+      35000,
+      90000,
+      260000,
+      72.0
+    ).lastInsertRowid
+  );
+  coreDb3.close();
+  usersDb3.close();
+
+  serverChild = spawnCli(
+    ['--headless-server', '--host', '127.0.0.1', '--port', String(serverPort), '--no-open-browser', '--no-web-ui'],
+    serverDataDir,
+    serverMediaDir
+  );
+  await waitForHealth(serverUrl);
+
+  const sonicStatsRes = await rpc(serverUrl, 'indexer:getSonicStats', [], labelToken);
+  assert.strictEqual(sonicStatsRes.ok, true, 'indexer:getSonicStats failed');
+  const sonicRunRes = await rpc(serverUrl, 'indexer:analyzeSonic', [{ limit: 5 }], labelToken);
+  assert.strictEqual(sonicRunRes.ok, true, 'indexer:analyzeSonic should degrade cleanly if binary missing');
+  logPass('7. Pass 6A tracks sonic/listener schema & graceful sonic analyzer fallback');
+
+  // 8. Zero-eval Sandbox AST Evaluator (valid formula + script + security + step guards)
+  const validFormula = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [{ mode: 'expression', code: 'sonic.csls * 0.4 + genre.asym_cosine * 0.3 + pop.log_ratio * 0.3' }],
+    bandToken
+  );
+  assert.strictEqual(validFormula.ok, true);
+  assert.strictEqual(validFormula.data?.valid, true, `Formula should validate: ${JSON.stringify(validFormula)}`);
+  assert.ok(typeof validFormula.data?.sampleOutput === 'number' && validFormula.data.sampleOutput > 0.5);
+
+  const validScript = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [
+      {
+        mode: 'script',
+        code: 'let base = sonic.sim * 0.5 + user.taste_likeliness * 0.5;\nif (user.loved == 1) { base = base + 0.25; }\nreturn clamp(base, 0, 1);',
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(validScript.data?.valid, true, `Script should validate: ${JSON.stringify(validScript)}`);
+
+  const blockedProcess = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [{ mode: 'expression', code: 'process.exit(1)' }],
+    bandToken
+  );
+  assert.strictEqual(blockedProcess.data?.valid, false, 'process.exit(1) must be blocked');
+
+  const blockedRequire = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [{ mode: 'script', code: 'let x = require(1); return x;' }],
+    bandToken
+  );
+  assert.strictEqual(blockedRequire.data?.valid, false, 'require() must be blocked');
+
+  const blockedProto = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [{ mode: 'expression', code: 'sonic.__proto__' }],
+    bandToken
+  );
+  assert.strictEqual(blockedProto.data?.valid, false, '__proto__ must be blocked');
+
+  const hugeExpr = Array.from({ length: 260 }, () => '1').join(' + ');
+  const blockedOversized = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [{ mode: 'expression', code: hugeExpr }],
+    bandToken
+  );
+  assert.strictEqual(blockedOversized.data?.valid, false, 'Oversized AST (>500 nodes) must trip step/node limit');
+
+  const scriptMixRes = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [
+      {
+        trackId: idSeed,
+        limit: 25,
+        profile: {
+          tier: 'script',
+          script: {
+            code: 'let base = sonic.csls * 0.5 + user.taste_likeliness * 0.5;\nif (user.loved == 1) { base = base + 0.2; }\nreturn clamp(base, 0, 1);',
+          },
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(scriptMixRes.ok, true, `egenius:createPlaylist with script failed: ${JSON.stringify(scriptMixRes)}`);
+  assert.ok(scriptMixRes.data?.mix?.tracks?.length >= 2, 'Script mix should include matching candidates');
+  logPass('8. Zero-eval sandbox AST validator & execution guards');
+
+  // 9. 3-state tracks:rate (loved = -1 Dislike), taste_likeliness, & per-user eGenius profile CRUD isolation
+  const rateLikeRes = await rpc(serverUrl, 'tracks:rate', [idMatch, null, 1], bandToken);
+  assert.strictEqual(rateLikeRes.ok, true, 'Rate loved=1 failed');
+  const rateDislikeRes = await rpc(serverUrl, 'tracks:rate', [idDisliked, null, -1], bandToken);
+  assert.strictEqual(rateDislikeRes.ok, true, 'Rate loved=-1 failed');
+
+  const explainLiked = await rpc(
+    serverUrl,
+    'egenius:explainTrack',
+    [{ seedTrackId: idSeed, candidateTrackId: idMatch, mode: 'balanced' }],
+    bandToken
+  );
+  assert.strictEqual(explainLiked.ok, true, 'explainTrack for liked match failed');
+  assert.ok(
+    (explainLiked.data?.breakdown?.tasteScore || 0) > 0.5,
+    `Expected positive tasteScore (>0.5) for liked rock track, got ${explainLiked.data?.breakdown?.tasteScore}`
+  );
+
+  const mixAfterDislike = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, limit: 25, mode: 'balanced' }],
+    bandToken
+  );
+  assert.strictEqual(mixAfterDislike.ok, true);
+  const returnedTrackIds = new Set((mixAfterDislike.data?.mix?.tracks || []).map((t) => t.id));
+  assert.strictEqual(returnedTrackIds.has(idDisliked), false, 'Disliked track (loved=-1) must be excluded from eGenius mix');
+
+  const bandSaveProf = await rpc(
+    serverUrl,
+    'egenius:saveProfile',
+    [
+      {
+        name: 'Band Custom Formula',
+        description: 'Test per-user profile',
+        isDefault: true,
+        config: {
+          tier: 'formula',
+          formula: { score: 'sonic.csls * 0.6 + user.taste_likeliness * 0.4' },
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(bandSaveProf.ok, true, 'band1 saveProfile failed');
+  const bandProfId = bandSaveProf.data?.id;
+  assert.ok(bandProfId > 0);
+
+  const roadieProfs = await rpc(serverUrl, 'egenius:listProfiles', [], roadieToken);
+  assert.strictEqual(
+    (roadieProfs.data || []).some((p) => p.id === bandProfId),
+    false,
+    'roadie1 must not see band1 private eGenius profile'
+  );
+  const roadieDelBandProf = await rpc(serverUrl, 'egenius:deleteProfile', [bandProfId], roadieToken);
+  assert.strictEqual(roadieDelBandProf.ok, false, 'roadie1 must not be able to delete band1 eGenius profile');
+
+  // Verify uac:deleteUser cleans up user_egenius_profiles
+  const bandUserObj = (await rpc(serverUrl, 'uac:listUsers', [], labelToken)).data.find((u) => u.username === 'band1');
+  assert.ok(bandUserObj?.id > 0);
+  const delBandUser = await rpc(serverUrl, 'uac:deleteUser', [bandUserObj.id], labelToken);
+  assert.strictEqual(delBandUser.ok, true, 'uac:deleteUser band1 failed');
+
+  await stopChild(serverChild);
+  serverChild = null;
+  const usersDb4 = new Database(path.join(serverDataDir, 'users.sqlite'), { readonly: true });
+  const leftoverProfs = usersDb4
+    .prepare('SELECT COUNT(*) as c FROM user_egenius_profiles WHERE user_id = ?')
+    .get(bandUserObj.id);
+  const coreDb4 = new Database(path.join(serverDataDir, 'core.sqlite'), { readonly: true });
+  const dislikedRow = coreDb4
+    .prepare('SELECT loved FROM user_track_state WHERE user_id = ? AND track_uid = ?')
+    .get(bandUserObj.id, seedTrack3Uid);
+  coreDb4.close();
+  usersDb4.close();
+
+  assert.strictEqual(dislikedRow?.loved, -1, 'Expected loved = -1 persisted in user_track_state');
+  assert.strictEqual(Number(leftoverProfs?.c || 0), 0, 'deleteUser must clean up user_egenius_profiles');
+  logPass('9. 3-state tracks:rate (loved=-1), taste_likeliness, & per-user eGenius profile cleanup');
+
   console.log('\nALL SMOKE TESTS PASSED.');
 }
 

@@ -61,6 +61,8 @@ import {
   getScrobbleQueueStats,
   flushPendingScrobbles,
 } from './scrobbler';
+import { getSonicAnalysisStats, runBackgroundSonicAnalysis } from './sonicAnalyzer';
+import { invalidateUserTasteProfile } from './egenius/tasteProfile';
 import {
   runLibraryScan,
   getIndexProgress,
@@ -115,6 +117,11 @@ import {
   generateMix as generateEGeniusMix,
   refreshMix as refreshEGeniusMix,
   explainTrack as explainEGeniusTrack,
+  listEGeniusProfiles,
+  saveEGeniusProfile,
+  deleteEGeniusProfile,
+  validateEGeniusExpression,
+  EGeniusProfileConfig,
   getGenreMatrixData,
   rebuildGenreMatrix,
   setGenreMatrixCell,
@@ -174,6 +181,7 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'logs:get': { key: 'viewServerLogs', min: 1 },
   'logs:clear': { key: 'viewServerLogs', min: 1 },
   'logs:testEvent': { key: 'viewServerLogs', min: 1 },
+  'indexer:analyzeSonic': { key: 'rescanLibrary', min: 1 },
   'settings:save': { key: 'manageApiKeys', min: 1 },
   'settings:testConnection': { key: 'manageApiKeys', min: 1 },
   'transcoder:checkUpdateBinaries': { key: 'manageApiKeys', min: 1 },
@@ -195,6 +203,10 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'egenius:refreshPlaylist': { key: 'featEgenius', min: 1 },
   'egenius:convertToStandard': { key: 'featEgenius', min: 1 },
   'egenius:explainTrack': { key: 'featEgenius', min: 1 },
+  'egenius:listProfiles': { key: 'featEgenius', min: 1 },
+  'egenius:saveProfile': { key: 'featEgenius', min: 1 },
+  'egenius:deleteProfile': { key: 'featEgenius', min: 1 },
+  'egenius:validateExpression': { key: 'featEgenius', min: 1 },
   'playlists:rerunAi': { key: 'featEgenius', min: 1 },
   'ai:prepare-model': { key: 'featEgenius', min: 1 },
   'ai:agent-turn': { key: 'featEgenius', min: 1 },
@@ -559,60 +571,109 @@ export function registerCoreRpcHandlers(
     if (!caller.isSuperAdmin && caller.permissions.libMusic < 1) return [];
     return searchTracksFts(query, limit);
   });
-  registerChannel('tracks:rate', async (trackId: number, rating: number, isLoved?: boolean) => {
-    const db = getDb();
-    const caller = getCallerContext();
-    if (!caller.isSuperAdmin && caller.permissions.libMusic < 1) {
-      throw new ForbiddenError('Music library access is disabled for your role.');
-    }
-    const current = db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow | undefined;
-    if (!current) return null;
-
-    const newRating = Math.max(0, Math.min(5, Math.round(rating)));
-    const newLoved = isLoved !== undefined ? (isLoved ? 1 : 0) : newRating === 5 ? 1 : current.is_loved;
-
-    db.prepare('UPDATE tracks SET local_star_rating = ?, is_loved = ? WHERE id = ?').run(
-      newRating,
-      newLoved,
-      trackId
-    );
-    if (caller.userId !== null && current.track_uid) {
-      db.prepare(`
-        INSERT INTO user_track_state (user_id, track_uid, loved, rating)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(user_id, track_uid) DO UPDATE SET loved = excluded.loved, rating = excluded.rating
-      `).run(caller.userId, current.track_uid, newLoved, newRating);
-    }
-
-    const lbToken = resolvePersonalListenBrainzCredentials(caller).token;
-    if (lbToken && current.mbid_recording && (newLoved === 1 || isLoved !== undefined)) {
-      try {
-        await fetch('https://api.listenbrainz.org/1/feedback/recording-feedback', {
-          method: 'POST',
-          headers: {
-            Authorization: `Token ${lbToken.trim()}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            recording_mbid: current.mbid_recording,
-            score: newLoved ? 1 : 0,
-          }),
-        });
-        logger.info('LISTENBRAINZ', `Synced rating/love feedback to ListenBrainz for "${current.title}"`, {
-          mbid: current.mbid_recording,
-          score: newLoved ? 1 : 0,
-        });
-      } catch (err) {
-        logger.warn('LISTENBRAINZ', 'ListenBrainz feedback sync error', { error: String(err) });
+  registerChannel(
+    'tracks:rate',
+    async (
+      trackId: number,
+      rating?: number | null,
+      isLoved?: boolean | -1 | 0 | 1 | null
+    ) => {
+      const db = getDb();
+      const caller = getCallerContext();
+      if (!caller.isSuperAdmin && caller.permissions.libMusic < 1) {
+        throw new ForbiddenError('Music library access is disabled for your role.');
       }
-    }
+      const current = db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow | undefined;
+      if (!current) return null;
 
-    emitRendererEvent('library:updated', {
-      current_rev: getLibraryRevision(),
-      source: 'local-track-state',
-    });
-    return db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId);
-  });
+      const explicitRating =
+        typeof rating === 'number' && Number.isFinite(rating)
+          ? Math.max(0, Math.min(5, Math.round(rating)))
+          : undefined;
+      const explicitLoved: -1 | 0 | 1 | undefined =
+        typeof isLoved === 'number'
+          ? isLoved < 0
+            ? -1
+            : isLoved > 0
+            ? 1
+            : 0
+          : typeof isLoved === 'boolean'
+          ? isLoved
+            ? 1
+            : 0
+          : undefined;
+
+      const settings = getSettings();
+      let newRating = explicitRating ?? current.local_star_rating ?? 0;
+      let newLoved: number = explicitLoved ?? current.is_loved ?? 0;
+
+      // Optional feedback <-> star coupling (only active when explicitly enabled in settings)
+      if (explicitLoved === 1 && explicitRating === undefined && settings.autoStarOnLove != null) {
+        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnLove))));
+      } else if (
+        explicitLoved === -1 &&
+        explicitRating === undefined &&
+        settings.autoStarOnDislike != null
+      ) {
+        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnDislike))));
+      } else if (explicitLoved === undefined && explicitRating !== undefined) {
+        if (settings.autoLoveOnStarMin != null && newRating >= Number(settings.autoLoveOnStarMin)) {
+          newLoved = 1;
+        } else if (
+          settings.autoDislikeOnStarMax != null &&
+          newRating > 0 &&
+          newRating <= Number(settings.autoDislikeOnStarMax)
+        ) {
+          newLoved = -1;
+        }
+      }
+
+      db.prepare('UPDATE tracks SET local_star_rating = ?, is_loved = ? WHERE id = ?').run(
+        newRating,
+        newLoved,
+        trackId
+      );
+      if (caller.userId !== null && current.track_uid) {
+        db.prepare(`
+          INSERT INTO user_track_state (user_id, track_uid, loved, rating)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(user_id, track_uid) DO UPDATE SET loved = excluded.loved, rating = excluded.rating
+        `).run(caller.userId, current.track_uid, newLoved, newRating);
+      }
+
+      invalidateUserTasteProfile(caller.userId ?? 0);
+
+      const lbToken = resolvePersonalListenBrainzCredentials(caller).token;
+      if (lbToken && current.mbid_recording && explicitLoved !== undefined) {
+        try {
+          const score = newLoved < 0 ? -1 : newLoved > 0 ? 1 : 0;
+          await fetch('https://api.listenbrainz.org/1/feedback/recording-feedback', {
+            method: 'POST',
+            headers: {
+              Authorization: `Token ${lbToken.trim()}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              recording_mbid: current.mbid_recording,
+              score,
+            }),
+          });
+          logger.info('LISTENBRAINZ', `Synced 3-state feedback to ListenBrainz for "${current.title}"`, {
+            mbid: current.mbid_recording,
+            score,
+          });
+        } catch (err) {
+          logger.warn('LISTENBRAINZ', 'ListenBrainz feedback sync error', { error: String(err) });
+        }
+      }
+
+      emitRendererEvent('library:updated', {
+        current_rev: getLibraryRevision(),
+        source: 'local-track-state',
+      });
+      return db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId);
+    }
+  );
 
   registerChannel('tracks:recordPlay', async (trackId: number) => {
     const db = getDb();
@@ -743,6 +804,10 @@ export function registerCoreRpcHandlers(
   );
   registerChannel('indexer:deduplicate', () => deduplicateLibraryTracks());
   registerChannel('indexer:pruneOutOfScope', () => pruneOutOfScopeLibraryItems());
+  registerChannel('indexer:analyzeSonic', (options?: { limit?: number }) =>
+    runBackgroundSonicAnalysis(options || {})
+  );
+  registerChannel('indexer:getSonicStats', () => getSonicAnalysisStats());
 
   // --- Local Pre-Cache & 360p Video Transcoder ---
   registerChannel('cache:stats', () => getCacheStats());
@@ -918,21 +983,42 @@ export function registerCoreRpcHandlers(
   });
   registerChannel(
     'egenius:createPlaylist',
-    async (payload: { trackId: number; limit?: 25 | 50; mode?: MixDepthMode; sceneThreshold?: number }) => {
+    async (payload: {
+      trackId: number;
+      limit?: 25 | 50;
+      mode?: MixDepthMode;
+      sceneThreshold?: number;
+      profileId?: number;
+      profile?: EGeniusProfileConfig;
+    }) => {
       const db = getDb();
+      const caller = getCallerContext();
       const mix = await generateEGeniusMix({
         seedTrackId: payload.trackId,
         limit: payload.limit === 50 ? 50 : 25,
         mode: payload.mode || 'balanced',
         sceneThreshold: payload.sceneThreshold ?? 0.55,
+        profileId: payload.profileId,
+        profile: payload.profile,
+        userId: caller.userId ?? 0,
       });
       const plName = `eGenius: ${mix.seedTrack.title}`;
       const res = db
         .prepare(
-          `INSERT INTO playlists (name, is_smart, media_type, limit_type, limit_value, track_limit, selection_method, egenius_seed_track_id, egenius_mode, egenius_scene_threshold)
-           VALUES (?, 0, 'music', 'tracks', ?, ?, 'egenius', ?, ?, ?)`
+          `INSERT INTO playlists (
+             name, is_smart, media_type, limit_type, limit_value, track_limit,
+             selection_method, egenius_seed_track_id, egenius_mode, egenius_scene_threshold, egenius_profile_id
+           ) VALUES (?, 0, 'music', 'tracks', ?, ?, 'egenius', ?, ?, ?, ?)`
         )
-        .run(plName, mix.limit, mix.limit, mix.seedTrack.id, mix.mode, mix.sceneThreshold);
+        .run(
+          plName,
+          mix.limit,
+          mix.limit,
+          mix.seedTrack.id,
+          mix.mode,
+          mix.sceneThreshold,
+          mix.profileId ?? null
+        );
       const newId = Number(res.lastInsertRowid);
       const ins = db.prepare('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)');
       const tx = db.transaction(() => {
@@ -944,11 +1030,20 @@ export function registerCoreRpcHandlers(
   );
   registerChannel(
     'egenius:refreshPlaylist',
-    async (payload: { playlistId: number; limit?: 25 | 50; mode?: MixDepthMode; sceneThreshold?: number }) => {
+    async (payload: {
+      playlistId: number;
+      limit?: 25 | 50;
+      mode?: MixDepthMode;
+      sceneThreshold?: number;
+      profileId?: number;
+      profile?: EGeniusProfileConfig;
+    }) => {
       const mix = await refreshEGeniusMix(payload.playlistId, {
         limit: payload.limit,
         mode: payload.mode,
         sceneThreshold: payload.sceneThreshold,
+        profileId: payload.profileId,
+        profile: payload.profile,
       });
       return { playlistId: payload.playlistId, mix };
     }
@@ -961,8 +1056,42 @@ export function registerCoreRpcHandlers(
   });
   registerChannel(
     'egenius:explainTrack',
-    (payload: { seedTrackId: number; candidateTrackId: number; mode?: MixDepthMode }) =>
-      explainEGeniusTrack(payload.seedTrackId, payload.candidateTrackId, payload.mode || 'balanced')
+    (payload: {
+      seedTrackId: number;
+      candidateTrackId: number;
+      mode?: MixDepthMode;
+      profileId?: number;
+      profile?: EGeniusProfileConfig;
+    }) =>
+      explainEGeniusTrack(payload.seedTrackId, payload.candidateTrackId, payload.mode || 'balanced', {
+        profileId: payload.profileId,
+        profile: payload.profile,
+      })
+  );
+  registerChannel('egenius:listProfiles', () => {
+    const caller = getCallerContext();
+    return listEGeniusProfiles(caller.userId ?? 0);
+  });
+  registerChannel(
+    'egenius:saveProfile',
+    (input: {
+      id?: number;
+      name: string;
+      description?: string;
+      config: EGeniusProfileConfig;
+      isDefault?: boolean;
+    }) => {
+      const caller = getCallerContext();
+      return saveEGeniusProfile(caller.userId ?? 0, input);
+    }
+  );
+  registerChannel('egenius:deleteProfile', (profileId: number) => {
+    const caller = getCallerContext();
+    return deleteEGeniusProfile(caller.userId ?? 0, profileId);
+  });
+  registerChannel(
+    'egenius:validateExpression',
+    (payload: { mode: 'expression' | 'script'; code: string }) => validateEGeniusExpression(payload)
   );
   registerChannel('genreMatrix:get', (options?: { search?: string; limit?: number }) =>
     getGenreMatrixData(options || {})

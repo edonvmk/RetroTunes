@@ -21,7 +21,8 @@ RetroTunes (`rTunes` — Client Code: `ePod Suite`) is an Electron + React + Typ
   - `src/types.ts` — Shared TypeScript interfaces (`TrackRow`, `VideoRow`, `BookRow`, `AudiobookRow`, `PhotoRow`, `NetworkShareRow`, `DeviceProfile`, `DeviceInfo`, `AppSettings`, `RolePermissions`, `CallerMeResponse`, `PendingApprovalsPayload`, `LogEntry`, `LogSubsystem`).
   - `src/styles/rtunes.css` — Late-2000s Snow Leopard Aqua & Brushed Metal CSS theme.
   - `src/components/`:
-    - `PreferencesModal.tsx` — Multi-tab Aqua Preferences (`Paths & Backend`, `NFS / SMB Shares`, `Devices`, `Cache & Transcoder` w/ Role Cache Quota badge, `Auth & Profile` w/ My Account & per-user ListenBrainz + gated Server Auth Gate, `Store & API Keys`, `Genre Map`, `Actions & Help`, `About & Credits`).
+    - `PreferencesModal.tsx` — Multi-tab Aqua Preferences (`Paths & Backend`, `NFS / SMB Shares`, `Devices`, `Cache & Transcoder` w/ Role Cache Quota badge, `Auth & Profile` w/ My Account & per-user ListenBrainz + gated Server Auth Gate, `Store & API Keys`, `Genre Map`, `Actions & Help` incl. Feedback & Rating Rules + `bliss-rs` Sonic Analyzer status card, `About & Credits`).
+    - `EGeniusStudioModal.tsx` — 3-Tier `eGenius` Engine Studio (`Basic Sliders`, `Advanced Controls`, `Formula & Custom Script Editor` w/ live AST validator & per-user saved profile switcher).
     - `UacWorkspaceView.tsx` — Brushed-metal split-pane Access Control workspace (Role Policy Card Flow & Category Browser across all 22 `RolePermissions`, striped Role Members table, All Users Effective Access Inspector & Direct Overrides grid, Pending Approvals queue).
     - `AboutCreditsModal.tsx` — Dedicated **About RetroTunes & FOSS Credits** modal accessible from the app menu bar and toolbar.
     - `DeviceSummaryView.tsx` — Portable device summary, MTP storage pool selector, 1-click MTP migration, transcode settings, and segmented capacity bar.
@@ -186,6 +187,9 @@ Any commit that adds:
 - **Zero-`eval()` Sandboxed 3-Tier Scoring & Per-User Taste Profiles:**
   - `sandboxEval.ts` compiles and executes Basic (6 sliders), Advanced (granular weights, Asymmetric Cosine $\alpha$, CSLS toggle, linear vs. log-ratio popularity), JSON Formula (`filter` + `score`), and custom line-by-line Script presets inside a zero-`eval()` AST interpreter (strict max 500 AST nodes / eval steps; read-only `sonic`, `genre`, `lb`, `pop`, `track`, `user` namespaces).
   - `tasteProfile.ts` builds cached per-user positive/negative Sonic DNA centroids and subgenre affinities (`user.taste_likeliness`) from 3-state feedback (`loved = -1 | 0 | 1`) and plays; `loved = -1` tracks are hard-excluded by default. Profiles persist per-user in `users.sqlite -> user_egenius_profiles` and are deleted in `deleteUser()`.
+- **3-Tier Studio UI, Score Explainability, & 3-State Feedback (`EGeniusStudioModal.tsx`, `VirtualizedMediaViews.tsx`, `LcdPlaybackHeader.tsx`, `PreferencesModal.tsx`):**
+  - `EGeniusStudioModal.tsx` exposes built-in and per-user saved engine profiles across Tier 1 sliders, Tier 2 weights/CSLS/PMI/Asymmetric Cosine/sequencing controls, and Tier 3 sandboxed formula/script editors with live `egenius:validateExpression` feedback.
+  - Virtualized rows and the LCD header expose 3-state feedback (`1` Loved, `0` Neutral, `-1` Disliked), optional `sonic_dna` 8-hex badges with decoded acoustic trait tooltips, and per-track `"Why This Track?"` score breakdowns (`egenius:explainTrack`). Optional star/love coupling and `rtunes-sonic` status/run controls live in **Prefs -> Actions & Help**.
 - **Anti-Clumping Sequencing:** Enforces max 2 seed-artist tracks & max 1 track per other artist in 25-track mode (max 2 per artist & configurable `maxPerAlbum` in 50-track mode), configurable `minArtistGap` (default `8`) sliding-window artist cooldown, and weighted temperature sampling from the top 120 scored candidates.
 
 ---

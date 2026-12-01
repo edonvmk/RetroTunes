@@ -588,7 +588,7 @@ export function registerCoreRpcHandlers(
 
       const explicitRating =
         typeof rating === 'number' && Number.isFinite(rating)
-          ? Math.max(0, Math.min(5, Math.round(rating)))
+          ? Math.max(0, Math.min(5, Math.round(rating * 2) / 2))
           : undefined;
       const explicitLoved: -1 | 0 | 1 | undefined =
         typeof isLoved === 'number'
@@ -608,14 +608,19 @@ export function registerCoreRpcHandlers(
       let newLoved: number = explicitLoved ?? current.is_loved ?? 0;
 
       // Optional feedback <-> star coupling (only active when explicitly enabled in settings)
-      if (explicitLoved === 1 && explicitRating === undefined && settings.autoStarOnLove != null) {
-        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnLove))));
+      if (
+        explicitLoved === 1 &&
+        explicitRating === undefined &&
+        (current.local_star_rating ?? 0) === 0 &&
+        settings.autoStarOnLove != null
+      ) {
+        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnLove) * 2) / 2));
       } else if (
         explicitLoved === -1 &&
         explicitRating === undefined &&
         settings.autoStarOnDislike != null
       ) {
-        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnDislike))));
+        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnDislike) * 2) / 2));
       } else if (explicitLoved === undefined && explicitRating !== undefined) {
         if (settings.autoLoveOnStarMin != null && newRating >= Number(settings.autoLoveOnStarMin)) {
           newLoved = 1;

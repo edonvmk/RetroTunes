@@ -43,6 +43,8 @@ import {
   DeviceCatalogCategory,
   DeviceCatalogItem,
   DeviceInfo,
+  EGeniusProfileConfig,
+  EGeniusProfileRecord,
   IndexProgress,
   LogEntry,
   PendingApprovalsPayload,
@@ -53,6 +55,7 @@ import {
   RoleRecord,
   RuntimeModeInfo,
   SyncProgress,
+  TrackExplanation,
   TrackRow,
   UserRecord,
   VideoRow,
@@ -82,6 +85,7 @@ import { DownloadsQueueView, StorefrontView } from './components/StorefrontView'
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { UploadMediaWizardModal } from './components/UploadMediaWizardModal';
 import { AiPlaylistModal } from './components/AiPlaylistModal';
+import { EGeniusStudioModal } from './components/EGeniusStudioModal';
 import {
   ClientOnboardingModal,
   ServerSetupModal,
@@ -177,7 +181,7 @@ const DEFAULT_TABLE_COLUMNS: TableColumnConfig[] = [
   { id: 'genre', label: 'Genre', visible: true, width: 95, sortKey: 'genre' },
   { id: 'year', label: 'Year', visible: false, width: 58, sortKey: 'year' },
   { id: 'rating', label: 'Rating', visible: true, width: 85, sortKey: 'local_star_rating' },
-  { id: 'loved', label: '♥', visible: true, width: 46, sortKey: 'is_loved' },
+  { id: 'loved', label: '♥ / ⊘', visible: true, width: 58, sortKey: 'is_loved' },
   { id: 'lb_plays', label: 'LB Plays', visible: false, width: 82, sortKey: 'global_listen_count' },
   { id: 'lastfm_plays', label: 'LastFM Plays', visible: false, width: 92, sortKey: 'lastfm_plays' },
   { id: 'audiodb_plays', label: 'AudioDB Plays', visible: false, width: 96, sortKey: 'audiodb_plays' },
@@ -186,6 +190,7 @@ const DEFAULT_TABLE_COLUMNS: TableColumnConfig[] = [
   { id: 'rarity_mult', label: 'Rarity Mult.', visible: true, width: 86, sortKey: 'artist_rarity_multiplier' },
   { id: 'final_score', label: 'Final Score', visible: true, width: 86, sortKey: 'discovery_score' },
   { id: 'play_count', label: 'User Plays', visible: false, width: 80, sortKey: 'play_count' },
+  { id: 'sonic_dna', label: 'Sonic DNA', visible: false, width: 92, sortKey: 'sonic_dna' },
   { id: 'format', label: 'Format', visible: true, width: 82, sortKey: 'bitrate' },
 ];
 
@@ -298,6 +303,20 @@ export const App: React.FC = () => {
   const [showAbout, setShowAbout] = useState(false);
   const [showSmartModal, setShowSmartModal] = useState(false);
   const [showAiPlaylistModal, setShowAiPlaylistModal] = useState(false);
+  const [egeniusProfiles, setEgeniusProfiles] = useState<EGeniusProfileRecord[]>([]);
+  const [egeniusStudioModal, setEgeniusStudioModal] = useState<
+    | { mode: 'create'; seedTrack: TrackRow }
+    | { mode: 'customize'; playlist: PlaylistRow }
+    | null
+  >(null);
+  const [explainPopover, setExplainPopover] = useState<{
+    loading: boolean;
+    track: TrackRow;
+    explanation: TrackExplanation | null;
+    error?: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [editingPlaylist, setEditingPlaylist] = useState<PlaylistRow | null>(null);
   const [showNewPlaylistModal, setShowNewPlaylistModal] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('New Playlist');
@@ -447,6 +466,17 @@ export const App: React.FC = () => {
     [tableColumns, effectivePerms.localCacheTier]
   );
 
+  const refreshEGeniusProfiles = async () => {
+    try {
+      const list = await invokeRpc<EGeniusProfileRecord[]>('egenius:listProfiles');
+      if (Array.isArray(list)) {
+        setEgeniusProfiles(list);
+      }
+    } catch {
+      // ignore if feature disabled or unauthenticated
+    }
+  };
+
   const refreshUacState = async (
     cfgOverride?: AppSettings | null
   ): Promise<CallerMeResponse | null> => {
@@ -472,6 +502,7 @@ export const App: React.FC = () => {
       setUacUsers([]);
       setPendingApprovals({ uploads: [], storeRequests: [] });
       setPendingApprovalCount(0);
+      void refreshEGeniusProfiles();
       return localOwnerMe;
     }
     const inRemoteSession = Boolean(
@@ -514,6 +545,9 @@ export const App: React.FC = () => {
       } else {
         setPendingApprovals({ uploads: [], storeRequests: [] });
         setPendingApprovalCount(0);
+      }
+      if (me.isSuperAdmin || me.permissions.featEgenius > 0) {
+        void refreshEGeniusProfiles();
       }
       return me;
     } catch {
@@ -1003,12 +1037,16 @@ export const App: React.FC = () => {
     setSmartExclusions([]);
   }, [nav, playlists]);
 
-  // Dismiss context menu on outside click or Escape, and support Delete/Backspace in manual playlists
+  // Dismiss context menu / explain popover on outside click or Escape, and support Delete/Backspace in manual playlists
   useEffect(() => {
-    const closeMenu = () => setContextMenu(null);
+    const closeMenu = () => {
+      setContextMenu(null);
+      setExplainPopover(null);
+    };
     const onKeyDown = async (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setContextMenu(null);
+        setExplainPopover(null);
         return;
       }
       if (
@@ -1629,8 +1667,12 @@ export const App: React.FC = () => {
     void playTrack(filteredTracks[prevIdx]);
   };
 
-  const handleRateTrack = async (trackId: number, stars: number, isLoved?: boolean) => {
-    const updated = await invokeRpc<TrackRow>('tracks:rate', trackId, stars, isLoved);
+  const handleRateTrack = async (
+    trackId: number,
+    stars: number | null,
+    loved?: -1 | 0 | 1 | boolean | null
+  ) => {
+    const updated = await invokeRpc<TrackRow>('tracks:rate', trackId, stars, loved);
     if (updated) {
       setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       if (currentTrack?.id === updated.id) setCurrentTrack(updated);
@@ -1644,12 +1686,57 @@ export const App: React.FC = () => {
             track_uid: updated.track_uid,
             play_count_delta: 0,
             rating: updated.local_star_rating,
-            loved: Boolean(updated.is_loved),
+            loved: updated.is_loved,
           },
         ]).catch(() => {});
       }
     }
   };
+
+  const handleExplainTrack = useCallback(
+    async (track: TrackRow, coords: { x: number; y: number }, activePl?: PlaylistRow) => {
+      const pl =
+        activePl || (nav.kind === 'playlist' ? playlists.find((p) => p.id === nav.id) : undefined);
+      if (!pl?.egenius_seed_track_id) return;
+      setExplainPopover({
+        loading: true,
+        track,
+        explanation: null,
+        x: coords.x,
+        y: coords.y,
+      });
+      try {
+        const res = await invokeRpc<TrackExplanation | null>('egenius:explainTrack', {
+          seedTrackId: pl.egenius_seed_track_id,
+          candidateTrackId: track.id,
+          mode: pl.egenius_mode || 'balanced',
+          profileId: pl.egenius_profile_id ?? undefined,
+        });
+        setExplainPopover((prev) =>
+          prev && prev.track.id === track.id
+            ? {
+                ...prev,
+                loading: false,
+                explanation: res,
+                error: res ? undefined : 'Candidate excluded by current filter/rules.',
+              }
+            : prev
+        );
+      } catch (err) {
+        setExplainPopover((prev) =>
+          prev && prev.track.id === track.id
+            ? {
+                ...prev,
+                loading: false,
+                explanation: null,
+                error: err instanceof Error ? err.message : String(err),
+              }
+            : prev
+        );
+      }
+    },
+    [nav, playlists]
+  );
 
   const checkLocalCacheQuotaBeforePin = (nextKeep: boolean): boolean => {
     if (!nextKeep || effectivePerms.localCacheTier === 2) return true;
@@ -1895,6 +1982,7 @@ export const App: React.FC = () => {
         onOpenTrackContextMenu={handleHeaderTrackContextMenu}
         onJumpToTrack={jumpToLibraryTrack}
         onLcdArtistClick={handleLcdArtistClick}
+        onRateTrack={(id, stars, loved) => void handleRateTrack(id, stars, loved)}
         onOpenLyrics={handleOpenLyricsModal}
         onOpenPreferences={handleOpenPreferencesModal}
         bootStatus={bootStatus}
@@ -2641,17 +2729,18 @@ export const App: React.FC = () => {
               {/* Action / Toolbar Strip */}
               <div
                 style={{
-                  height: 34,
                   minHeight: 34,
                   background: 'linear-gradient(180deg, #f3f6fa 0%, #dce2ec 100%)',
                   borderBottom: '1px solid #98a2b3',
-                  padding: '0 14px',
+                  padding: '4px 14px',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <strong>
                     {nav.kind === 'playlist'
                       ? playlists.find((p) => p.id === nav.id)?.name || 'Playlist'
@@ -2676,8 +2765,69 @@ export const App: React.FC = () => {
                           >
                             {pl.egenius_seed_track_id ? 'eGenius' : pl.is_smart ? 'Smart' : pl.media_type || 'music'}
                           </span>
-                          {Boolean(pl.egenius_seed_track_id) && (
+                          {Boolean(pl.egenius_seed_track_id) && (() => {
+                            const activeProf =
+                              egeniusProfiles.find((p) => p.id === pl.egenius_profile_id) ||
+                              egeniusProfiles.find((p) => p.isDefault) ||
+                              egeniusProfiles[0];
+                            return (
                             <>
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  padding: '1px 7px',
+                                  borderRadius: 10,
+                                  background: '#eff6ff',
+                                  color: '#1e40af',
+                                  border: '1px solid #93c5fd',
+                                }}
+                                title={activeProf?.description || 'Active eGenius Engine Profile'}
+                              >
+                                {activeProf ? `${activeProf.name} (${activeProf.tier})` : 'Custom Engine'}
+                              </span>
+                              {egeniusProfiles.length > 0 && (
+                                <select
+                                  className="aqua-input"
+                                  style={{ padding: '1px 6px', fontSize: 11, height: 22 }}
+                                  value={pl.egenius_profile_id ?? activeProf?.id ?? -1}
+                                  title="Quick-switch eGenius Engine Profile & Refresh Mix"
+                                  onChange={async (e) => {
+                                    const nextProfileId = Number(e.target.value);
+                                    const res = await invokeRpc<{
+                                      playlistId: number;
+                                      mix: { tracks: TrackRow[]; distinctArtists: number };
+                                    }>('egenius:refreshPlaylist', {
+                                      playlistId: pl.id,
+                                      limit: pl.limit_value === 50 ? 50 : 25,
+                                      mode: pl.egenius_mode || 'balanced',
+                                      profileId: nextProfileId,
+                                    });
+                                    setPlaylistTracks(res.mix.tracks);
+                                    await refreshAllData();
+                                    const chosen = egeniusProfiles.find((p) => p.id === nextProfileId);
+                                    showToast(
+                                      `Switched eGenius to "${chosen?.name || 'Profile'}" (${res.mix.distinctArtists} artists).`
+                                    );
+                                  }}
+                                >
+                                  {egeniusProfiles.map((prof) => (
+                                    <option key={prof.id} value={prof.id}>
+                                      {prof.name} ({prof.tier})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <button
+                                type="button"
+                                className="aqua-btn primary"
+                                style={{ padding: '1px 8px', fontSize: 11 }}
+                                onClick={() =>
+                                  setEgeniusStudioModal({ mode: 'customize', playlist: pl })
+                                }
+                              >
+                                <Sparkles size={11} /> Customize Engine...
+                              </button>
                               <div style={{ display: 'inline-flex', gap: 3, alignItems: 'center' }}>
                                 <button
                                   className={`aqua-btn ${(pl.limit_value ?? 25) === 25 ? 'primary' : ''}`}
@@ -2831,7 +2981,8 @@ export const App: React.FC = () => {
                                 Save as Standard Playlist
                               </button>
                             </>
-                          )}
+                            );
+                          })()}
                           {!pl.is_smart && (
                             <button
                               className="aqua-btn"
@@ -3209,7 +3360,18 @@ export const App: React.FC = () => {
                   onOpenTrackContextMenu={openTrackContextMenu}
                   onPlayTrack={(t) => void playTrack(t)}
                   onToggleTrackCache={(t) => void handleToggleTrackCache(t)}
-                  onRateTrack={(id, stars, isLoved) => void handleRateTrack(id, stars, isLoved)}
+                  onRateTrack={(id, stars, loved) => void handleRateTrack(id, stars, loved)}
+                  onExplainTrack={
+                    nav.kind === 'playlist' &&
+                    playlists.find((p) => p.id === nav.id)?.egenius_seed_track_id
+                      ? (t, rect) =>
+                          void handleExplainTrack(
+                            t,
+                            { x: rect.right, y: rect.bottom },
+                            playlists.find((p) => p.id === nav.id)
+                          )
+                      : undefined
+                  }
                   onPlayVideo={setActiveVideo}
                   onRemoveVideoFromPlaylist={handleRemoveVideoFromPlaylist}
                 />
@@ -5120,6 +5282,107 @@ export const App: React.FC = () => {
                   <EGeniusAtomIcon size={13} /> Make eGenius Playlist
                 </button>
               )}
+              {effectivePerms.featEgenius > 0 && (
+                <button
+                  type="button"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    width: '100%',
+                    textAlign: 'left',
+                    padding: '6px 14px',
+                    border: 'none',
+                    background: 'transparent',
+                    cursor: 'pointer',
+                    color: '#1e40af',
+                    fontWeight: 600,
+                  }}
+                  onClick={() => {
+                    const t = contextMenu.track!;
+                    setContextMenu(null);
+                    setEgeniusStudioModal({ mode: 'create', seedTrack: t });
+                  }}
+                >
+                  <Sparkles size={13} /> Start eGenius Radio with Engine...
+                </button>
+              )}
+              {nav.kind === 'playlist' &&
+                playlists.find((p) => p.id === nav.id)?.egenius_seed_track_id && (
+                  <button
+                    type="button"
+                    style={{
+                      display: 'block',
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '6px 14px',
+                      border: 'none',
+                      background: 'transparent',
+                      cursor: 'pointer',
+                      color: '#2563eb',
+                      fontWeight: 600,
+                    }}
+                    onClick={() => {
+                      const t = contextMenu.track!;
+                      const coords = { x: contextMenu.x, y: contextMenu.y };
+                      const activePl = playlists.find((p) => p.id === nav.id);
+                      setContextMenu(null);
+                      void handleExplainTrack(t, coords, activePl);
+                    }}
+                  >
+                    Why was this track picked?
+                  </button>
+                )}
+              <button
+                type="button"
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '6px 14px',
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: 'pointer',
+                  color: contextMenu.track.is_loved === 1 ? '#be123c' : '#0f172a',
+                }}
+                onClick={async () => {
+                  const t = contextMenu.track!;
+                  const nextLoved: -1 | 0 | 1 = t.is_loved === 1 ? 0 : 1;
+                  setContextMenu(null);
+                  await handleRateTrack(t.id, null, nextLoved);
+                  showToast(nextLoved === 1 ? `Loved "${t.title}".` : `Cleared Love for "${t.title}".`);
+                }}
+              >
+                {contextMenu.track.is_loved === 1 ? '♥ Clear Love' : '♡ Love Track'}
+              </button>
+              <button
+                type="button"
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '6px 14px',
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: 'pointer',
+                  color: contextMenu.track.is_loved === -1 ? '#15803d' : '#b91c1c',
+                }}
+                onClick={async () => {
+                  const t = contextMenu.track!;
+                  const nextLoved: -1 | 0 | 1 = t.is_loved === -1 ? 0 : -1;
+                  setContextMenu(null);
+                  await handleRateTrack(t.id, null, nextLoved);
+                  showToast(
+                    nextLoved === -1
+                      ? `Disliked "${t.title}" — excluded from eGenius Radio.`
+                      : `Cleared Dislike for "${t.title}".`
+                  );
+                }}
+              >
+                {contextMenu.track.is_loved === -1
+                  ? '⊘ Clear Dislike (Allow in Radio)'
+                  : '⊘ Dislike / Exclude from Radio'}
+              </button>
               <button
                 type="button"
                 style={{
@@ -5949,7 +6212,7 @@ export const App: React.FC = () => {
                 {detailItem.track.audiodb_plays || 0}) • Rel {detailItem.track.artist_relative_popularity_score.toFixed(1)} •{' '}
                 {(detailItem.track.artist_rarity_multiplier ?? 1.0).toFixed(2)}× • Final{' '}
                 {(detailItem.track.discovery_score ?? 0).toFixed(1)} • {detailItem.track.local_star_rating}★{' '}
-                {detailItem.track.is_loved ? '♥' : ''}
+                {detailItem.track.is_loved === 1 ? '♥' : detailItem.track.is_loved === -1 ? '⊘ Disliked' : ''}
               </span>
               <strong>Cache Status:</strong>
               <span>
@@ -6018,6 +6281,208 @@ export const App: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* =====================================================================
+          EGENIUS "WHY THIS TRACK?" SCORE EXPLAINABILITY POPOVER
+          ===================================================================== */}
+      {explainPopover && (
+        <div
+          className="aqua-window"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'fixed',
+            top: Math.max(16, Math.min(explainPopover.y, window.innerHeight - 360)),
+            left: Math.max(16, Math.min(explainPopover.x, window.innerWidth - 380)),
+            width: 360,
+            maxWidth: '94vw',
+            zIndex: 9995,
+          }}
+        >
+          <div className="aqua-window-titlebar">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <EGeniusAtomIcon size={13} /> Why This Track?
+            </span>
+            <button
+              type="button"
+              className="aqua-btn"
+              style={{ padding: '1px 6px' }}
+              onClick={() => setExplainPopover(null)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 11.5 }}>
+            <div>
+              <div style={{ fontWeight: 700, color: '#0f172a' }}>{explainPopover.track.title}</div>
+              <div style={{ fontSize: 11, color: '#475569' }}>
+                {explainPopover.track.artist} • {explainPopover.track.album}
+              </div>
+            </div>
+
+            {explainPopover.loading ? (
+              <div style={{ padding: 14, textAlign: 'center', color: '#475569' }}>
+                Computing eGenius signal breakdown...
+              </div>
+            ) : explainPopover.explanation ? (
+              <>
+                <div style={{ fontSize: 10.5, color: '#334155', background: '#f8fafc', padding: '5px 8px', borderRadius: 4, border: '1px solid #cbd5e1' }}>
+                  <strong>Seed:</strong> {explainPopover.explanation.seedTrack.title} (
+                  {explainPopover.explanation.seedTrack.artist})
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      padding: '1px 7px',
+                      borderRadius: 9,
+                      background: '#dbeafe',
+                      color: '#1e40af',
+                    }}
+                  >
+                    Score {explainPopover.explanation.breakdown.compositeScore.toFixed(2)}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      padding: '1px 7px',
+                      borderRadius: 9,
+                      background: '#dcfce7',
+                      color: '#166534',
+                    }}
+                  >
+                    {explainPopover.explanation.seedTrack.id === explainPopover.explanation.candidateTrack.id
+                      ? 'Seed'
+                      : explainPopover.explanation.breakdown.hopLevel === 1
+                      ? 'Hop 1 Direct'
+                      : explainPopover.explanation.breakdown.hopLevel === 2
+                      ? 'Hop 2 Bridge'
+                      : 'Local Match'}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      padding: '1px 7px',
+                      borderRadius: 9,
+                      background: '#e2e8f0',
+                      color: '#334155',
+                    }}
+                  >
+                    {explainPopover.explanation.breakdown.variantType}
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {(
+                    [
+                      ['Sonic', explainPopover.explanation.breakdown.contributions.sonic, '#2563eb'],
+                      ['Genre', explainPopover.explanation.breakdown.contributions.genre, '#7c3aed'],
+                      ['Scene', explainPopover.explanation.breakdown.contributions.scene, '#0284c7'],
+                      ['Popularity/Rarity', explainPopover.explanation.breakdown.contributions.popularity, '#d97706'],
+                      ['Era', explainPopover.explanation.breakdown.contributions.era, '#0d9488'],
+                      ['User Taste', explainPopover.explanation.breakdown.contributions.taste, '#e11d48'],
+                    ] as const
+                  ).map(([lbl, rawVal, barColor]) => {
+                    const pct = Math.max(0, Math.min(100, Math.round((rawVal || 0) * 100)));
+                    return (
+                      <div key={lbl}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, marginBottom: 2 }}>
+                          <span style={{ fontWeight: 600, color: '#334155' }}>{lbl}</span>
+                          <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: '#0f172a' }}>
+                            {pct}%
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            height: 6,
+                            borderRadius: 4,
+                            background: '#dce3ee',
+                            border: '1px solid #b8c2d1',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              background: barColor,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {explainPopover.explanation.breakdown.reasons.length > 0 && (
+                  <ul style={{ margin: '2px 0 0', paddingLeft: 16, fontSize: 10.5, color: '#334155', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    {explainPopover.explanation.breakdown.reasons.map((r, idx) => (
+                      <li key={idx}>{r}</li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            ) : (
+              <div style={{ padding: 10, color: '#b91c1c', fontSize: 11 }}>
+                {explainPopover.error || 'No score breakdown available for this track.'}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          EGENIUS 3-TIER ENGINE STUDIO MODAL
+          ===================================================================== */}
+      {egeniusStudioModal && (
+        <EGeniusStudioModal
+          mode={egeniusStudioModal.mode}
+          seedTrack={egeniusStudioModal.mode === 'create' ? egeniusStudioModal.seedTrack : undefined}
+          playlist={egeniusStudioModal.mode === 'customize' ? egeniusStudioModal.playlist : undefined}
+          profiles={egeniusProfiles}
+          onProfilesChanged={refreshEGeniusProfiles}
+          onApply={async ({ profileId, profile, limit, mixMode }) => {
+            if (egeniusStudioModal.mode === 'create') {
+              const res = await invokeRpc<{
+                playlistId: number;
+                mix: { tracks: TrackRow[]; distinctArtists: number; elapsedMs: number };
+              }>('egenius:createPlaylist', {
+                trackId: egeniusStudioModal.seedTrack.id,
+                limit,
+                mode: mixMode,
+                profileId,
+                profile,
+              });
+              await refreshAllData();
+              setNav({ kind: 'playlist', id: res.playlistId });
+              setPlaylistTracks(res.mix.tracks);
+              showToast(
+                `eGenius built ${res.mix.tracks.length} tracks (${res.mix.distinctArtists} artists) in ${res.mix.elapsedMs}ms.`
+              );
+            } else {
+              const pl = egeniusStudioModal.playlist;
+              const res = await invokeRpc<{
+                playlistId: number;
+                mix: { tracks: TrackRow[]; distinctArtists: number };
+              }>('egenius:refreshPlaylist', {
+                playlistId: pl.id,
+                limit,
+                mode: mixMode,
+                profileId,
+                profile,
+              });
+              setPlaylistTracks(res.mix.tracks);
+              await refreshAllData();
+              showToast(
+                `Updated "${pl.name}" engine (${res.mix.tracks.length} tracks, ${res.mix.distinctArtists} artists).`
+              );
+            }
+          }}
+          onClose={() => setEgeniusStudioModal(null)}
+        />
       )}
 
       {showServerSetupModal && (

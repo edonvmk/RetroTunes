@@ -9,7 +9,7 @@ function weightedSampleFromPool(pool: ScoredCandidate[], count: number): ScoredC
   while (sampled.length < count && remaining.length > 0) {
     let totalWeight = 0;
     const weights = remaining.map((c) => {
-      const heartBoost = c.track.is_loved ? 1.25 : (c.track.local_star_rating || 0) >= 5 ? 1.15 : 1.0;
+      const heartBoost = c.track.is_loved === 1 ? 1.25 : (c.track.local_star_rating || 0) >= 5 ? 1.15 : 1.0;
       const w = Math.pow(Math.max(0.01, c.breakdown.compositeScore) * heartBoost, 1.8);
       totalWeight += w;
       return w;

@@ -31,10 +31,13 @@ export interface EGeniusAdvancedConfig {
   wVariant: number;           // weight 0..1
   alpha: number;              // Asymmetric Cosine alpha 0..1 (default 0.65)
   useCsls: boolean;           // Use CSLS hubness debiasing for sonic similarity
+  genreMode?: 'raw' | 'pmi' | 'asym_cosine'; // Genre Matrix normalization mode
   popMode: 'linear' | 'log_ratio';
   normalization: 'relative' | 'absolute';
   minArtistGap: number;       // default 8
   maxPerAlbum: number;        // default 1
+  excludeLive?: boolean;      // default true
+  excludeInstrumental?: boolean; // default true
 }
 
 export interface EGeniusFormulaConfig {

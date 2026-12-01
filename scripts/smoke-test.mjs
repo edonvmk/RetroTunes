@@ -629,6 +629,134 @@ async function main() {
   const bandProfId = bandSaveProf.data?.id;
   assert.ok(bandProfId > 0);
 
+  // 10. Pass 6B end-to-end 3-tier eGenius createPlaylist + explainTrack & 3-state playback loved=-1 sync
+  const basicMix = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [
+      {
+        trackId: idSeed,
+        limit: 25,
+        mode: 'balanced',
+        profile: {
+          tier: 'basic',
+          basic: {
+            sonicSimilarity: 80,
+            genreCohesion: 65,
+            sceneDiscovery: 60,
+            popularityBias: 35,
+            eraProximity: 45,
+            personalTaste: 75,
+          },
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(basicMix.ok, true, 'Basic tier createPlaylist failed');
+  assert.strictEqual(basicMix.data?.mix?.profileTier, 'basic');
+  const basicIds = new Set((basicMix.data?.mix?.tracks || []).map((t) => t.id));
+  assert.strictEqual(basicIds.has(idDisliked), false, 'Basic tier must exclude loved=-1 track');
+
+  const explainSeedSelf = await rpc(
+    serverUrl,
+    'egenius:explainTrack',
+    [{ seedTrackId: idSeed, candidateTrackId: idSeed, mode: 'balanced' }],
+    bandToken
+  );
+  assert.strictEqual(explainSeedSelf.ok, true, 'explainTrack on seed track itself failed');
+  assert.strictEqual(explainSeedSelf.data?.breakdown?.contributions?.sonic, 1);
+
+  const advProfile = {
+    tier: 'advanced',
+    advanced: {
+      wSonic: 0.4,
+      wGenre: 0.2,
+      wScene: 0.15,
+      wPopularity: 0.1,
+      wEra: 0.05,
+      wTaste: 0.1,
+      wVariant: 0.05,
+      alpha: 0.65,
+      useCsls: true,
+      genreMode: 'pmi',
+      popMode: 'log_ratio',
+      normalization: 'relative',
+      minArtistGap: 4,
+      maxPerAlbum: 2,
+      excludeLive: true,
+      excludeInstrumental: true,
+    },
+  };
+  const advMix = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, limit: 25, profile: advProfile }],
+    bandToken
+  );
+  assert.strictEqual(advMix.ok, true, 'Advanced tier createPlaylist failed');
+  assert.strictEqual(advMix.data?.mix?.profileTier, 'advanced');
+  const advExplain = await rpc(
+    serverUrl,
+    'egenius:explainTrack',
+    [{ seedTrackId: idSeed, candidateTrackId: idMatch, profile: advProfile }],
+    bandToken
+  );
+  assert.strictEqual(advExplain.ok, true, 'Advanced tier explainTrack failed');
+  assert.ok(typeof advExplain.data?.breakdown?.contributions?.sonic === 'number');
+
+  const formulaProfile = {
+    tier: 'formula',
+    formula: {
+      filter: 'user.loved != -1 && track.is_live == 0',
+      score: 'sonic.csls * 0.5 + genre.asym_cosine * 0.3 + user.taste_likeliness * 0.2',
+    },
+  };
+  const formulaMix = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, limit: 25, profile: formulaProfile }],
+    bandToken
+  );
+  assert.strictEqual(formulaMix.ok, true, 'Formula tier createPlaylist failed');
+  assert.strictEqual(formulaMix.data?.mix?.profileTier, 'formula');
+  const formulaExplain = await rpc(
+    serverUrl,
+    'egenius:explainTrack',
+    [{ seedTrackId: idSeed, candidateTrackId: idMatch, profile: formulaProfile }],
+    bandToken
+  );
+  assert.strictEqual(formulaExplain.ok, true, 'Formula tier explainTrack failed');
+  assert.ok((formulaExplain.data?.breakdown?.compositeScore || 0) > 0);
+
+  const scriptProfile = {
+    tier: 'script',
+    script: {
+      code: 'if (user.loved == -1) { return 0; }\nlet s = sonic.csls * 0.6 + user.taste_likeliness * 0.4;\nreturn clamp(s, 0, 1);',
+    },
+  };
+  const scriptExplain = await rpc(
+    serverUrl,
+    'egenius:explainTrack',
+    [{ seedTrackId: idSeed, candidateTrackId: idMatch, profile: scriptProfile }],
+    bandToken
+  );
+  assert.strictEqual(scriptExplain.ok, true, 'Script tier explainTrack failed');
+  assert.ok((scriptExplain.data?.breakdown?.compositeScore || 0) > 0);
+
+  // Verify POST /api/sync/playback preserves numeric loved=-1 instead of flattening to 0
+  const syncDislikeRes = await fetch(`${serverUrl}/api/sync/playback`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${labelToken}`,
+    },
+    body: JSON.stringify({
+      updates: [{ track_uid: seedTrack4Uid, play_count_delta: 0, rating: 1.5, loved: -1 }],
+    }),
+  });
+  assert.strictEqual(syncDislikeRes.status, 200, 'POST /api/sync/playback loved=-1 failed');
+
   const roadieProfs = await rpc(serverUrl, 'egenius:listProfiles', [], roadieToken);
   assert.strictEqual(
     (roadieProfs.data || []).some((p) => p.id === bandProfId),
@@ -639,7 +767,9 @@ async function main() {
   assert.strictEqual(roadieDelBandProf.ok, false, 'roadie1 must not be able to delete band1 eGenius profile');
 
   // Verify uac:deleteUser cleans up user_egenius_profiles
-  const bandUserObj = (await rpc(serverUrl, 'uac:listUsers', [], labelToken)).data.find((u) => u.username === 'band1');
+  const usersListNow = (await rpc(serverUrl, 'uac:listUsers', [], labelToken)).data;
+  const bandUserObj = usersListNow.find((u) => u.username === 'band1');
+  const labelUserObj = usersListNow.find((u) => u.username === 'admin');
   assert.ok(bandUserObj?.id > 0);
   const delBandUser = await rpc(serverUrl, 'uac:deleteUser', [bandUserObj.id], labelToken);
   assert.strictEqual(delBandUser.ok, true, 'uac:deleteUser band1 failed');
@@ -654,12 +784,26 @@ async function main() {
   const dislikedRow = coreDb4
     .prepare('SELECT loved FROM user_track_state WHERE user_id = ? AND track_uid = ?')
     .get(bandUserObj.id, seedTrack3Uid);
+  const syncedDislikeTrackRow = coreDb4
+    .prepare('SELECT is_loved, local_star_rating FROM tracks WHERE track_uid = ?')
+    .get(seedTrack4Uid);
+  const syncedDislikeUserRow = labelUserObj?.id
+    ? coreDb4
+        .prepare('SELECT loved, rating FROM user_track_state WHERE user_id = ? AND track_uid = ?')
+        .get(labelUserObj.id, seedTrack4Uid)
+    : null;
   coreDb4.close();
   usersDb4.close();
 
   assert.strictEqual(dislikedRow?.loved, -1, 'Expected loved = -1 persisted in user_track_state');
+  assert.strictEqual(syncedDislikeTrackRow?.is_loved, -1, 'POST /api/sync/playback must preserve is_loved = -1');
+  assert.strictEqual(syncedDislikeTrackRow?.local_star_rating, 1.5, 'POST /api/sync/playback must preserve 1.5 half-star');
+  if (syncedDislikeUserRow) {
+    assert.strictEqual(syncedDislikeUserRow.loved, -1, 'POST /api/sync/playback must preserve user_track_state.loved = -1');
+  }
   assert.strictEqual(Number(leftoverProfs?.c || 0), 0, 'deleteUser must clean up user_egenius_profiles');
   logPass('9. 3-state tracks:rate (loved=-1), taste_likeliness, & per-user eGenius profile cleanup');
+  logPass('10. Pass 6B 3-tier eGenius explainTrack/createPlaylist & 3-state playback loved=-1 sync');
 
   console.log('\nALL SMOKE TESTS PASSED.');
 }

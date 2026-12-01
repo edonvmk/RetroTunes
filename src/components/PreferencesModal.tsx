@@ -26,6 +26,8 @@ import {
   RuntimeModeInfo,
   ScrobbleQueueStats,
   ServerSidebarVisibility,
+  SonicAnalysisRunResult,
+  SonicAnalysisStats,
 } from '../types';
 import {
   getConfiguredRemoteServerUrl,
@@ -157,6 +159,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [remotePinInput, setRemotePinInput] = React.useState('');
   const [remotePinStatus, setRemotePinStatus] = React.useState<string | null>(null);
   const [remoteSyncBusy, setRemoteSyncBusy] = React.useState(false);
+  const [sonicStats, setSonicStats] = React.useState<SonicAnalysisStats | null>(null);
+  const [runningSonic, setRunningSonic] = React.useState(false);
 
   // Connected-server Store & API Keys state (used on Electron desktop remote clients with Manage API Keys permission)
   const [remoteApiForm, setRemoteApiForm] = useState<AppSettings | null>(null);
@@ -271,7 +275,18 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     invokeRpc<any>('transcoder:getBinaryStatus')
       .then((st) => setBinaryStatus(st))
       .catch(() => {});
+    invokeRpc<SonicAnalysisStats>('indexer:getSonicStats')
+      .then((st) => setSonicStats(st))
+      .catch(() => {});
   }, []);
+
+  React.useEffect(() => {
+    if (tab === 'actions') {
+      invokeRpc<SonicAnalysisStats>('indexer:getSonicStats')
+        .then((st) => setSonicStats(st))
+        .catch(() => {});
+    }
+  }, [tab]);
 
   useEffect(() => {
     if (initialRuntimeInfo) {
@@ -3015,6 +3030,190 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   <option value="jump">Jump to Artist's First Song in Library (Default)</option>
                   <option value="filter">Auto-Filter Library View to Artist</option>
                 </select>
+              </div>
+
+              {/* Feedback & Rating Rules */}
+              <div className="epod-capacity-card">
+                <strong style={{ display: 'block', marginBottom: 4 }}>
+                  Feedback &amp; Rating Rules
+                </strong>
+                <p style={{ margin: '0 0 10px', fontSize: 11, color: '#475569' }}>
+                  Optional coupling between 3-state feedback (♥ Loved / Neutral / ⊘ Disliked) and track star ratings. All rules default to Off.
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+                      When I Love a track, set unrated star rating to:
+                    </label>
+                    <select
+                      className="aqua-input"
+                      style={{ width: '100%' }}
+                      value={form.autoStarOnLove == null ? '' : String(form.autoStarOnLove)}
+                      onChange={(e) =>
+                        updateField(
+                          'autoStarOnLove',
+                          e.target.value === '' ? null : Number(e.target.value)
+                        )
+                      }
+                    >
+                      <option value="">Off</option>
+                      <option value="3.5">3.5★</option>
+                      <option value="4">4.0★</option>
+                      <option value="4.5">4.5★</option>
+                      <option value="5">5.0★</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+                      When I Dislike a track, set star rating to:
+                    </label>
+                    <select
+                      className="aqua-input"
+                      style={{ width: '100%' }}
+                      value={form.autoStarOnDislike == null ? '' : String(form.autoStarOnDislike)}
+                      onChange={(e) =>
+                        updateField(
+                          'autoStarOnDislike',
+                          e.target.value === '' ? null : Number(e.target.value)
+                        )
+                      }
+                    >
+                      <option value="">Off</option>
+                      <option value="1">1.0★</option>
+                      <option value="1.5">1.5★</option>
+                      <option value="2">2.0★</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+                      Auto-Love tracks rated at least:
+                    </label>
+                    <select
+                      className="aqua-input"
+                      style={{ width: '100%' }}
+                      value={form.autoLoveOnStarMin == null ? '' : String(form.autoLoveOnStarMin)}
+                      onChange={(e) =>
+                        updateField(
+                          'autoLoveOnStarMin',
+                          e.target.value === '' ? null : Number(e.target.value)
+                        )
+                      }
+                    >
+                      <option value="">Off</option>
+                      <option value="4">4.0★</option>
+                      <option value="4.5">4.5★</option>
+                      <option value="5">5.0★</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+                      Auto-Dislike tracks rated at most:
+                    </label>
+                    <select
+                      className="aqua-input"
+                      style={{ width: '100%' }}
+                      value={form.autoDislikeOnStarMax == null ? '' : String(form.autoDislikeOnStarMax)}
+                      onChange={(e) =>
+                        updateField(
+                          'autoDislikeOnStarMax',
+                          e.target.value === '' ? null : Number(e.target.value)
+                        )
+                      }
+                    >
+                      <option value="">Off</option>
+                      <option value="1">1.0★</option>
+                      <option value="1.5">1.5★</option>
+                      <option value="2">2.0★</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Background Sonic Analyzer (bliss-rs) Status Card */}
+              <div className="epod-capacity-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className={`status-dot ${sonicStats?.binaryAvailable ? 'green' : 'gray'}`} />
+                    <strong>Background Sonic Analyzer (bliss-rs / Sonic DNA)</strong>
+                  </div>
+                  {!isRemoteClient && !(isServerContext && perms.rescanLibrary === 0) && (
+                    <button
+                      type="button"
+                      className="aqua-btn primary"
+                      disabled={runningSonic || !sonicStats?.binaryAvailable}
+                      onClick={async () => {
+                        setRunningSonic(true);
+                        setStatusBanner('Running background bliss-rs Sonic DNA analysis & CSLS hubness update...');
+                        try {
+                          const res = await invokeRpc<SonicAnalysisRunResult>('indexer:analyzeSonic', { limit: 250 });
+                          const refreshed = await invokeRpc<SonicAnalysisStats>('indexer:getSonicStats');
+                          setSonicStats(refreshed);
+                          if (res.skipped) {
+                            setStatusBanner('Sonic analyzer binary (rtunes-sonic) unavailable or busy.');
+                          } else {
+                            setStatusBanner(
+                              `Sonic analysis finished: ${res.analyzed} analyzed, ${res.remaining} pending, ${res.cslsUpdated} CSLS hubs updated.`
+                            );
+                          }
+                        } catch (err) {
+                          setStatusBanner(
+                            `Sonic analysis error: ${err instanceof Error ? err.message : String(err)}`
+                          );
+                        } finally {
+                          setRunningSonic(false);
+                        }
+                      }}
+                    >
+                      <Activity size={12} /> {runningSonic ? 'Analyzing...' : 'Run Sonic Analysis Now'}
+                    </button>
+                  )}
+                </div>
+                {sonicStats ? (
+                  <>
+                    <div style={{ fontSize: 11, color: '#334155', marginBottom: 6 }}>
+                      <strong>Binary:</strong>{' '}
+                      {sonicStats.binaryAvailable ? (
+                        <code style={{ fontSize: 10.5 }}>{sonicStats.binaryPath || 'rtunes-sonic'}</code>
+                      ) : (
+                        <span style={{ color: '#64748b' }}>
+                          rtunes-sonic not detected on host (library scans skip gracefully)
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#334155', marginBottom: 4 }}>
+                      <span>
+                        Analyzed: <strong>{sonicStats.analyzedTracks.toLocaleString()}</strong> /{' '}
+                        {sonicStats.totalTracks.toLocaleString()} tracks ({sonicStats.pendingTracks.toLocaleString()} pending)
+                      </span>
+                      <span>
+                        CSLS Indexed: <strong>{sonicStats.cslsComputedTracks.toLocaleString()}</strong>
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        height: 8,
+                        borderRadius: 6,
+                        background: '#dbe2ed',
+                        border: '1px solid #94a3b8',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${
+                            sonicStats.totalTracks > 0
+                              ? Math.min(100, Math.round((sonicStats.analyzedTracks / sonicStats.totalTracks) * 100))
+                              : 0
+                          }%`,
+                          height: '100%',
+                          background: 'linear-gradient(180deg, #63a4ff 0%, #2563eb 100%)',
+                        }}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div style={{ fontSize: 11, color: '#64748b' }}>Loading Sonic analyzer status...</div>
+                )}
               </div>
 
               <div className="epod-capacity-card">

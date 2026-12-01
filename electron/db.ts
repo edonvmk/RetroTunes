@@ -1809,17 +1809,21 @@ export function applyPlaybackDeltaSync(
       const delta = Math.max(0, Math.round(Number(u.play_count_delta || 0)));
       const hasRating = u.rating !== undefined && Number.isFinite(Number(u.rating));
       const nextRating = hasRating
-        ? Math.max(0, Math.min(5, Math.round(Number(u.rating))))
+        ? Math.max(0, Math.min(5, Math.round(Number(u.rating) * 2) / 2))
         : row.local_star_rating || 0;
-      const hasLoved = u.loved !== undefined || (hasRating && nextRating === 5);
+      const hasLoved = u.loved !== undefined;
       const nextLoved =
         u.loved !== undefined
-          ? u.loved === true || u.loved === 1
+          ? typeof u.loved === 'number'
+            ? u.loved < 0
+              ? -1
+              : u.loved > 0
+              ? 1
+              : 0
+            : u.loved === true
             ? 1
             : 0
-          : hasRating && nextRating === 5
-          ? 1
-          : row.is_loved || 0;
+          : row.is_loved ?? 0;
       const nextLastPlayed = u.last_played_at || row.last_played || new Date().toISOString();
       updateStmt.run(delta, nextRating, nextLoved, nextLastPlayed, row.id);
 

@@ -220,10 +220,13 @@ export const DEFAULT_ADVANCED_CONFIG: EGeniusAdvancedConfig = {
   wVariant: 0.05,
   alpha: 0.65,
   useCsls: true,
+  genreMode: 'asym_cosine',
   popMode: 'linear',
   normalization: 'relative',
   minArtistGap: 8,
   maxPerAlbum: 1,
+  excludeLive: true,
+  excludeInstrumental: true,
 };
 
 export const DEFAULT_BASIC_CONFIG: EGeniusBasicConfig = {
@@ -256,10 +259,13 @@ export function normalizeBasicToAdvanced(basic: EGeniusBasicConfig = DEFAULT_BAS
     wVariant: 0.08,
     alpha: 0.65,
     useCsls: true,
+    genreMode: 'asym_cosine',
     popMode: 'linear',
     normalization: 'relative',
     minArtistGap: 8,
     maxPerAlbum: 1,
+    excludeLive: true,
+    excludeInstrumental: true,
   };
 }
 
@@ -270,6 +276,8 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
   minArtistGap: number;
   maxPerAlbum: number;
   includeDisliked: boolean;
+  excludeLive: boolean;
+  excludeInstrumental: boolean;
 } {
   if (profile.tier === 'formula' && profile.formula?.score?.trim()) {
     return {
@@ -279,6 +287,8 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
       minArtistGap: profile.formula.minArtistGap ?? 8,
       maxPerAlbum: profile.formula.maxPerAlbum ?? 1,
       includeDisliked: false,
+      excludeLive: true,
+      excludeInstrumental: true,
     };
   }
 
@@ -289,6 +299,8 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
       minArtistGap: profile.script.minArtistGap ?? 8,
       maxPerAlbum: profile.script.maxPerAlbum ?? 1,
       includeDisliked: Boolean(profile.script.includeDisliked),
+      excludeLive: true,
+      excludeInstrumental: true,
     };
   }
 
@@ -297,11 +309,23 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
       ? { ...DEFAULT_ADVANCED_CONFIG, ...profile.advanced }
       : normalizeBasicToAdvanced(profile.basic);
 
-  const sonicTerm = adv.useCsls ? 'sonic.csls' : 'sonic.sim';
+  const sonicTerm = adv.useCsls
+    ? 'sonic.csls'
+    : adv.normalization === 'relative'
+    ? 'sonic.z_sim'
+    : 'sonic.sim';
   const popTerm = adv.popMode === 'log_ratio' ? 'pop.log_ratio' : 'pop.relative';
   const sceneTerm = 'max(genre.raw, lb.similar_artist)';
   const genreTerm =
-    adv.normalization === 'relative' ? 'max(genre.asym_cosine, genre.pmi)' : 'genre.raw';
+    adv.genreMode === 'raw'
+      ? 'genre.raw'
+      : adv.genreMode === 'pmi'
+      ? 'genre.pmi'
+      : adv.genreMode === 'asym_cosine'
+      ? 'genre.asym_cosine'
+      : adv.normalization === 'relative'
+      ? 'max(genre.asym_cosine, genre.pmi)'
+      : 'genre.raw';
 
   const score = [
     `(${adv.wSonic.toFixed(4)} * ${sonicTerm})`,
@@ -313,13 +337,21 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
     `(${adv.wVariant.toFixed(4)} * track.variant_sim)`,
   ].join(' + ');
 
+  const excludeLive = adv.excludeLive !== false;
+  const excludeInstrumental = adv.excludeInstrumental !== false;
+  const filterParts = ['user.loved != -1'];
+  if (excludeLive) filterParts.push('track.is_live == 0');
+  if (excludeInstrumental) filterParts.push('track.is_instrumental == 0');
+
   return {
-    filter: 'user.loved != -1',
+    filter: filterParts.join(' && '),
     score,
     alpha: adv.alpha,
     minArtistGap: adv.minArtistGap,
     maxPerAlbum: adv.maxPerAlbum,
     includeDisliked: false,
+    excludeLive,
+    excludeInstrumental,
   };
 }
 
@@ -340,7 +372,7 @@ export async function gatherAndScoreCandidates(
   excludeTrackIds: number[] = [],
   offlineOnly = false,
   sceneThreshold = 0.55,
-  options: { profile?: EGeniusProfileConfig; userId?: number | null } = {}
+  options: { profile?: EGeniusProfileConfig; userId?: number | null; forceIncludeTrackId?: number } = {}
 ): Promise<GatherAndScoreResult> {
   const db = getCoreDb();
   const seedVariant = classifyVariant(seedTrack);
@@ -510,6 +542,21 @@ export async function gatherAndScoreCandidates(
     }
   }
 
+  // Ensure explainTrack target track is always evaluated even if outside bounded candidate pools
+  if (
+    typeof options.forceIncludeTrackId === 'number' &&
+    options.forceIncludeTrackId > 0 &&
+    options.forceIncludeTrackId !== seedTrack.id &&
+    !candidateMap.has(options.forceIncludeTrackId)
+  ) {
+    const forced = db.prepare('SELECT * FROM tracks WHERE id = ?').get(options.forceIncludeTrackId) as
+      | TrackRow
+      | undefined;
+    if (forced) {
+      candidateMap.set(forced.id, forced);
+    }
+  }
+
   const seedFeat = parseSonicFeatures(seedTrack.sonic_features_json);
   const seedUnit = seedFeat ? normalizeVector(seedFeat.v) : null;
   const seedZVec =
@@ -529,11 +576,16 @@ export async function gatherAndScoreCandidates(
 
   for (const cand of candidateMap.values()) {
     const parity = evaluateVariantParity(seedVariant, seedTrack.duration, cand);
-    if (parity.excluded) continue;
+    const allowLiveOverride = !compiledSpec.excludeLive && parity.candidateVariant === 'live';
+    const allowInstOverride = !compiledSpec.excludeInstrumental && parity.candidateVariant === 'instrumental';
+    const isForcedExplainTarget = options.forceIncludeTrackId === cand.id;
+    if (parity.excluded && !allowLiveOverride && !allowInstOverride && !isForcedExplainTarget) {
+      continue;
+    }
 
     const fb = getCandidateFeedback(userProfile, cand);
     // Hard-exclude disliked tracks by default unless script explicitly opted into includeDisliked
-    if (fb.loved === -1 && !compiledSpec.includeDisliked) {
+    if (fb.loved === -1 && !compiledSpec.includeDisliked && !isForcedExplainTarget) {
       continue;
     }
 

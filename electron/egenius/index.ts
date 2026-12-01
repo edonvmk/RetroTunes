@@ -4,6 +4,7 @@ import { logger } from '../logger';
 import { normalizeArtistKey, resolveArtistAffinity, resolveTrackAffinity } from './affinityCache';
 import { DEFAULT_ADVANCED_CONFIG, DEFAULT_BASIC_CONFIG, gatherAndScoreCandidates } from './scorer';
 import { sequenceMix } from './sequencer';
+import { classifyVariant } from './variantFilter';
 import {
   EGeniusProfileConfig,
   EGeniusProfileRecord,
@@ -37,7 +38,7 @@ const BUILTIN_PROFILES: EGeniusProfileRecord[] = [
   {
     id: -1,
     userId: 0,
-    name: 'Balanced Mix (Default)',
+    name: 'Balanced Discovery',
     description: 'Balances Sonic DNA, ListenBrainz/MusicBrainz scene bridges, era proximity, and personal taste.',
     tier: 'basic',
     config: { tier: 'basic', basic: DEFAULT_BASIC_CONFIG },
@@ -49,7 +50,7 @@ const BUILTIN_PROFILES: EGeniusProfileRecord[] = [
   {
     id: -2,
     userId: 0,
-    name: 'Sonic Twins (CSLS)',
+    name: 'Sonic Twin',
     description: 'Prioritizes bliss-rs 8D Sonic DNA similarity with CSLS hubness debiasing and BPM/energy match.',
     tier: 'advanced',
     config: {
@@ -73,7 +74,7 @@ const BUILTIN_PROFILES: EGeniusProfileRecord[] = [
   {
     id: -3,
     userId: 0,
-    name: 'Deep Cuts & Crate Dig',
+    name: 'Deep Cuts & Rarity',
     description: 'Sublinear popularity scaling that boosts underground & high-rarity tracks in the same subgenre scene.',
     tier: 'formula',
     config: {
@@ -93,7 +94,7 @@ const BUILTIN_PROFILES: EGeniusProfileRecord[] = [
   {
     id: -4,
     userId: 0,
-    name: 'Personal Radio Script',
+    name: 'For You Personal Mix',
     description: 'Custom script blending CSLS acoustics, Asymmetric Cosine genre, and user taste affinity boosts.',
     tier: 'script',
     config: {
@@ -415,16 +416,49 @@ export async function explainTrack(
     | undefined;
   if (!seedTrack || !candidateTrack) return null;
 
+  if (seedTrack.id === candidateTrack.id) {
+    return {
+      seedTrack,
+      candidateTrack,
+      breakdown: {
+        graphScore: 1,
+        tagScore: 1,
+        eraScore: 1,
+        relDepthScore: 1,
+        variantScore: 1,
+        sonicScore: 1,
+        tasteScore: 1,
+        contributions: {
+          sonic: 1,
+          genre: 1,
+          scene: 1,
+          popularity: 1,
+          era: 1,
+          taste: 1,
+        },
+        compositeScore: 1,
+        hopLevel: 0,
+        variantType: classifyVariant(seedTrack),
+        reasons: ['Seed track — origin of this eGenius Radio mix'],
+      },
+    };
+  }
+
   const caller = getCallerContext();
   const effectiveUserId = options.userId !== undefined ? options.userId : caller.userId ?? 0;
   let profile = options.profile;
   if (!profile && options.profileId) {
     profile = getEGeniusProfileById(options.profileId, effectiveUserId)?.config;
+  } else if (!profile) {
+    const list = listEGeniusProfiles(effectiveUserId);
+    const def = list.find((p) => p.isDefault) || list[0];
+    if (def) profile = def.config;
   }
 
   const gathered = await gatherAndScoreCandidates(seedTrack, mode, [], true, 0.55, {
     profile,
     userId: effectiveUserId,
+    forceIncludeTrackId: candidateTrackId,
   });
   const match = gathered.candidates.find((c) => c.track.id === candidateTrackId);
   if (!match) return null;

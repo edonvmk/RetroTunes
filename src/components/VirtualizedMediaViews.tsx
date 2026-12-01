@@ -23,11 +23,47 @@ export interface TableColumnConfig {
     | 'rarity_mult'
     | 'final_score'
     | 'play_count'
+    | 'sonic_dna'
     | 'format';
   label: string;
   visible: boolean;
   width?: number;
   sortKey?: keyof TrackRow;
+}
+
+const SONIC_TRAIT_NAMES = [
+  'Energy',
+  'Tempo',
+  'Grit',
+  'Brightness',
+  'Low-End',
+  'Dynamics',
+  'Harmony',
+  'Rhythm',
+] as const;
+
+function decodeSonicDnaTooltip(dna?: string, featuresJson?: string): string {
+  const clean = (dna || '').trim().toUpperCase();
+  if (clean.length !== 8) {
+    return 'Sonic DNA pending analysis (rtunes-sonic)';
+  }
+  let bpmStr = '';
+  let lufsStr = '';
+  if (featuresJson) {
+    try {
+      const parsed = JSON.parse(featuresJson) as { bpm?: number; lufs?: number };
+      if (Number.isFinite(parsed.bpm)) bpmStr = ` • ${Math.round(Number(parsed.bpm))} BPM`;
+      if (Number.isFinite(parsed.lufs)) lufsStr = ` • ${Number(parsed.lufs).toFixed(1)} LUFS`;
+    } catch {
+      // ignore
+    }
+  }
+  const traits = SONIC_TRAIT_NAMES.map((name, idx) => {
+    const nib = parseInt(clean[idx], 16);
+    const pct = Number.isFinite(nib) ? Math.round((nib / 15) * 100) : 50;
+    return `${name}: ${pct}% (${clean[idx]})`;
+  });
+  return `Sonic DNA ${clean}${bpmStr}${lufsStr}\n${traits.join(' · ')}`;
 }
 
 export interface DistinctAlbumItem {
@@ -498,6 +534,7 @@ interface TrackTableRowProps {
   isSelected: boolean;
   visibleCols: TableColumnConfig[];
   isManualPlaylist: boolean;
+  isEGeniusPlaylist: boolean;
   playlistPos: number;
   isDragOver: boolean;
   isDragActive: boolean;
@@ -506,7 +543,8 @@ interface TrackTableRowProps {
   onRowContextMenu: (e: React.MouseEvent, track: TrackRow) => void;
   onRowDoubleClick: (track: TrackRow) => void;
   onToggleCache: (track: TrackRow) => void;
-  onRateTrack: (trackId: number, stars: number, isLoved?: boolean) => void;
+  onRateTrack: (trackId: number, stars: number | null, loved?: -1 | 0 | 1) => void;
+  onExplainTrack?: (track: TrackRow, rect: DOMRect) => void;
   onDragStartRow: (idx: number, track: TrackRow, e: React.DragEvent) => void;
   onDragEnterRow: (e: React.DragEvent) => void;
   onDragOverRow: (idx: number, e: React.DragEvent) => void;
@@ -529,6 +567,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
     isSelected,
     visibleCols,
     isManualPlaylist,
+    isEGeniusPlaylist,
     playlistPos,
     isDragOver,
     isDragActive,
@@ -538,6 +577,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
     onRowDoubleClick,
     onToggleCache,
     onRateTrack,
+    onExplainTrack,
     onDragStartRow,
     onDragEnterRow,
     onDragOverRow,
@@ -550,7 +590,8 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
     onRemoveFromPlaylist,
   }) => {
     const highlight = isCurrent || isSelected;
-    const rowClass = `${highlight ? 'active-row' : ''} ${isEvenRow ? 'row-even' : 'row-odd'}`;
+    const isDisliked = track.is_loved === -1;
+    const rowClass = `${highlight ? 'active-row' : ''} ${isDisliked ? 'disliked-row' : ''} ${isEvenRow ? 'row-even' : 'row-odd'}`;
     const playlistIdx = playlistPos - 1;
 
     return (
@@ -679,6 +720,31 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                     >
                       {track.title}
                     </span>
+                    {isEGeniusPlaylist && onExplainTrack && (
+                      <button
+                        type="button"
+                        className="egenius-why-btn"
+                        title="Why was this track picked? Show eGenius score breakdown"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onExplainTrack(track, e.currentTarget.getBoundingClientRect());
+                        }}
+                        style={{
+                          border: highlight ? '1px solid rgba(255,255,255,0.45)' : '1px solid #93c5fd',
+                          background: highlight ? 'rgba(255,255,255,0.18)' : '#eff6ff',
+                          color: highlight ? '#ffffff' : '#1d4ed8',
+                          borderRadius: 9,
+                          padding: '0 5px',
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          lineHeight: 1.35,
+                          flexShrink: 0,
+                        }}
+                      >
+                        Why?
+                      </button>
+                    )}
                     {isManualPlaylist && (
                       <button
                         type="button"
@@ -745,25 +811,68 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                   </div>
                 </td>
               );
-            case 'loved':
+            case 'loved': {
+              const isLoved = track.is_loved === 1;
+              const isRowDisliked = track.is_loved === -1;
               return (
                 <td key={col.id} style={{ textAlign: 'center' }}>
-                  <span
+                  <div
                     style={{
-                      cursor: 'pointer',
-                      color: track.is_loved ? (isCurrent ? '#fecdd3' : '#e11d48') : '#94a3b8',
-                      fontSize: 13,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 5,
                     }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRateTrack(track.id, track.local_star_rating, !track.is_loved);
-                    }}
-                    title="Toggle Loved & Push Feedback to ListenBrainz"
                   >
-                    {track.is_loved ? '♥' : '♡'}
-                  </span>
+                    <span
+                      style={{
+                        cursor: 'pointer',
+                        color: isLoved ? (highlight ? '#fecdd3' : '#e11d48') : highlight ? '#cbd5e1' : '#94a3b8',
+                        fontSize: 13,
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRateTrack(track.id, null, isLoved ? 0 : 1);
+                      }}
+                      title={isLoved ? 'Clear Loved (Neutral)' : 'Love Track & Push ListenBrainz Feedback'}
+                    >
+                      {isLoved ? '♥' : '♡'}
+                    </span>
+                    <button
+                      type="button"
+                      className={`dislike-hover-btn ${isRowDisliked ? 'active' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRateTrack(track.id, null, isRowDisliked ? 0 : -1);
+                      }}
+                      title={
+                        isRowDisliked
+                          ? 'Clear Dislike (Neutral)'
+                          : 'Dislike Track & Exclude from eGenius Radio'
+                      }
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        padding: 0,
+                        cursor: 'pointer',
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        lineHeight: 1,
+                        color: isRowDisliked
+                          ? highlight
+                            ? '#fecaca'
+                            : '#dc2626'
+                          : highlight
+                          ? '#cbd5e1'
+                          : '#94a3b8',
+                      }}
+                    >
+                      ⊘
+                    </button>
+                  </div>
                 </td>
               );
+            }
             case 'lb_plays':
               return (
                 <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
@@ -852,6 +961,43 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                   {track.play_count ?? 0}
                 </td>
               );
+            case 'sonic_dna': {
+              const dna = (track.sonic_dna || '').trim().toUpperCase();
+              const hasDna = dna.length === 8 && Boolean(track.sonic_analyzed_at);
+              return (
+                <td key={col.id}>
+                  {hasDna ? (
+                    <span
+                      title={decodeSonicDnaTooltip(dna, track.sonic_features_json)}
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: 10,
+                        fontWeight: 700,
+                        letterSpacing: 0.4,
+                        padding: '1px 5px',
+                        borderRadius: 4,
+                        background: highlight ? 'rgba(255,255,255,0.22)' : '#e2e8f0',
+                        color: highlight ? '#ffffff' : '#1e293b',
+                        border: highlight ? '1px solid rgba(255,255,255,0.35)' : '1px solid #cbd5e1',
+                      }}
+                    >
+                      {dna}
+                    </span>
+                  ) : (
+                    <span
+                      title="Sonic DNA pending bliss-rs (rtunes-sonic) analysis"
+                      style={{
+                        fontSize: 10,
+                        fontStyle: 'italic',
+                        color: highlight ? '#cbd5e1' : '#94a3b8',
+                      }}
+                    >
+                      Pending
+                    </span>
+                  )}
+                </td>
+              );
+            }
             case 'format':
               return (
                 <td key={col.id} style={{ fontSize: 10.5 }}>
@@ -886,7 +1032,8 @@ interface VirtualizedTrackTableProps {
   onOpenTrackContextMenu: (e: React.MouseEvent, track: TrackRow, playlist?: PlaylistRow) => void;
   onPlayTrack: (track: TrackRow) => void;
   onToggleTrackCache: (track: TrackRow) => void;
-  onRateTrack: (trackId: number, stars: number, isLoved?: boolean) => void;
+  onRateTrack: (trackId: number, stars: number | null, loved?: -1 | 0 | 1) => void;
+  onExplainTrack?: (track: TrackRow, rect: DOMRect) => void;
   onPlayVideo: (video: VideoRow) => void;
   onRemoveVideoFromPlaylist: (playlistId: number, videoId: number) => Promise<void>;
 }
@@ -918,6 +1065,7 @@ export const VirtualizedTrackTable = React.memo(
         onPlayTrack,
         onToggleTrackCache,
         onRateTrack,
+        onExplainTrack,
         onPlayVideo,
         onRemoveVideoFromPlaylist,
       },
@@ -932,6 +1080,7 @@ export const VirtualizedTrackTable = React.memo(
       const [editingPlaylistPos, setEditingPlaylistPos] = useState<{ idx: number; value: string } | null>(null);
 
       const isManualPlaylist = Boolean(isPlaylistView && activePlaylist && !activePlaylist.is_smart);
+      const isEGeniusPlaylist = Boolean(isPlaylistView && activePlaylist?.egenius_seed_track_id);
       const isPlaylistKeyMode = isPlaylistView;
 
       const recomputeRange = useCallback(
@@ -1160,6 +1309,7 @@ export const VirtualizedTrackTable = React.memo(
                         isSelected={selectedTrackIdSet.has(track.id)}
                         visibleCols={visibleColumns}
                         isManualPlaylist={isManualPlaylist}
+                        isEGeniusPlaylist={isEGeniusPlaylist}
                         playlistPos={playlistPos}
                         isDragOver={isDragActive && dragOverPlaylistIdx === idx}
                         isDragActive={isDragActive}
@@ -1169,6 +1319,7 @@ export const VirtualizedTrackTable = React.memo(
                         onRowDoubleClick={onPlayTrack}
                         onToggleCache={onToggleTrackCache}
                         onRateTrack={onRateTrack}
+                        onExplainTrack={onExplainTrack}
                         onDragStartRow={handleDragStartRow}
                         onDragEnterRow={handleDragEnterRow}
                         onDragOverRow={handleDragOverRow}

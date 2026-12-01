@@ -705,6 +705,11 @@ html,
   pointer-events: none;
 }
 
+.rtunes-table tbody tr.disliked-row:not(.active-row) {
+  opacity: 0.54;
+  color: #64748b;
+}
+
 .rtunes-table tbody tr .playlist-remove-hover-btn {
   opacity: 0;
   pointer-events: none;
@@ -714,6 +719,29 @@ html,
 .rtunes-table tbody tr.active-row .playlist-remove-hover-btn {
   opacity: 1;
   pointer-events: auto;
+}
+
+.rtunes-table tbody tr .dislike-hover-btn {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease;
+}
+
+.rtunes-table tbody tr:hover .dislike-hover-btn,
+.rtunes-table tbody tr.active-row .dislike-hover-btn,
+.rtunes-table tbody tr .dislike-hover-btn.active {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.rtunes-table tbody tr .egenius-why-btn {
+  opacity: 0.72;
+  transition: opacity 0.1s ease;
+}
+
+.rtunes-table tbody tr:hover .egenius-why-btn,
+.rtunes-table tbody tr.active-row .egenius-why-btn {
+  opacity: 1;
 }
 
 .rtunes-table td {

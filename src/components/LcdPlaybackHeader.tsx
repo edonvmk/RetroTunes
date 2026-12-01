@@ -49,6 +49,7 @@ interface LcdPlaybackHeaderProps {
   onOpenTrackContextMenu: (e: React.MouseEvent, track: TrackRow) => void;
   onJumpToTrack: (track: TrackRow) => void;
   onLcdArtistClick: (artist: string) => void;
+  onRateTrack?: (trackId: number, stars: number | null, loved?: -1 | 0 | 1) => void;
   onOpenLyrics: () => void;
   onOpenPreferences: () => void;
   bootStatus?: string | null;
@@ -89,6 +90,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
     onOpenTrackContextMenu,
     onJumpToTrack,
     onLcdArtistClick,
+    onRateTrack,
     onOpenLyrics,
     onOpenPreferences,
     bootStatus,
@@ -489,6 +491,53 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                   ? indexProgress.currentFile || 'Syncing remote delta...'
                   : `${trackCount.toLocaleString()} Songs • ${albumCount.toLocaleString()} Albums`}
               </div>
+            </div>
+          )}
+
+          {currentTrack && onRateTrack && (
+            <div style={{ display: 'flex', gap: 2, marginLeft: 8, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="lcd-mode-btn"
+                style={{
+                  marginRight: 0,
+                  width: 22,
+                  height: 22,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color: currentTrack.is_loved === 1 ? '#b91c1c' : '#36402a',
+                  background: currentTrack.is_loved === 1 ? 'rgba(225,29,72,0.16)' : 'rgba(255,255,255,0.22)',
+                }}
+                onClick={() =>
+                  onRateTrack(currentTrack.id, null, currentTrack.is_loved === 1 ? 0 : 1)
+                }
+                title={currentTrack.is_loved === 1 ? 'Clear Loved (Neutral)' : 'Love Track'}
+              >
+                {currentTrack.is_loved === 1 ? '♥' : '♡'}
+              </button>
+              <button
+                type="button"
+                className="lcd-mode-btn"
+                style={{
+                  marginRight: 0,
+                  width: 22,
+                  height: 22,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  color: currentTrack.is_loved === -1 ? '#b91c1c' : '#36402a',
+                  background: currentTrack.is_loved === -1 ? 'rgba(185,28,28,0.18)' : 'rgba(255,255,255,0.22)',
+                }}
+                onClick={() =>
+                  onRateTrack(currentTrack.id, null, currentTrack.is_loved === -1 ? 0 : -1)
+                }
+                title={
+                  currentTrack.is_loved === -1
+                    ? 'Clear Dislike (Neutral)'
+                    : 'Dislike / Exclude from eGenius Radio'
+                }
+              >
+                ⊘
+              </button>
             </div>
           )}
 

@@ -194,6 +194,7 @@ export interface PlaylistRow {
   egenius_seed_track_id?: number | null;
   egenius_mode?: 'hits' | 'balanced' | 'deep' | null;
   egenius_scene_threshold?: number | null;
+  egenius_profile_id?: number | null;
   created_at: string;
   trackCount?: number;
   audioCount?: number;
@@ -858,43 +859,54 @@ export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
 
 export type EGeniusProfileTier = 'basic' | 'advanced' | 'formula' | 'script';
 
+export interface EGeniusBasicConfig {
+  sonicSimilarity: number;
+  genreCohesion: number;
+  sceneDiscovery: number;
+  popularityBias: number;
+  eraProximity: number;
+  personalTaste: number;
+}
+
+export interface EGeniusAdvancedConfig {
+  wSonic: number;
+  wGenre: number;
+  wScene: number;
+  wPopularity: number;
+  wEra: number;
+  wTaste: number;
+  wVariant: number;
+  alpha: number;
+  useCsls: boolean;
+  genreMode?: 'raw' | 'pmi' | 'asym_cosine';
+  popMode: 'linear' | 'log_ratio';
+  normalization: 'relative' | 'absolute';
+  minArtistGap: number;
+  maxPerAlbum: number;
+  excludeLive?: boolean;
+  excludeInstrumental?: boolean;
+}
+
+export interface EGeniusFormulaConfig {
+  filter?: string;
+  score: string;
+  minArtistGap?: number;
+  maxPerAlbum?: number;
+}
+
+export interface EGeniusScriptConfig {
+  code: string;
+  includeDisliked?: boolean;
+  minArtistGap?: number;
+  maxPerAlbum?: number;
+}
+
 export interface EGeniusProfileConfig {
   tier: EGeniusProfileTier;
-  basic?: {
-    sonicSimilarity: number;
-    genreCohesion: number;
-    sceneDiscovery: number;
-    popularityBias: number;
-    eraProximity: number;
-    personalTaste: number;
-  };
-  advanced?: {
-    wSonic: number;
-    wGenre: number;
-    wScene: number;
-    wPopularity: number;
-    wEra: number;
-    wTaste: number;
-    wVariant: number;
-    alpha: number;
-    useCsls: boolean;
-    popMode: 'linear' | 'log_ratio';
-    normalization: 'relative' | 'absolute';
-    minArtistGap: number;
-    maxPerAlbum: number;
-  };
-  formula?: {
-    filter?: string;
-    score: string;
-    minArtistGap?: number;
-    maxPerAlbum?: number;
-  };
-  script?: {
-    code: string;
-    includeDisliked?: boolean;
-    minArtistGap?: number;
-    maxPerAlbum?: number;
-  };
+  basic?: EGeniusBasicConfig;
+  advanced?: EGeniusAdvancedConfig;
+  formula?: EGeniusFormulaConfig;
+  script?: EGeniusScriptConfig;
 }
 
 export interface EGeniusProfileRecord {
@@ -908,4 +920,54 @@ export interface EGeniusProfileRecord {
   isBuiltIn?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ScoreContributions {
+  sonic: number;
+  genre: number;
+  scene: number;
+  popularity: number;
+  era: number;
+  taste: number;
+}
+
+export interface ScoreBreakdown {
+  graphScore: number;
+  tagScore: number;
+  eraScore: number;
+  relDepthScore: number;
+  variantScore: number;
+  sonicScore: number;
+  tasteScore: number;
+  contributions: ScoreContributions;
+  compositeScore: number;
+  hopLevel: 0 | 1 | 2;
+  variantType: string;
+  reasons: string[];
+}
+
+export interface TrackExplanation {
+  seedTrack: TrackRow;
+  candidateTrack: TrackRow;
+  breakdown: ScoreBreakdown;
+}
+
+export interface SonicAnalysisStats {
+  binaryPath: string | null;
+  binaryAvailable: boolean;
+  running: boolean;
+  totalTracks: number;
+  analyzedTracks: number;
+  pendingTracks: number;
+  cslsComputedTracks: number;
+}
+
+export interface SonicAnalysisRunResult {
+  ok: boolean;
+  skipped?: boolean;
+  binaryAvailable: boolean;
+  analyzed: number;
+  failed: number;
+  remaining: number;
+  cslsUpdated: number;
 }

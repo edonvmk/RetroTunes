@@ -552,8 +552,7 @@ async function runSyncDeltaInternal(
 
   let isFullReconcile =
     Boolean(options?.forceFull) ||
-    (Boolean(savedServerUrl) && savedServerUrl !== base) ||
-    (!savedServerUrl && previousRev > 0);
+    (Boolean(savedServerUrl) && savedServerUrl !== base);
   let autoRetriedDrift = false;
   let upsertedCount = 0;
   let deletedCount = 0;
@@ -571,6 +570,7 @@ async function runSyncDeltaInternal(
     const seenServerUids = new Set<string>();
     let hasMore = true;
     let isFirstPage = true;
+    let lastProgressEmitAt = 0;
     let serverTotalTracks: number | undefined;
     let lastAuxiliary: DeltaSyncAuxiliaryPayload | undefined;
 
@@ -626,9 +626,7 @@ async function runSyncDeltaInternal(
             if (isFullReconcile) {
               seenServerUids.add(t.track_uid);
             }
-            rekeyByPathStmt.run(t.track_uid, t.remote_nfs_path, t.track_uid, t.track_uid);
-            deletePathConflictStmt.run(t.remote_nfs_path, t.track_uid);
-            upsertTrack.run({
+            const rowParams = {
               ...t,
               track_uid: t.track_uid,
               sync_rev: t.sync_rev ?? 0,
@@ -656,7 +654,17 @@ async function runSyncDeltaInternal(
               last_played: t.last_played ?? null,
               metadata_loaded: t.metadata_loaded ?? 0,
               exclude_from_smart_playlists: t.exclude_from_smart_playlists ?? 0,
-            });
+            };
+            try {
+              upsertTrack.run(rowParams);
+            } catch (err) {
+              if (!String(err).includes('UNIQUE constraint failed')) {
+                throw err;
+              }
+              rekeyByPathStmt.run(t.track_uid, t.remote_nfs_path, t.track_uid, t.track_uid);
+              deletePathConflictStmt.run(t.remote_nfs_path, t.track_uid);
+              upsertTrack.run(rowParams);
+            }
             upsertedCount++;
             if ((t.sync_rev || 0) > batchMaxRev) {
               batchMaxRev = t.sync_rev || 0;
@@ -691,15 +699,23 @@ async function runSyncDeltaInternal(
         writeSettingValue(db, 'remote_sync_rev', String(hasMore ? sinceRev : latestRev));
       }
 
-      emitRendererEvent('indexer:progress', {
-        running: true,
-        phase: isFullReconcile ? 'Reconciling remote library...' : 'Syncing remote delta...',
-        totalFiles: typeof serverTotalTracks === 'number' ? serverTotalTracks : upsertedCount,
-        processedFiles: upsertedCount,
-        audioAdded: upsertedCount,
-        videoAdded: 0,
-        currentItem: `Rev ${sinceRev}`,
-      });
+      const now = Date.now();
+      if (!hasMore || now - lastProgressEmitAt >= 250) {
+        lastProgressEmitAt = now;
+        emitRendererEvent('indexer:progress', {
+          running: true,
+          phase: 'remote_sync',
+          processed: upsertedCount,
+          total: typeof serverTotalTracks === 'number' ? serverTotalTracks : upsertedCount,
+          currentFile: `${isFullReconcile ? 'Reconciling' : 'Syncing'} (${upsertedCount.toLocaleString()} tracks) — Rev ${sinceRev}`,
+          audioAdded: upsertedCount,
+          videoAdded: 0,
+        });
+      }
+
+      if (hasMore) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
 
     return { serverTotalTracks, lastAuxiliary, seenServerUids };
@@ -708,12 +724,12 @@ async function runSyncDeltaInternal(
   try {
     emitRendererEvent('indexer:progress', {
       running: true,
-      phase: isFullReconcile ? 'Reconciling remote library...' : 'Checking remote server delta...',
-      totalFiles: 0,
-      processedFiles: 0,
+      phase: 'remote_sync',
+      processed: 0,
+      total: 0,
+      currentFile: `Connecting to ${base}...`,
       audioAdded: 0,
       videoAdded: 0,
-      currentItem: base,
     });
 
     let outcome = await runLoop();
@@ -811,12 +827,12 @@ async function runSyncDeltaInternal(
     }
     emitRendererEvent('indexer:progress', {
       running: false,
-      phase: 'Idle',
-      totalFiles: 0,
-      processedFiles: 0,
+      phase: 'idle',
+      processed: 0,
+      total: 0,
+      currentFile: '',
       audioAdded: 0,
       videoAdded: 0,
-      currentItem: '',
     });
   }
 }

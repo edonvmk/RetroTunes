@@ -700,11 +700,21 @@ export function initDatabase(customPath?: string): Database.Database {
       CREATE INDEX IF NOT EXISTS idx_tracks_lastfm ON tracks(lastfm_id) WHERE lastfm_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_deezer ON tracks(deezer_id) WHERE deezer_id IS NOT NULL;
     `);
-    coreDb.exec(`
-      UPDATE tracks
-      SET combined_global_plays = COALESCE(global_listen_count, 0) + COALESCE(lastfm_plays, 0) + COALESCE(audiodb_plays, 0)
-      WHERE COALESCE(combined_global_plays, 0) != COALESCE(global_listen_count, 0) + COALESCE(lastfm_plays, 0) + COALESCE(audiodb_plays, 0)
-    `);
+    const playsBackfilled = coreDb
+      .prepare("SELECT value FROM settings WHERE key = 'combined_plays_backfilled_v1'")
+      .get() as { value?: string } | undefined;
+    if (playsBackfilled?.value !== '1') {
+      coreDb.exec(`
+        UPDATE tracks
+        SET combined_global_plays = COALESCE(global_listen_count, 0) + COALESCE(lastfm_plays, 0) + COALESCE(audiodb_plays, 0)
+        WHERE COALESCE(combined_global_plays, 0) != COALESCE(global_listen_count, 0) + COALESCE(lastfm_plays, 0) + COALESCE(audiodb_plays, 0)
+      `);
+      coreDb
+        .prepare(
+          "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('combined_plays_backfilled_v1', '1', datetime('now'))"
+        )
+        .run();
+    }
     const pCols = coreDb.prepare("PRAGMA table_info('playlists')").all() as { name: string }[];
     if (!pCols.some((c) => c.name === 'media_type')) {
       coreDb.exec("ALTER TABLE playlists ADD COLUMN media_type TEXT DEFAULT 'music'");

@@ -313,6 +313,7 @@ export const App: React.FC = () => {
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedQueryRef = useRef<string | null>(null);
   const isInitialSearchMountRef = useRef(true);
+  const hasStartedBootRef = useRef(false);
   const [smartExclusions, setSmartExclusions] = useState<
     { track: TrackRow; scope: 'playlist' | 'global' }[]
   >([]);
@@ -343,7 +344,8 @@ export const App: React.FC = () => {
     uacUser?: UserRecord;
     uacRoleId?: number;
   } | null>(null);
-  const [initialLoading, setInitialLoading] = useState<boolean>(true);
+  const [initialLoading, setInitialLoading] = useState<boolean>(false);
+  const [bootStatus, setBootStatus] = useState<string | null>('Initializing UI...');
   const [detailItem, setDetailItem] = useState<
     { kind: 'track'; track: TrackRow } | { kind: 'video'; video: VideoRow } | null
   >(null);
@@ -413,6 +415,30 @@ export const App: React.FC = () => {
     return callerMe.permissions || DEFAULT_LOCAL_OWNER_PERMISSIONS;
   }, [isServerContext, callerMe]);
 
+  const isRemoteSession = useMemo(
+    () => Boolean(!window.rtunesElectron || isDesktopRemoteClient),
+    [isDesktopRemoteClient]
+  );
+
+  const isStandaloneAuthMode = useMemo(() => {
+    if (callerMe.serverAuthMode) return callerMe.serverAuthMode === 'standalone';
+    if (!isDesktopRemoteClient && settings?.authMode) return settings.authMode === 'standalone';
+    return false;
+  }, [callerMe.serverAuthMode, isDesktopRemoteClient, settings?.authMode]);
+
+  const canViewRbac = useMemo(() => {
+    if (!isServerContext || isStandaloneAuthMode) return false;
+    if (callerMe.isSuperAdmin) return true;
+    return isRemoteSession
+      ? effectivePerms.viewRemoteRbac >= 1
+      : effectivePerms.manageUac >= 1 || effectivePerms.viewRemoteRbac >= 1;
+  }, [isServerContext, isStandaloneAuthMode, callerMe.isSuperAdmin, isRemoteSession, effectivePerms]);
+
+  const canEditRbac = useMemo(
+    () => canViewRbac && (callerMe.isSuperAdmin || effectivePerms.manageUac >= 1),
+    [canViewRbac, callerMe.isSuperAdmin, effectivePerms.manageUac]
+  );
+
   const visibleTrackColumns = useMemo(
     () =>
       tableColumns.filter(
@@ -421,7 +447,9 @@ export const App: React.FC = () => {
     [tableColumns, effectivePerms.localCacheTier]
   );
 
-  const refreshUacState = async (cfgOverride?: AppSettings | null) => {
+  const refreshUacState = async (
+    cfgOverride?: AppSettings | null
+  ): Promise<CallerMeResponse | null> => {
     const cfg = cfgOverride ?? settings;
     const inServerCtx =
       !window.rtunesElectron ||
@@ -429,7 +457,7 @@ export const App: React.FC = () => {
       cfg?.appMode === 'headless-server' ||
       (cfg?.appMode === 'client' && cfg?.clientSource === 'remote');
     if (!inServerCtx) {
-      setCallerMe({
+      const localOwnerMe: CallerMeResponse = {
         user: null,
         username: 'local-owner',
         displayName: 'Local Owner',
@@ -438,20 +466,35 @@ export const App: React.FC = () => {
         isSuperAdmin: true,
         authSource: 'local-owner',
         permissions: DEFAULT_LOCAL_OWNER_PERMISSIONS,
-      });
+      };
+      setCallerMe(localOwnerMe);
       setUacRoles([]);
       setUacUsers([]);
       setPendingApprovals({ uploads: [], storeRequests: [] });
       setPendingApprovalCount(0);
-      return;
+      return localOwnerMe;
     }
+    const inRemoteSession = Boolean(
+      !window.rtunesElectron ||
+        ((cfg?.appMode === 'client' || cfg?.appMode === 'headless-client') &&
+          cfg?.clientSource === 'remote')
+    );
     try {
       const me = await invokeRpc<CallerMeResponse>('uac:getMe');
       setCallerMe(me);
-      const canManage = me.isSuperAdmin || me.permissions.manageUac >= 1;
+      const inStandaloneAuth =
+        (me.serverAuthMode || (!inRemoteSession ? cfg?.authMode : undefined)) === 'standalone';
+      const canView =
+        !inStandaloneAuth &&
+        (me.isSuperAdmin ||
+          (inRemoteSession
+            ? me.permissions.viewRemoteRbac >= 1
+            : me.permissions.manageUac >= 1 || me.permissions.viewRemoteRbac >= 1));
+      const canManage = canView && (me.isSuperAdmin || me.permissions.manageUac >= 1);
       const canModerate =
-        canManage || me.permissions.approveUploads >= 1 || me.permissions.approveStore >= 1;
-      if (canManage) {
+        !inStandaloneAuth &&
+        (canManage || me.permissions.approveUploads >= 1 || me.permissions.approveStore >= 1);
+      if (canView) {
         const [rolesList, usersList] = await Promise.all([
           invokeRpc<RoleRecord[]>('uac:listRoles').catch(() => [] as RoleRecord[]),
           invokeRpc<UserRecord[]>('uac:listUsers').catch(() => [] as UserRecord[]),
@@ -472,8 +515,150 @@ export const App: React.FC = () => {
         setPendingApprovals({ uploads: [], storeRequests: [] });
         setPendingApprovalCount(0);
       }
+      return me;
     } catch {
       // Unauthenticated before setup/login completes
+      return null;
+    }
+  };
+
+  const applyLoadedTableColumns = (cfg: AppSettings) => {
+    if (cfg.tableColumnsJson) {
+      try {
+        const parsedCols = JSON.parse(cfg.tableColumnsJson) as TableColumnConfig[];
+        if (Array.isArray(parsedCols) && parsedCols.length > 0) {
+          const existingIds = new Set(parsedCols.map((c) => c.id));
+          const missing = DEFAULT_TABLE_COLUMNS.filter((dc) => !existingIds.has(dc.id));
+          setTableColumns([...parsedCols, ...missing]);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  // Ordered 4-phase boot: 1. UI/UX First -> 2. Server Connection -> 3. Database -> 4. Everything Else
+  const runOrderedStartup = async () => {
+    try {
+      // Phase 1 / Step A: Lightweight config & profile hydration while Aqua UI is already mounted
+      setBootStatus('Loading profile & configuration...');
+      if (!window.rtunesElectron) {
+        try {
+          const info = await probeRemoteServerAuth();
+          setActiveAuthInfo(info);
+          if (info.needsSetup) {
+            setShowServerSetupModal(true);
+            return;
+          }
+        } catch {
+          // continue
+        }
+      }
+
+      const [port, cfg, rt, auth] = await Promise.all([
+        invokeRpc<number>('media:port'),
+        invokeRpc<AppSettings>('settings:get'),
+        invokeRpc<RuntimeModeInfo>('system:runtimeInfo').catch(() => null),
+        invokeRpc<AuthState>('auth:getState'),
+      ]);
+      setMediaPort(port);
+      setSettings(cfg);
+      if (rt) setRuntimeInfo(rt);
+      setAuthState(auth);
+      applyLoadedTableColumns(cfg);
+      if (window.rtunesElectron && cfg.hasCompletedOnboarding === false && cfg.appMode === 'client') {
+        setShowClientOnboardingModal(true);
+      }
+
+      // Phase 2: If connected to server, attempt connection & auth/UAC check first
+      const normalizedRemoteUrl = normalizeServerUrl(cfg.dockerServerUrl);
+      const isRemoteMode =
+        (cfg.appMode === 'client' || cfg.appMode === 'headless-client') &&
+        cfg.clientSource === 'remote' &&
+        Boolean(normalizedRemoteUrl);
+
+      if (isRemoteMode) {
+        const prevUrl = getConfiguredRemoteServerUrl();
+        const prevToken = getStoredAuthToken();
+        if (prevUrl !== normalizedRemoteUrl) {
+          setConfiguredRemoteServerUrl(normalizedRemoteUrl);
+        }
+        if (auth.remoteServerToken && !prevToken) {
+          await setStoredAuthToken(auth.remoteServerToken, normalizedRemoteUrl);
+        }
+        if (prevUrl !== normalizedRemoteUrl || (auth.remoteServerToken && !prevToken)) {
+          resetSharedEventSource();
+        }
+      }
+
+      let serverReachable = false;
+      let needsInteractiveSetupOrGate = false;
+      if (isRemoteMode) {
+        setBootStatus(`Connecting to server (${normalizedRemoteUrl})...`);
+        try {
+          const [info, me] = await Promise.all([
+            probeRemoteServerAuth(normalizedRemoteUrl),
+            refreshUacState(cfg),
+          ]);
+          serverReachable = true;
+          setActiveAuthInfo(info);
+          setOnboardingServerUrl(normalizedRemoteUrl);
+          if (info.needsSetup) {
+            needsInteractiveSetupOrGate = true;
+            setShowServerSetupModal(true);
+          } else if (
+            info.authGateEnabled &&
+            info.authMode !== 'standalone' &&
+            !info.allowGuestRoadie &&
+            (!me || me.isGuest)
+          ) {
+            needsInteractiveSetupOrGate = true;
+            setShowPinUnlockModal(true);
+          }
+        } catch {
+          serverReachable = false;
+          void refreshUacState(cfg);
+          showToast('Remote server unreachable — using offline local library.');
+        }
+      } else {
+        void refreshUacState(cfg);
+      }
+
+      // Phase 3: Load primary music database & playlists
+      setBootStatus('Loading library database...');
+      const [pls, trks] = await Promise.all([
+        invokeRpc<PlaylistRow[]>('playlists:list').catch(() => [] as PlaylistRow[]),
+        invokeRpc<TrackRow[]>('tracks:search', '', 200000).catch(() => [] as TrackRow[]),
+      ]);
+      setPlaylists(Array.isArray(pls) ? pls : []);
+      setTracks(Array.isArray(trks) ? trks : []);
+      setBootStatus(null);
+
+      // Phase 4: Yield to paint, then load secondary media, devices, cache, and background delta sync
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      const [vids, bks, abs, phs, devs, cStats, latePort] = await Promise.all([
+        invokeRpc<VideoRow[]>('videos:search', '').catch(() => [] as VideoRow[]),
+        invokeRpc<BookRow[]>('books:list').catch(() => [] as BookRow[]),
+        invokeRpc<AudiobookRow[]>('audiobooks:list').catch(() => [] as AudiobookRow[]),
+        invokeRpc<PhotoRow[]>('photos:list').catch(() => [] as PhotoRow[]),
+        invokeRpc<DeviceInfo[]>('devices:list').catch(() => [] as DeviceInfo[]),
+        invokeRpc<CacheStats | null>('cache:stats').catch(() => null),
+        port > 0 ? Promise.resolve(port) : invokeRpc<number>('media:port').catch(() => 0),
+      ]);
+      if (latePort > 0 && latePort !== port) setMediaPort(latePort);
+      setVideos(Array.isArray(vids) ? vids : []);
+      setBooks(Array.isArray(bks) ? bks : []);
+      setAudiobooks(Array.isArray(abs) ? abs : []);
+      setPhotos(Array.isArray(phs) ? phs : []);
+      setDevices(Array.isArray(devs) ? devs : []);
+      if (cStats) setCacheStats(cStats);
+
+      if (window.rtunesElectron && isRemoteMode && serverReachable && !needsInteractiveSetupOrGate) {
+        void invokeRpc('sync:remoteDelta', normalizedRemoteUrl).catch(() => {});
+      }
+    } finally {
+      setBootStatus(null);
+      setInitialLoading(false);
     }
   };
 
@@ -522,18 +707,7 @@ export const App: React.FC = () => {
       if (window.rtunesElectron && cfg.hasCompletedOnboarding === false && cfg.appMode === 'client') {
         setShowClientOnboardingModal(true);
       }
-      if (cfg.tableColumnsJson) {
-        try {
-          const parsedCols = JSON.parse(cfg.tableColumnsJson) as TableColumnConfig[];
-          if (Array.isArray(parsedCols) && parsedCols.length > 0) {
-            const existingIds = new Set(parsedCols.map((c) => c.id));
-            const missing = DEFAULT_TABLE_COLUMNS.filter((dc) => !existingIds.has(dc.id));
-            setTableColumns([...parsedCols, ...missing]);
-          }
-        } catch {
-          // ignore
-        }
-      }
+      applyLoadedTableColumns(cfg);
       setAuthState(auth);
       setPlaylists(Array.isArray(pls) ? pls : []);
       setDevices(Array.isArray(devs) ? devs : []);
@@ -629,9 +803,9 @@ export const App: React.FC = () => {
       downloads: (!vis || vis.store !== false) && p.storeRequest > 0,
       device: (!vis || vis.devices !== false) && p.featDevicesSync > 0,
       playlist: true,
-      uac_role: p.manageUac > 0,
-      uac_all_users: p.manageUac > 0,
-      uac_approvals: p.manageUac > 0 || p.approveUploads > 0 || p.approveStore > 0,
+      uac_role: canViewRbac,
+      uac_all_users: canViewRbac,
+      uac_approvals: !isStandaloneAuthMode && (canEditRbac || p.approveUploads > 0 || p.approveStore > 0),
     };
     if (allowed[nav.kind] === false) {
       const order: NavSelection[] = [
@@ -651,6 +825,8 @@ export const App: React.FC = () => {
     isServerContext,
     callerMe.isSuperAdmin,
     effectivePerms,
+    canViewRbac,
+    canEditRbac,
     settings?.appMode,
     settings?.serverSidebarVisibility,
     nav.kind,
@@ -670,22 +846,9 @@ export const App: React.FC = () => {
   }, [devices, nav, settings?.showOfflineDevices]);
 
   useEffect(() => {
-    if (!window.rtunesElectron) {
-      void probeRemoteServerAuth()
-        .then((info) => {
-          setActiveAuthInfo(info);
-          if (info.needsSetup) {
-            setShowServerSetupModal(true);
-            setInitialLoading(false);
-            return;
-          }
-          void refreshAllData('');
-        })
-        .catch(() => {
-          void refreshAllData('');
-        });
-    } else {
-      void refreshAllData('');
+    if (!hasStartedBootRef.current) {
+      hasStartedBootRef.current = true;
+      void runOrderedStartup();
     }
 
     let lastBatchRefreshAt = 0;
@@ -786,11 +949,6 @@ export const App: React.FC = () => {
       }
     );
 
-    const initialRemoteUrl = getConfiguredRemoteServerUrl();
-    if (initialRemoteUrl && window.rtunesElectron) {
-      void invokeRpc('sync:remoteDelta', initialRemoteUrl).catch(() => {});
-    }
-
     const handleAuthRequired = () => {
       void openServerAuthModal();
     };
@@ -882,8 +1040,12 @@ export const App: React.FC = () => {
     };
   }, [nav, selectedTrackIds, playlists]);
 
-  // Poll *arr live queue periodically
+  // Poll *arr live queue periodically (deferred to Phase 4 so startup DB/server steps run first)
   useEffect(() => {
+    if (!callerMe.isSuperAdmin && effectivePerms.storeRequest === 0) {
+      setArrQueue([]);
+      return;
+    }
     const fetchQueue = async () => {
       try {
         const q = await invokeRpc<ArrQueueItem[]>('arr:queue');
@@ -892,10 +1054,15 @@ export const App: React.FC = () => {
         // ignore
       }
     };
-    void fetchQueue();
+    const startTimer = setTimeout(() => {
+      void fetchQueue();
+    }, 3000);
     const interval = setInterval(fetchQueue, 8000);
-    return () => clearInterval(interval);
-  }, []);
+    return () => {
+      clearTimeout(startTimer);
+      clearInterval(interval);
+    };
+  }, [callerMe.isSuperAdmin, effectivePerms.storeRequest]);
 
   // Search debounce via SQLite FTS5
   useEffect(() => {
@@ -1730,6 +1897,7 @@ export const App: React.FC = () => {
         onLcdArtistClick={handleLcdArtistClick}
         onOpenLyrics={handleOpenLyricsModal}
         onOpenPreferences={handleOpenPreferencesModal}
+        bootStatus={bootStatus}
       />
 
       {/* =====================================================================
@@ -2264,14 +2432,15 @@ export const App: React.FC = () => {
 
             {/* ACCESS CONTROL */}
             {isServerContext &&
-              (effectivePerms.manageUac > 0 ||
+              !isStandaloneAuthMode &&
+              (canViewRbac ||
                 effectivePerms.approveUploads > 0 ||
                 effectivePerms.approveStore > 0) && (
                 <>
                   <div
                     className="source-section-header"
                     onContextMenu={(e) => {
-                      if (effectivePerms.manageUac > 0) {
+                      if (canEditRbac) {
                         e.preventDefault();
                         setContextMenu({
                           x: e.clientX,
@@ -2282,7 +2451,7 @@ export const App: React.FC = () => {
                     }}
                   >
                     <span>ACCESS CONTROL</span>
-                    {effectivePerms.manageUac > 0 && (
+                    {canEditRbac && (
                       <button
                         type="button"
                         style={{
@@ -2306,7 +2475,7 @@ export const App: React.FC = () => {
                     )}
                   </div>
 
-                  {effectivePerms.manageUac > 0 &&
+                  {canViewRbac &&
                     uacRoles.map((role) => {
                       const isSelected = nav.kind === 'uac_role' && nav.roleId === role.id;
                       const isDragTarget = dragOverUacRoleId === role.id;
@@ -2327,6 +2496,7 @@ export const App: React.FC = () => {
                           }
                           onClick={() => setNav({ kind: 'uac_role', roleId: role.id })}
                           onContextMenu={(e) => {
+                            if (!canEditRbac) return;
                             e.preventDefault();
                             setContextMenu({
                               x: e.clientX,
@@ -2336,13 +2506,13 @@ export const App: React.FC = () => {
                             });
                           }}
                           onDragEnter={(e) => {
-                            if (e.dataTransfer.types.includes('application/x-rtunes-uac-user')) {
+                            if (canEditRbac && e.dataTransfer.types.includes('application/x-rtunes-uac-user')) {
                               e.preventDefault();
                               setDragOverUacRoleId(role.id);
                             }
                           }}
                           onDragOver={(e) => {
-                            if (e.dataTransfer.types.includes('application/x-rtunes-uac-user')) {
+                            if (canEditRbac && e.dataTransfer.types.includes('application/x-rtunes-uac-user')) {
                               e.preventDefault();
                               e.dataTransfer.dropEffect = 'copy';
                               if (dragOverUacRoleId !== role.id) setDragOverUacRoleId(role.id);
@@ -2353,7 +2523,9 @@ export const App: React.FC = () => {
                               setDragOverUacRoleId(null);
                             }
                           }}
-                          onDrop={(e) => void handleDropUserOnRole(role, e)}
+                          onDrop={(e) => {
+                            if (canEditRbac) void handleDropUserOnRole(role, e);
+                          }}
                         >
                           <div className="source-item-left">
                             <span
@@ -2377,7 +2549,7 @@ export const App: React.FC = () => {
                       );
                     })}
 
-                  {effectivePerms.manageUac > 0 && (
+                  {canViewRbac && (
                     <div
                       className={`source-item ${nav.kind === 'uac_all_users' ? 'selected' : ''}`}
                       onClick={() => setNav({ kind: 'uac_all_users' })}
@@ -2390,7 +2562,7 @@ export const App: React.FC = () => {
                     </div>
                   )}
 
-                  {(effectivePerms.manageUac > 0 ||
+                  {(canEditRbac ||
                     effectivePerms.approveUploads > 0 ||
                     effectivePerms.approveStore > 0) && (
                     <div
@@ -4129,11 +4301,13 @@ export const App: React.FC = () => {
               users={uacUsers}
               approvals={pendingApprovals}
               callerMe={callerMe}
+              isRemoteSession={isRemoteSession}
               searchQuery={searchQuery}
               onSelectView={(next) => setNav(next)}
-              onRefreshData={() => refreshUacState()}
+              onRefreshData={() => refreshUacState().then(() => undefined)}
               externalTrigger={uacModalTrigger}
               onOpenContextMenu={(e, kind, user, roleId) => {
+                if (!canEditRbac) return;
                 e.preventDefault();
                 setContextMenu({
                   x: e.clientX,
@@ -4149,6 +4323,10 @@ export const App: React.FC = () => {
           {nav.kind === 'store' && (
             <StorefrontView
               settings={settings}
+              isRemoteClient={isDesktopRemoteClient}
+              canManageApiKeys={Boolean(
+                !isServerContext || callerMe.isSuperAdmin || effectivePerms.manageApiKeys >= 1
+              )}
               approvalRequired={effectivePerms.storeRequest === 1}
               onSettingsUpdated={(updated) => setSettings(updated)}
             />
@@ -4386,7 +4564,7 @@ export const App: React.FC = () => {
           >
             <span className={`status-dot ${indexProgress.running ? 'green' : 'gray'}`} />
             {indexProgress.running
-              ? `DB Sync: ${indexProgress.processed.toLocaleString()}/${indexProgress.total.toLocaleString()}`
+              ? `DB Sync: ${(indexProgress.processed ?? 0).toLocaleString()}/${(indexProgress.total ?? 0).toLocaleString()}`
               : 'DB Sync: Ready'}
           </span>
 

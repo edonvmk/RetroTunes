@@ -30,6 +30,7 @@ import {
 import {
   getConfiguredRemoteServerUrl,
   getStoredAuthToken,
+  invokeRemoteRpc,
   invokeRpc,
   loginWithPin,
   logoutServerSession,
@@ -156,6 +157,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [remotePinInput, setRemotePinInput] = React.useState('');
   const [remotePinStatus, setRemotePinStatus] = React.useState<string | null>(null);
   const [remoteSyncBusy, setRemoteSyncBusy] = React.useState(false);
+
+  // Connected-server Store & API Keys state (used on Electron desktop remote clients with Manage API Keys permission)
+  const [remoteApiForm, setRemoteApiForm] = useState<AppSettings | null>(null);
+  const [remoteApiLoading, setRemoteApiLoading] = useState(false);
+  const [remoteApiError, setRemoteApiError] = useState<string | null>(null);
+  const [remoteApiDirty, setRemoteApiDirty] = useState(false);
 
   const [profileDisplayName, setProfileDisplayName] = useState(callerMe?.user?.displayName || '');
   const [profileEmail, setProfileEmail] = useState(callerMe?.user?.email || '');
@@ -287,6 +294,35 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     isDockerMode || (isRuntimePendingInWebUi && isHeadlessServer);
   const perms = effectivePermissions || DEFAULT_LOCAL_OWNER_PERMISSIONS;
   const canManageUac = Boolean(callerMe?.isSuperAdmin || perms.manageUac >= 1);
+  const canManageApiKeys = Boolean(
+    !isServerContext || callerMe?.isSuperAdmin || perms.manageApiKeys >= 1
+  );
+  const isRemoteDesktopApiMode = Boolean(
+    isRemoteClient && canManageApiKeys && window.rtunesElectron?.invoke
+  );
+
+  const loadRemoteApiSettings = React.useCallback(async () => {
+    if (!isRemoteDesktopApiMode) return;
+    setRemoteApiLoading(true);
+    setRemoteApiError(null);
+    try {
+      const serverCfg = await invokeRemoteRpc<AppSettings>('settings:get');
+      setRemoteApiForm(serverCfg);
+      setRemoteApiDirty(false);
+    } catch (err) {
+      setRemoteApiError(
+        err instanceof Error ? err.message : 'Unable to load Store & API Keys from connected server.'
+      );
+    } finally {
+      setRemoteApiLoading(false);
+    }
+  }, [isRemoteDesktopApiMode]);
+
+  React.useEffect(() => {
+    if (tab === 'apis' && isRemoteDesktopApiMode && !remoteApiForm && !remoteApiLoading) {
+      void loadRemoteApiSettings();
+    }
+  }, [tab, isRemoteDesktopApiMode, remoteApiForm, remoteApiLoading, loadRemoteApiSettings]);
 
   const visibleTabs = [
     { id: 'paths' as const, label: 'Profile & Paths', icon: <FolderOpen size={18} /> },
@@ -305,7 +341,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       label: isServerRole || isRemoteClient || isServerContext ? 'Auth & Profile' : 'Profile & ListenBrainz',
       icon: <ShieldCheck size={18} />,
     },
-    ...(!(isServerContext && perms.manageApiKeys === 0)
+    ...(canManageApiKeys
       ? [{ id: 'apis' as const, label: 'Store & API Keys', icon: <KeyRound size={18} /> }]
       : []),
     ...(!(isServerRole && form.serverSidebarVisibility?.genreMap === false) &&
@@ -325,6 +361,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     isHeadlessServer,
     isRemoteClient,
     isServerContext,
+    canManageApiKeys,
     perms.featDevicesSync,
     perms.localCacheTier,
     perms.manageApiKeys,
@@ -335,6 +372,16 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
   const updateField = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const apiForm = isRemoteDesktopApiMode ? remoteApiForm || form : form;
+  const updateApiField = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
+    if (isRemoteDesktopApiMode) {
+      setRemoteApiForm((prev) => ({ ...(prev || form), [key]: value }));
+      setRemoteApiDirty(true);
+    } else {
+      updateField(key, value);
+    }
   };
 
   const toggleSidebarVisibility = (key: keyof ServerSidebarVisibility, value: boolean) => {
@@ -442,13 +489,19 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       | 'lidarr'
       | 'radarr'
       | 'sonarr'
+      | 'audiobookshelf'
+      | 'chaptarr'
       | 'tmdb'
       | 'tvdb'
       | 'authentik'
   ) => {
     setTestingTarget(target);
     try {
-      const res = await invokeRpc<ConnectionTestResult>('settings:testConnection', target, form);
+      const isApiTarget = target !== 'paths' && target !== 'binaries';
+      const res =
+        isRemoteDesktopApiMode && isApiTarget
+          ? await invokeRemoteRpc<ConnectionTestResult>('settings:testConnection', target, apiForm)
+          : await invokeRpc<ConnectionTestResult>('settings:testConnection', target, form);
       setTestResults((prev) => ({ ...prev, [target]: res }));
     } catch (err) {
       setTestResults((prev) => ({
@@ -482,8 +535,53 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       }
       resetSharedEventSource();
       onSaved(updated);
-      setStatusBanner(`Preferences saved to SQLite & ${credentialStoreLabel}.`);
-      setTimeout(() => setStatusBanner(null), 3000);
+
+      if (isRemoteDesktopApiMode && remoteApiForm && remoteApiDirty) {
+        try {
+          const remotePayload: Partial<AppSettings> = {
+            listenbrainzToken: remoteApiForm.listenbrainzToken,
+            listenbrainzUsername: remoteApiForm.listenbrainzUsername,
+            lidarrUrl: remoteApiForm.lidarrUrl,
+            lidarrApiKey: remoteApiForm.lidarrApiKey,
+            lidarrQualityProfileId: remoteApiForm.lidarrQualityProfileId,
+            lidarrMetadataProfileId: remoteApiForm.lidarrMetadataProfileId,
+            lidarrRootFolderPath: remoteApiForm.lidarrRootFolderPath,
+            radarrUrl: remoteApiForm.radarrUrl,
+            radarrApiKey: remoteApiForm.radarrApiKey,
+            radarrQualityProfileId: remoteApiForm.radarrQualityProfileId,
+            radarrRootFolderPath: remoteApiForm.radarrRootFolderPath,
+            sonarrUrl: remoteApiForm.sonarrUrl,
+            sonarrApiKey: remoteApiForm.sonarrApiKey,
+            sonarrQualityProfileId: remoteApiForm.sonarrQualityProfileId,
+            sonarrRootFolderPath: remoteApiForm.sonarrRootFolderPath,
+            tmdbApiKey: remoteApiForm.tmdbApiKey,
+            tvdbApiKey: remoteApiForm.tvdbApiKey,
+            lastfmApiKey: remoteApiForm.lastfmApiKey,
+            theAudioDbApiKey: remoteApiForm.theAudioDbApiKey,
+            plexUrl: remoteApiForm.plexUrl,
+            plexToken: remoteApiForm.plexToken,
+            audiobookshelfUrl: remoteApiForm.audiobookshelfUrl,
+            audiobookshelfToken: remoteApiForm.audiobookshelfToken,
+            chaptarrUrl: remoteApiForm.chaptarrUrl,
+            chaptarrApiKey: remoteApiForm.chaptarrApiKey,
+            immichUrl: remoteApiForm.immichUrl,
+            immichApiKey: remoteApiForm.immichApiKey,
+          };
+          const savedRemote = await invokeRemoteRpc<AppSettings>('settings:save', remotePayload);
+          setRemoteApiForm(savedRemote);
+          setRemoteApiDirty(false);
+          setStatusBanner(
+            `Local preferences and connected server Store & API Keys saved (${credentialStoreLabel}).`
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setRemoteApiError(`Could not save Store & API Keys to connected server: ${msg}`);
+          setStatusBanner(`Local preferences saved, but remote Store & API Keys save failed: ${msg}`);
+        }
+      } else {
+        setStatusBanner(`Preferences saved to SQLite & ${credentialStoreLabel}.`);
+      }
+      setTimeout(() => setStatusBanner(null), 3500);
     } finally {
       setSaving(false);
     }
@@ -2173,7 +2271,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                           onChange={(e) => updateField('authMode', e.target.value as AuthMode)}
                         >
                           <option value="standalone">Standalone / Open (No login gate)</option>
-                          <option value="local-accounts">Multi-User Local Accounts (Label / Band / Roadie + Roles)</option>
+                          <option value="local-accounts">Multi-User Local Accounts (Label / Manager / Band / Roadie + Roles)</option>
                           <option value="local-pin">Local Access PIN (Salted scrypt + Bearer Token)</option>
                           <option value="authentik">Authentik SSO + Homelab Gateway (OAuth2 PKCE JWT)</option>
                           <option value="proxy-headers">Reverse Proxy Trusted Header (Traefik / Nginx / Authentik ForwardAuth)</option>
@@ -2274,7 +2372,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
                   {isServerRole && canManageUac && form.authMode === 'local-accounts' && (
                     <div style={{ marginBottom: 12, padding: 10, borderRadius: 6, background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: 11.5, color: '#334155' }}>
-                      Multi-user local accounts are managed in <strong>Access Control</strong> (Label / Band / Roadie roles and per-user permission overrides).
+                      Multi-user local accounts are managed in <strong>Access Control</strong> (Label / Manager / Band / Roadie roles and per-user permission overrides).
                     </div>
                   )}
 
@@ -2419,8 +2517,40 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
             </div>
           )}
 
-          {tab === 'apis' && (
+          {tab === 'apis' && canManageApiKeys && (
             <>
+              {isRemoteDesktopApiMode && (
+                <div
+                  className="epod-capacity-card"
+                  style={{
+                    background: '#eff6ff',
+                    borderColor: '#93c5fd',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, color: '#1e3a8a' }}>
+                    <strong>Connected Server Store &amp; API Keys:</strong> Changes below are loaded from and saved directly to{' '}
+                    <code>{getConfiguredRemoteServerUrl() || form.dockerServerUrl || 'connected server'}</code>.
+                    {remoteApiError && (
+                      <div style={{ color: '#b91c1c', marginTop: 4, fontWeight: 600 }}>
+                        {remoteApiError}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="aqua-btn"
+                    disabled={remoteApiLoading}
+                    onClick={() => void loadRemoteApiSettings()}
+                  >
+                    <RefreshCw size={12} /> {remoteApiLoading ? 'Loading...' : 'Reload from Server'}
+                  </button>
+                </div>
+              )}
+
               {/* Server Catalog Hydration ListenBrainz Key */}
               <div className="epod-capacity-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -2442,8 +2572,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       className="aqua-input"
                       style={{ width: '100%' }}
                       placeholder="ListenBrainz Token for Global Popularity Hydration"
-                      value={form.listenbrainzToken}
-                      onChange={(e) => updateField('listenbrainzToken', e.target.value)}
+                      value={apiForm.listenbrainzToken}
+                      onChange={(e) => updateApiField('listenbrainzToken', e.target.value)}
                     />
                   </div>
                   <div>
@@ -2454,8 +2584,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       className="aqua-input"
                       style={{ width: '100%' }}
                       placeholder="server-hydration"
-                      value={form.listenbrainzUsername}
-                      onChange={(e) => updateField('listenbrainzUsername', e.target.value)}
+                      value={apiForm.listenbrainzUsername}
+                      onChange={(e) => updateApiField('listenbrainzUsername', e.target.value)}
                     />
                   </div>
                 </div>
@@ -2502,8 +2632,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       <input
                         className="aqua-input"
                         style={{ width: '100%' }}
-                        value={form[srv.urlKey]}
-                        onChange={(e) => updateField(srv.urlKey, e.target.value)}
+                        value={apiForm[srv.urlKey]}
+                        onChange={(e) => updateApiField(srv.urlKey, e.target.value)}
                       />
                     </div>
                     <div>
@@ -2512,8 +2642,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                         type="password"
                         className="aqua-input"
                         style={{ width: '100%' }}
-                        value={form[srv.apiKey]}
-                        onChange={(e) => updateField(srv.apiKey, e.target.value)}
+                        value={apiForm[srv.apiKey]}
+                        onChange={(e) => updateApiField(srv.apiKey, e.target.value)}
                       />
                     </div>
                     <div>
@@ -2522,8 +2652,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                         type="number"
                         className="aqua-input"
                         style={{ width: '100%' }}
-                        value={form[srv.profileKey]}
-                        onChange={(e) => updateField(srv.profileKey, Number(e.target.value))}
+                        value={apiForm[srv.profileKey]}
+                        onChange={(e) => updateApiField(srv.profileKey, Number(e.target.value))}
                       />
                     </div>
                     <div>
@@ -2532,8 +2662,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                         className="aqua-input"
                         style={{ width: '100%' }}
                         placeholder="Auto-detected"
-                        value={form[srv.rootKey]}
-                        onChange={(e) => updateField(srv.rootKey, e.target.value)}
+                        value={apiForm[srv.rootKey]}
+                        onChange={(e) => updateApiField(srv.rootKey, e.target.value)}
                       />
                     </div>
                   </div>
@@ -2544,7 +2674,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
               {/* TMDB, TVDB, Last.fm & TheAudioDB */}
               <div className="epod-capacity-card">
                 <strong style={{ display: 'block', marginBottom: 8 }}>
-                  Chart & Discovery APIs (TMDB, TVDB, Last.fm, TheAudioDB)
+                  Chart &amp; Discovery APIs (TMDB, TVDB, Last.fm, TheAudioDB)
                 </strong>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 10 }}>
                   <div>
@@ -2558,8 +2688,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.tmdbApiKey}
-                      onChange={(e) => updateField('tmdbApiKey', e.target.value)}
+                      value={apiForm.tmdbApiKey}
+                      onChange={(e) => updateApiField('tmdbApiKey', e.target.value)}
                     />
                     {renderTestBadge('tmdb')}
                   </div>
@@ -2574,8 +2704,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.tvdbApiKey}
-                      onChange={(e) => updateField('tvdbApiKey', e.target.value)}
+                      value={apiForm.tvdbApiKey}
+                      onChange={(e) => updateApiField('tvdbApiKey', e.target.value)}
                     />
                     {renderTestBadge('tvdb')}
                   </div>
@@ -2583,14 +2713,14 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div>
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      Last.fm API Key (Multi-Source Charts & Play Counts):
+                      Last.fm API Key (Multi-Source Charts &amp; Play Counts):
                     </label>
                     <input
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.lastfmApiKey || ''}
-                      onChange={(e) => updateField('lastfmApiKey', e.target.value)}
+                      value={apiForm.lastfmApiKey || ''}
+                      onChange={(e) => updateApiField('lastfmApiKey', e.target.value)}
                     />
                   </div>
                   <div>
@@ -2600,8 +2730,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     <input
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.theAudioDbApiKey || '2'}
-                      onChange={(e) => updateField('theAudioDbApiKey', e.target.value)}
+                      value={apiForm.theAudioDbApiKey || '2'}
+                      onChange={(e) => updateApiField('theAudioDbApiKey', e.target.value)}
                     />
                   </div>
                 </div>
@@ -2610,7 +2740,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
               {/* Priority 6 & 7: Plex, Audiobookshelf, Chaptarr, Immich */}
               <div className="epod-capacity-card">
                 <strong style={{ display: 'block', marginBottom: 8 }}>
-                  Homelab Media Servers (Plex, Audiobookshelf, Chaptarr, Immich)
+                  Homelab Media &amp; Store Servers (Audiobookshelf, Chaptarr, Plex, Immich)
                 </strong>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div>
@@ -2619,8 +2749,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       className="aqua-input"
                       style={{ width: '100%' }}
                       placeholder="http://192.168.1.50:32400"
-                      value={form.plexUrl || ''}
-                      onChange={(e) => updateField('plexUrl', e.target.value)}
+                      value={apiForm.plexUrl || ''}
+                      onChange={(e) => updateApiField('plexUrl', e.target.value)}
                     />
                   </div>
                   <div>
@@ -2629,48 +2759,74 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.plexToken || ''}
-                      onChange={(e) => updateField('plexToken', e.target.value)}
+                      value={apiForm.plexToken || ''}
+                      onChange={(e) => updateApiField('plexToken', e.target.value)}
                     />
                   </div>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Audiobookshelf URL:</label>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 3 }}>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>Audiobookshelf URL (Audiobooks Store):</label>
+                      <button
+                        type="button"
+                        className="aqua-btn"
+                        style={{ padding: '1px 6px' }}
+                        onClick={() => runTest('audiobookshelf')}
+                      >
+                        Test ABS
+                      </button>
+                    </div>
                     <input
                       className="aqua-input"
                       style={{ width: '100%' }}
                       placeholder="http://192.168.1.50:13378"
-                      value={form.audiobookshelfUrl || ''}
-                      onChange={(e) => updateField('audiobookshelfUrl', e.target.value)}
+                      value={apiForm.audiobookshelfUrl || ''}
+                      onChange={(e) => updateApiField('audiobookshelfUrl', e.target.value)}
                     />
+                    {renderTestBadge('audiobookshelf')}
                   </div>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Audiobookshelf API Token:</label>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+                      Audiobookshelf API Token:
+                    </label>
                     <input
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.audiobookshelfToken || ''}
-                      onChange={(e) => updateField('audiobookshelfToken', e.target.value)}
+                      value={apiForm.audiobookshelfToken || ''}
+                      onChange={(e) => updateApiField('audiobookshelfToken', e.target.value)}
                     />
                   </div>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Chaptarr / eBooks URL:</label>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 3 }}>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>Chaptarr / eBooks URL (Books Store):</label>
+                      <button
+                        type="button"
+                        className="aqua-btn"
+                        style={{ padding: '1px 6px' }}
+                        onClick={() => runTest('chaptarr')}
+                      >
+                        Test Chaptarr
+                      </button>
+                    </div>
                     <input
                       className="aqua-input"
                       style={{ width: '100%' }}
                       placeholder="http://192.168.1.50:8787"
-                      value={form.chaptarrUrl || ''}
-                      onChange={(e) => updateField('chaptarrUrl', e.target.value)}
+                      value={apiForm.chaptarrUrl || ''}
+                      onChange={(e) => updateApiField('chaptarrUrl', e.target.value)}
                     />
+                    {renderTestBadge('chaptarr')}
                   </div>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Chaptarr API Key:</label>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+                      Chaptarr API Key:
+                    </label>
                     <input
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.chaptarrApiKey || ''}
-                      onChange={(e) => updateField('chaptarrApiKey', e.target.value)}
+                      value={apiForm.chaptarrApiKey || ''}
+                      onChange={(e) => updateApiField('chaptarrApiKey', e.target.value)}
                     />
                   </div>
                   <div>
@@ -2679,8 +2835,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       className="aqua-input"
                       style={{ width: '100%' }}
                       placeholder="http://192.168.1.50:2283"
-                      value={form.immichUrl || ''}
-                      onChange={(e) => updateField('immichUrl', e.target.value)}
+                      value={apiForm.immichUrl || ''}
+                      onChange={(e) => updateApiField('immichUrl', e.target.value)}
                     />
                   </div>
                   <div>
@@ -2689,8 +2845,8 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       type="password"
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.immichApiKey || ''}
-                      onChange={(e) => updateField('immichApiKey', e.target.value)}
+                      value={apiForm.immichApiKey || ''}
+                      onChange={(e) => updateApiField('immichApiKey', e.target.value)}
                     />
                   </div>
                 </div>

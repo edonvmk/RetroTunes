@@ -207,7 +207,11 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'upload:searchMetadata': { key: 'mediaUpload', min: 1 },
   'upload:previewPlan': { key: 'mediaUpload', min: 1 },
   'upload:execute': { key: 'mediaUpload', min: 1 },
+  'store:home': { key: 'storeRequest', min: 1 },
+  'store:search': { key: 'storeRequest', min: 1 },
+  'store:charts': { key: 'storeRequest', min: 1 },
   'store:request': { key: 'storeRequest', min: 1 },
+  'arr:queue': { key: 'storeRequest', min: 1 },
   'playlists:save': { key: 'playlists', min: 1 },
   'playlists:delete': { key: 'playlists', min: 1 },
   'playlists:reorderTracks': { key: 'playlists', min: 1 },
@@ -220,12 +224,10 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'playlists:ignoreTrack': { key: 'playlists', min: 1 },
   'playlists:excludeTrackGlobally': { key: 'playlists', min: 1 },
   'playlists:restoreExclusion': { key: 'playlists', min: 1 },
-  'uac:listUsers': { key: 'manageUac', min: 1 },
   'uac:createUser': { key: 'manageUac', min: 1 },
   'uac:updateUser': { key: 'manageUac', min: 1 },
   'uac:deleteUser': { key: 'manageUac', min: 1 },
   'uac:generateResetCode': { key: 'manageUac', min: 1 },
-  'uac:listRoles': { key: 'manageUac', min: 1 },
   'uac:createRole': { key: 'manageUac', min: 1 },
   'uac:updateRole': { key: 'manageUac', min: 1 },
   'uac:deleteRole': { key: 'manageUac', min: 1 },
@@ -233,8 +235,58 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'uac:setUserOverrides': { key: 'manageUac', min: 1 },
 };
 
+const REMOTE_RBAC_ADMIN_WRITE_CHANNELS = new Set([
+  'uac:createUser',
+  'uac:updateUser',
+  'uac:deleteUser',
+  'uac:generateResetCode',
+  'uac:createRole',
+  'uac:updateRole',
+  'uac:deleteRole',
+  'uac:setUserRoles',
+  'uac:setUserOverrides',
+]);
+
+const STANDALONE_LOCKED_UAC_CHANNELS = new Set([
+  'uac:listUsers',
+  'uac:listRoles',
+  'uac:listPendingApprovals',
+  'uac:approvePendingItem',
+  'uac:rejectPendingItem',
+  ...REMOTE_RBAC_ADMIN_WRITE_CHANNELS,
+]);
+
 export function assertChannelPermission(channel: string, caller: CallerContext): void {
+  if (STANDALONE_LOCKED_UAC_CHANNELS.has(channel) && getSettings().authMode === 'standalone') {
+    throw new ForbiddenError(
+      'Access Control (RBAC) is disabled while Authentication Mode is set to Standalone.'
+    );
+  }
+
   if (caller.isSuperAdmin) return;
+
+  if (channel === 'uac:listUsers' || channel === 'uac:listRoles') {
+    if (caller.isRemoteSession) {
+      if (caller.permissions.viewRemoteRbac < 1) {
+        throw new ForbiddenError(
+          `Permission denied for ${channel} (requires viewRemoteRbac in remote sessions).`
+        );
+      }
+      return;
+    }
+    if (caller.permissions.manageUac < 1 && caller.permissions.viewRemoteRbac < 1) {
+      throw new ForbiddenError(`Permission denied for ${channel} (requires manageUac or viewRemoteRbac).`);
+    }
+    return;
+  }
+
+  if (caller.isRemoteSession && REMOTE_RBAC_ADMIN_WRITE_CHANNELS.has(channel)) {
+    if (caller.permissions.viewRemoteRbac < 1) {
+      throw new ForbiddenError(
+        `Permission denied for ${channel} (requires viewRemoteRbac in remote sessions).`
+      );
+    }
+  }
 
   const exact = CHANNEL_MIN_PERMISSION[channel];
   if (exact) {
@@ -261,7 +313,7 @@ export function assertChannelPermission(channel: string, caller: CallerContext):
     channel === 'uac:listPendingApprovals' &&
     caller.permissions.approveUploads < 1 &&
     caller.permissions.approveStore < 1 &&
-    caller.permissions.manageUac < 1
+    (caller.permissions.manageUac < 1 || (caller.isRemoteSession && caller.permissions.viewRemoteRbac < 1))
   ) {
     throw new ForbiddenError('Permission denied for viewing approval queue.');
   }
@@ -1166,8 +1218,10 @@ export function registerCoreRpcHandlers(
   registerChannel('upload:previewPlan', (params: any) => buildUploadPreviewPlan(params));
   registerChannel('upload:execute', (params: any) => executeUploadAndArrImport(params));
   registerChannel('store:home', (genreFilter?: string) => getStorefrontHome(genreFilter));
-  registerChannel('store:search', (category: 'album' | 'movie' | 'series', query: string) =>
-    searchStoreCatalog(category, query)
+  registerChannel(
+    'store:search',
+    (category: 'album' | 'movie' | 'series' | 'audiobook' | 'book', query: string) =>
+      searchStoreCatalog(category, query)
   );
   registerChannel('store:request', (item: StoreCatalogItem) => requestStoreItem(item));
   registerChannel(
@@ -1352,6 +1406,7 @@ export function registerCoreRpcHandlers(
       isGuest: caller.isGuest,
       isSuperAdmin: effective.isSuperAdmin,
       authSource: caller.authSource,
+      serverAuthMode: getSettings().authMode,
       permissions: effective.permissions,
       personalListenbrainzUsername: personalLb.username,
       hasPersonalListenbrainzToken: Boolean(personalLb.token),

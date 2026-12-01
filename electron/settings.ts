@@ -755,6 +755,8 @@ export async function testIntegrationConnection(
     | 'lidarr'
     | 'radarr'
     | 'sonarr'
+    | 'audiobookshelf'
+    | 'chaptarr'
     | 'tmdb'
     | 'tvdb'
     | 'authentik',
@@ -895,13 +897,26 @@ export async function testIntegrationConnection(
 
       case 'lidarr':
       case 'radarr':
-      case 'sonarr': {
-        const apiVer = target === 'lidarr' ? 'v1' : 'v3';
+      case 'sonarr':
+      case 'chaptarr': {
+        const apiVer = target === 'lidarr' || target === 'chaptarr' ? 'v1' : 'v3';
         const baseUrl = (
-          target === 'lidarr' ? cfg.lidarrUrl : target === 'radarr' ? cfg.radarrUrl : cfg.sonarrUrl
+          (target === 'lidarr'
+            ? cfg.lidarrUrl
+            : target === 'radarr'
+            ? cfg.radarrUrl
+            : target === 'sonarr'
+            ? cfg.sonarrUrl
+            : cfg.chaptarrUrl) || ''
         ).replace(/\/+$/, '');
         const apiKey = (
-          target === 'lidarr' ? cfg.lidarrApiKey : target === 'radarr' ? cfg.radarrApiKey : cfg.sonarrApiKey
+          (target === 'lidarr'
+            ? cfg.lidarrApiKey
+            : target === 'radarr'
+            ? cfg.radarrApiKey
+            : target === 'sonarr'
+            ? cfg.sonarrApiKey
+            : cfg.chaptarrApiKey) || ''
         ).trim();
 
         if (!baseUrl || !apiKey) {
@@ -946,6 +961,43 @@ export async function testIntegrationConnection(
             version: statusData.version,
             profiles: profiles.map((p) => ({ id: p.id, name: p.name })),
             rootFolders: rootFolders.map((r) => ({ id: r.id, path: r.path, freeSpace: r.freeSpace })),
+          },
+        };
+      }
+
+      case 'audiobookshelf': {
+        const baseUrl = (cfg.audiobookshelfUrl || '').replace(/\/+$/, '');
+        const token = (cfg.audiobookshelfToken || '').trim();
+        if (!baseUrl || !token) {
+          return {
+            ok: false,
+            target,
+            message: 'Audiobookshelf URL and API Token are required.',
+            latencyMs: Date.now() - start,
+          };
+        }
+        const libRes = await fetch(`${baseUrl}/api/libraries`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+        });
+        if (!libRes.ok) {
+          throw new Error(`HTTP ${libRes.status}: ${libRes.statusText}`);
+        }
+        const libData = (await libRes.json()) as {
+          libraries?: { id: string; name: string; mediaType?: string }[];
+        };
+        const libs = Array.isArray(libData?.libraries) ? libData.libraries : [];
+        const msg = `Connected to Audiobookshelf (${libs.length} ${libs.length === 1 ? 'library' : 'libraries'} found)`;
+        logger.info('ARR_STORE', msg, { target, libraryCount: libs.length }, Date.now() - start);
+        return {
+          ok: true,
+          target,
+          message: msg,
+          latencyMs: Date.now() - start,
+          details: {
+            libraries: libs.map((l) => ({ id: l.id, name: l.name, mediaType: l.mediaType || 'book' })),
           },
         };
       }

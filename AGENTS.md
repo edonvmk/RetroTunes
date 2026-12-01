@@ -4,6 +4,8 @@
 >
 > **Module Map Rule:** Before creating any new file, helper, or IPC channel, consult [`MODULE_MAP.md`](MODULE_MAP.md) to reuse existing modules and avoid duplicate code. Whenever you add, delete, or wire new connections between modules, **you MUST update [`MODULE_MAP.md`](MODULE_MAP.md)** in the same change.
 >
+> **Boot Order Map Rule:** Startup must preserve the 4-phase order (`UI/UX First -> Server Connection -> Database -> Everything Else`). Whenever you modify startup initialization, window creation, background boot timers, or renderer mount loading, **you MUST update [`BOOT_ORDER_MAP.md`](BOOT_ORDER_MAP.md)** in the same change.
+>
 > **Electron Isolation Rule (Node / Docker / CLI Safety):** Never import `electron` (`app`, `BrowserWindow`, `ipcMain`, `dialog`, `Menu`, `shell`, `safeStorage`) inside shared backend modules (`db.ts`, `indexer.ts`, `logger.ts`, `cacheTranscoder.ts`, `deviceSync.ts`, `shareManager.ts`, `smartPlaylists.ts`, `storeArr.ts`, `uploadWizard.ts`, `mediaServer.ts`, `rpcHandlers.ts`, `server.ts`, `scrobbler.ts`, `authOidc.ts`, `auth/*`, `egenius/*`, `ai/llamaService.ts`, `transcoder/*`, `platform/*`, `cli.ts`). Those modules must run in plain Node.js / Docker (`rTunes-Server`) and `ELECTRON_RUN_AS_NODE=1` CLI. Always use `electron/runtimeBus.ts` (`emitRendererEvent`, `getAppDataPath`, `getAppPath`, `isPackaged`, `getSafeStorage`, `openExternalUrl`) instead, keeping direct `electron` imports confined to `electron/main.ts` and `electron/preload.ts`.
 
 ---

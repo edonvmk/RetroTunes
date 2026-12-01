@@ -413,14 +413,8 @@ export function getMediaBaseUrl(mediaPort?: number): string {
   return mediaPort && mediaPort > 0 ? `http://127.0.0.1:${mediaPort}` : '';
 }
 
-export async function invokeRpc<T = any>(channel: string, ...args: unknown[]): Promise<T> {
-  const remoteServerUrl = getConfiguredRemoteServerUrl();
-  const routeRemoteUac = Boolean(channel.startsWith('uac:') && remoteServerUrl);
-  if (window.rtunesElectron?.invoke && !routeRemoteUac) {
-    return (await window.rtunesElectron.invoke(channel, ...args)) as T;
-  }
-
-  const baseUrl = routeRemoteUac ? remoteServerUrl : getRpcBaseUrl();
+export async function invokeRemoteRpc<T = any>(channel: string, ...args: unknown[]): Promise<T> {
+  const baseUrl = getConfiguredRemoteServerUrl() || getRpcBaseUrl();
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
     headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -439,6 +433,24 @@ export async function invokeRpc<T = any>(channel: string, ...args: unknown[]): P
     throw new Error(json.error || `RPC error on ${channel}`);
   }
   return json.data as T;
+}
+
+function shouldRouteChannelToRemoteServer(channel: string): boolean {
+  return (
+    channel.startsWith('uac:') ||
+    channel.startsWith('store:') ||
+    channel === 'arr:queue'
+  );
+}
+
+export async function invokeRpc<T = any>(channel: string, ...args: unknown[]): Promise<T> {
+  const remoteServerUrl = getConfiguredRemoteServerUrl();
+  const routeRemote = Boolean(remoteServerUrl && shouldRouteChannelToRemoteServer(channel));
+  if (window.rtunesElectron?.invoke && !routeRemote) {
+    return (await window.rtunesElectron.invoke(channel, ...args)) as T;
+  }
+
+  return invokeRemoteRpc<T>(channel, ...args);
 }
 
 let sharedEventSource: EventSource | null = null;

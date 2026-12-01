@@ -422,9 +422,20 @@ export interface CacheStats {
   jobs: CacheJobRow[];
 }
 
+export type StoreMediaType = 'album' | 'movie' | 'series' | 'audiobook' | 'book';
+
+export interface StoreServiceAvailability {
+  music: boolean;
+  movies: boolean;
+  series: boolean;
+  audiobooks: boolean;
+  books: boolean;
+  gateway: boolean;
+}
+
 export interface StoreCatalogItem {
   id: string;
-  mediaType: 'album' | 'movie' | 'series';
+  mediaType: StoreMediaType;
   title: string;
   subtitle: string;
   year: number | null;
@@ -440,17 +451,20 @@ export interface StoreCatalogItem {
 }
 
 export interface StoreHomeData {
+  availableStores: StoreServiceAvailability;
   featuredBanners: StoreCatalogItem[];
   recommendedForYou: StoreCatalogItem[];
   recommendationBasis: string[];
   topAlbums: StoreCatalogItem[];
   topMovies: StoreCatalogItem[];
   topSeries: StoreCatalogItem[];
+  topAudiobooks: StoreCatalogItem[];
+  topBooks: StoreCatalogItem[];
 }
 
 export interface ArrQueueItem {
   id: string;
-  service: 'lidarr' | 'radarr' | 'sonarr';
+  service: 'lidarr' | 'radarr' | 'sonarr' | 'chaptarr' | 'audiobookshelf';
   title: string;
   status: string;
   sizeBytes: number;
@@ -510,6 +524,7 @@ export interface RolePermissions {
   rebuildDb: SwitchPerm;
   manageApiKeys: SwitchPerm;
   viewServerLogs: SwitchPerm;
+  viewRemoteRbac: SwitchPerm;
   manageUac: SwitchPerm;
 }
 
@@ -727,7 +742,7 @@ export interface LogEntry {
 
 export interface IndexProgress {
   running: boolean;
-  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'done' | 'error';
+  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'remote_sync' | 'idle' | 'done' | 'error';
   processed: number;
   total: number;
   currentFile: string;
@@ -746,6 +761,7 @@ export interface CallerMeResponse {
   isGuest: boolean;
   isSuperAdmin: boolean;
   authSource: 'local-owner' | 'session' | 'authentik' | 'proxy-headers' | 'pin' | 'guest';
+  serverAuthMode?: AuthMode;
   permissions: RolePermissions;
   personalListenbrainzUsername?: string;
   hasPersonalListenbrainzToken?: boolean;
@@ -822,5 +838,6 @@ export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
   rebuildDb: 1,
   manageApiKeys: 1,
   viewServerLogs: 1,
+  viewRemoteRbac: 1,
   manageUac: 1,
 };

@@ -1,10 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ShoppingBag,
   Search,
   Disc,
   Film,
   Tv,
+  Headphones,
+  BookOpen,
   DownloadCloud,
   CheckCircle2,
   AlertCircle,
@@ -15,11 +17,22 @@ import {
   Home,
   X,
 } from 'lucide-react';
-import { ArrQueueItem, AppSettings, ChartTrackItem, ConnectionTestResult, StoreCatalogItem, StoreHomeData } from '../types';
+import {
+  ArrQueueItem,
+  AppSettings,
+  ChartTrackItem,
+  ConnectionTestResult,
+  StoreCatalogItem,
+  StoreHomeData,
+  StoreMediaType,
+  StoreServiceAvailability,
+} from '../types';
 import { formatBytes, invokeRpc } from '../bridge';
 
 interface StorefrontViewProps {
   settings: AppSettings | null;
+  isRemoteClient?: boolean;
+  canManageApiKeys?: boolean;
   approvalRequired?: boolean;
   onSettingsUpdated: (updated: AppSettings) => void;
 }
@@ -36,12 +49,17 @@ const STORE_GENRES = [
   'Jazz',
 ];
 
+type StoreTabId = 'home' | 'charts' | StoreMediaType;
+
 export const StorefrontView: React.FC<StorefrontViewProps> = ({
   settings,
+  isRemoteClient = false,
+  canManageApiKeys = true,
   approvalRequired = false,
   onSettingsUpdated,
 }) => {
-  const [activeTab, setActiveTab] = useState<'home' | 'charts' | 'album' | 'movie' | 'series'>('home');
+  const showLocalSetupControls = !isRemoteClient && Boolean(canManageApiKeys);
+  const [activeTab, setActiveTab] = useState<StoreTabId>('home');
   const [chartSource, setChartSource] = useState<'deezer' | 'lastfm' | 'theaudiodb' | 'library_relative'>('deezer');
   const [chartItems, setChartItems] = useState<ChartTrackItem[]>([]);
   const [selectedGenre, setSelectedGenre] = useState<string>('All Genres');
@@ -55,23 +73,83 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   const [selectedItem, setSelectedItem] = useState<StoreCatalogItem | null>(null);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
 
-  // Setup Wizard local state
+  // Setup Wizard local state (only used in local standalone / server mode with Manage API Keys permission)
   const [wizLidarrUrl, setWizLidarrUrl] = useState(settings?.lidarrUrl || 'http://localhost:8686');
   const [wizLidarrKey, setWizLidarrKey] = useState(settings?.lidarrApiKey || '');
   const [wizRadarrUrl, setWizRadarrUrl] = useState(settings?.radarrUrl || 'http://localhost:7878');
   const [wizRadarrKey, setWizRadarrKey] = useState(settings?.radarrApiKey || '');
   const [wizSonarrUrl, setWizSonarrUrl] = useState(settings?.sonarrUrl || 'http://localhost:8989');
   const [wizSonarrKey, setWizSonarrKey] = useState(settings?.sonarrApiKey || '');
+  const [wizAbsUrl, setWizAbsUrl] = useState(settings?.audiobookshelfUrl || '');
+  const [wizAbsToken, setWizAbsToken] = useState(settings?.audiobookshelfToken || '');
+  const [wizChaptarrUrl, setWizChaptarrUrl] = useState(settings?.chaptarrUrl || '');
+  const [wizChaptarrKey, setWizChaptarrKey] = useState(settings?.chaptarrApiKey || '');
   const [wizTestResults, setWizTestResults] = useState<Record<string, ConnectionTestResult>>({});
   const [wizSaving, setWizSaving] = useState(false);
 
-  const hasAnyArrConfigured = Boolean(
-    settings &&
-      ((settings.lidarrUrl && settings.lidarrApiKey) ||
-        (settings.radarrUrl && settings.radarrApiKey) ||
-        (settings.sonarrUrl && settings.sonarrApiKey) ||
-        (settings.authMode === 'authentik' && settings.homelabGatewayUrl))
+  const availableStores: StoreServiceAvailability = useMemo(() => {
+    if (homeData?.availableStores) {
+      return homeData.availableStores;
+    }
+    if (isRemoteClient) {
+      return {
+        music: false,
+        movies: false,
+        series: false,
+        audiobooks: false,
+        books: false,
+        gateway: false,
+      };
+    }
+    const gw = Boolean(settings && settings.authMode === 'authentik' && settings.homelabGatewayUrl);
+    return {
+      music: Boolean(settings && ((settings.lidarrUrl && settings.lidarrApiKey) || gw)),
+      movies: Boolean(settings && ((settings.radarrUrl && settings.radarrApiKey) || gw)),
+      series: Boolean(settings && ((settings.sonarrUrl && settings.sonarrApiKey) || gw)),
+      audiobooks: Boolean(
+        settings && ((settings.audiobookshelfUrl && settings.audiobookshelfToken) || gw)
+      ),
+      books: Boolean(settings && ((settings.chaptarrUrl && settings.chaptarrApiKey) || gw)),
+      gateway: gw,
+    };
+  }, [homeData?.availableStores, isRemoteClient, settings]);
+
+  const hasAnyAvailableStore = Boolean(
+    availableStores.music ||
+      availableStores.movies ||
+      availableStores.series ||
+      availableStores.audiobooks ||
+      availableStores.books
   );
+
+  const storeNavTabs = useMemo(() => {
+    const tabs: { id: StoreTabId; label: string; icon: React.ReactNode }[] = [
+      { id: 'home', label: 'Featured', icon: <Home size={12} /> },
+    ];
+    if (availableStores.music) {
+      tabs.push({ id: 'charts', label: 'Top Charts', icon: <Flame size={12} /> });
+      tabs.push({ id: 'album', label: 'Music', icon: <Disc size={12} /> });
+    }
+    if (availableStores.movies) {
+      tabs.push({ id: 'movie', label: 'Movies', icon: <Film size={12} /> });
+    }
+    if (availableStores.series) {
+      tabs.push({ id: 'series', label: 'TV Shows', icon: <Tv size={12} /> });
+    }
+    if (availableStores.audiobooks) {
+      tabs.push({ id: 'audiobook', label: 'Audiobooks', icon: <Headphones size={12} /> });
+    }
+    if (availableStores.books) {
+      tabs.push({ id: 'book', label: 'Books', icon: <BookOpen size={12} /> });
+    }
+    return tabs;
+  }, [availableStores]);
+
+  useEffect(() => {
+    if (activeTab !== 'home' && !storeNavTabs.some((t) => t.id === activeTab)) {
+      setActiveTab('home');
+    }
+  }, [activeTab, storeNavTabs]);
 
   const loadStoreHome = async (genre: string) => {
     setLoading(true);
@@ -91,7 +169,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
     }
   };
 
-  const performCategorySearch = async (cat: 'album' | 'movie' | 'series', q: string) => {
+  const performCategorySearch = async (cat: StoreMediaType, q: string) => {
     setLoading(true);
     try {
       const results = await invokeRpc<StoreCatalogItem[]>('store:search', cat, q);
@@ -131,14 +209,31 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
     }
   }, [activeTab, selectedGenre, chartSource]);
 
+  const getDefaultSearchCategory = (): StoreMediaType | null => {
+    if (availableStores.music) return 'album';
+    if (availableStores.movies) return 'movie';
+    if (availableStores.series) return 'series';
+    if (availableStores.audiobooks) return 'audiobook';
+    if (availableStores.books) return 'book';
+    return null;
+  };
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!query.trim()) {
       setActiveTab('home');
       return;
     }
-    const targetCat = activeTab === 'home' || activeTab === 'charts' ? 'album' : activeTab;
-    if (activeTab === 'home' || activeTab === 'charts') setActiveTab('album');
+    const targetCat: StoreMediaType | null =
+      activeTab === 'home' || activeTab === 'charts' ? getDefaultSearchCategory() : activeTab;
+    if (!targetCat) {
+      setFeedback({
+        ok: false,
+        message: 'No store services are currently enabled on this server.',
+      });
+      return;
+    }
+    if (activeTab === 'home' || activeTab === 'charts') setActiveTab(targetCat);
     void performCategorySearch(targetCat, query);
   };
 
@@ -169,7 +264,17 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
     if (approvalRequired) return 'Request (Needs Approval)';
     if (item.mediaType === 'album') return 'Get Album';
     if (item.mediaType === 'movie') return 'Get Movie';
-    return 'Get Series';
+    if (item.mediaType === 'series') return 'Get Series';
+    if (item.mediaType === 'audiobook') return 'Get Audiobook';
+    return 'Get Book';
+  };
+
+  const renderFallbackIcon = (mediaType: StoreMediaType) => {
+    if (mediaType === 'movie') return <Film size={38} color="#94a3b8" />;
+    if (mediaType === 'series') return <Tv size={38} color="#94a3b8" />;
+    if (mediaType === 'audiobook') return <Headphones size={38} color="#94a3b8" />;
+    if (mediaType === 'book') return <BookOpen size={38} color="#94a3b8" />;
+    return <Disc size={38} color="#94a3b8" />;
   };
 
   const renderStoreCard = (item: StoreCatalogItem) => {
@@ -199,7 +304,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
           <div
             style={{
               width: '100%',
-              height: item.mediaType === 'album' ? 148 : 196,
+              height:
+                item.mediaType === 'album' || item.mediaType === 'audiobook' ? 148 : 196,
               background: 'linear-gradient(135deg, #1e293b 0%, #334155 100%)',
               borderRadius: 4,
               marginBottom: 8,
@@ -220,7 +326,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 }}
               />
             ) : (
-              <Disc size={38} color="#94a3b8" />
+              renderFallbackIcon(item.mediaType)
             )}
             {item.reasonBadge && (
               <span
@@ -306,14 +412,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
             <span style={{ fontSize: 15, fontWeight: 700, letterSpacing: 0.2 }}>rTunes Store</span>
           </div>
 
-          <div style={{ display: 'flex', gap: 5 }}>
-            {[
-              { id: 'home' as const, label: 'Featured', icon: <Home size={12} /> },
-              { id: 'charts' as const, label: 'Top Charts', icon: <Flame size={12} /> },
-              { id: 'album' as const, label: 'Music', icon: <Disc size={12} /> },
-              { id: 'movie' as const, label: 'Movies', icon: <Film size={12} /> },
-              { id: 'series' as const, label: 'TV Shows', icon: <Tv size={12} /> },
-            ].map((tab) => (
+          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+            {storeNavTabs.map((tab) => (
               <button
                 key={tab.id}
                 className={`aqua-btn ${activeTab === tab.id ? 'primary' : ''}`}
@@ -322,47 +422,53 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 {tab.icon} {tab.label}
               </button>
             ))}
-            <button
-              className="aqua-btn"
-              onClick={() => setShowSetupWizard((s) => !s)}
-              title="Configure Lidarr, Radarr, and Sonarr Store connections"
-            >
-              Setup Services
-            </button>
+            {showLocalSetupControls && (
+              <button
+                className="aqua-btn"
+                onClick={() => setShowSetupWizard((s) => !s)}
+                title="Configure Lidarr, Radarr, Sonarr, Audiobookshelf, and Chaptarr connections"
+              >
+                Setup Services
+              </button>
+            )}
           </div>
         </div>
 
         {/* Genre Selector & Store Search */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <select
-            className="aqua-input"
-            style={{ height: 24, padding: '1px 8px', fontSize: 11 }}
-            value={selectedGenre}
-            onChange={(e) => {
-              setSelectedGenre(e.target.value);
-              setActiveTab('home');
-            }}
-          >
-            {STORE_GENRES.map((g) => (
-              <option key={g} value={g}>
-                {g}
-              </option>
-            ))}
-          </select>
+          {availableStores.music && (
+            <select
+              className="aqua-input"
+              style={{ height: 24, padding: '1px 8px', fontSize: 11 }}
+              value={selectedGenre}
+              onChange={(e) => {
+                setSelectedGenre(e.target.value);
+                setActiveTab('home');
+              }}
+            >
+              {STORE_GENRES.map((g) => (
+                <option key={g} value={g}>
+                  {g}
+                </option>
+              ))}
+            </select>
+          )}
 
-          <form onSubmit={handleSearchSubmit} style={{ display: 'flex', gap: 6 }}>
-            <div className="aqua-pill-search" style={{ width: 210 }}>
-              <Search size={12} color="#64748b" />
-              <input
-                placeholder="Search Store..."
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <button type="submit" className="aqua-btn primary">
-              Search
-            </button>
-          </form>
+          {hasAnyAvailableStore && (
+            <form onSubmit={handleSearchSubmit} style={{ display: 'flex', gap: 6 }}>
+              <div className="aqua-pill-search" style={{ width: 210 }}>
+                <Search size={12} color="#64748b" />
+                <input
+                  placeholder="Search Store..."
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+              <button type="submit" className="aqua-btn primary">
+                Search
+              </button>
+            </form>
+          )}
         </div>
       </div>
 
@@ -393,8 +499,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
         </div>
       )}
 
-      {/* Main Storefront Content */}
-      {(!hasAnyArrConfigured || showSetupWizard) && (
+      {/* Local Media Services Setup Wizard (hidden in remote client mode and when Manage API Keys is denied) */}
+      {showLocalSetupControls && (!hasAnyAvailableStore || showSetupWizard) && (
         <div
           style={{
             margin: '16px 22px 0 22px',
@@ -411,17 +517,24 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 Welcome to the rTunes Store — Media Services Setup Wizard
               </h3>
               <p style={{ margin: '4px 0 0 0', fontSize: 11.5, color: '#475569' }}>
-                Connect your Lidarr (Music), Radarr (Movies), or Sonarr (TV Shows) servers below to enable one-click downloads straight into your homelab library.
+                Connect Lidarr (Music), Radarr (Movies), Sonarr (TV Shows), Audiobookshelf (Audiobooks), or Chaptarr (Books) below. Only configured services will appear in the Store.
               </p>
             </div>
-            {hasAnyArrConfigured && (
+            {hasAnyAvailableStore && (
               <button className="aqua-btn" onClick={() => setShowSetupWizard(false)}>
                 <X size={12} /> Close Wizard
               </button>
             )}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12, marginBottom: 12 }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: 12,
+              marginBottom: 12,
+            }}
+          >
             {[
               {
                 id: 'lidarr' as const,
@@ -430,6 +543,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 setUrl: setWizLidarrUrl,
                 key: wizLidarrKey,
                 setKey: setWizLidarrKey,
+                keyLabel: 'API Key:',
                 placeholder: 'http://192.168.1.x:8686',
               },
               {
@@ -439,6 +553,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 setUrl: setWizRadarrUrl,
                 key: wizRadarrKey,
                 setKey: setWizRadarrKey,
+                keyLabel: 'API Key:',
                 placeholder: 'http://192.168.1.x:7878',
               },
               {
@@ -448,7 +563,28 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 setUrl: setWizSonarrUrl,
                 key: wizSonarrKey,
                 setKey: setWizSonarrKey,
+                keyLabel: 'API Key:',
                 placeholder: 'http://192.168.1.x:8989',
+              },
+              {
+                id: 'audiobookshelf' as const,
+                title: 'Audiobookshelf (Audiobooks)',
+                url: wizAbsUrl,
+                setUrl: setWizAbsUrl,
+                key: wizAbsToken,
+                setKey: setWizAbsToken,
+                keyLabel: 'API Token:',
+                placeholder: 'http://192.168.1.x:13378',
+              },
+              {
+                id: 'chaptarr' as const,
+                title: 'Chaptarr (Books)',
+                url: wizChaptarrUrl,
+                setUrl: setWizChaptarrUrl,
+                key: wizChaptarrKey,
+                setKey: setWizChaptarrKey,
+                keyLabel: 'API Key:',
+                placeholder: 'http://192.168.1.x:8787',
               },
             ].map((srv) => {
               const testRes = wizTestResults[srv.id];
@@ -475,6 +611,10 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                           radarrApiKey: wizRadarrKey,
                           sonarrUrl: wizSonarrUrl,
                           sonarrApiKey: wizSonarrKey,
+                          audiobookshelfUrl: wizAbsUrl,
+                          audiobookshelfToken: wizAbsToken,
+                          chaptarrUrl: wizChaptarrUrl,
+                          chaptarrApiKey: wizChaptarrKey,
                         });
                         setWizTestResults((prev) => ({ ...prev, [srv.id]: res }));
                       }}
@@ -493,13 +633,13 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                     onChange={(e) => srv.setUrl(e.target.value)}
                   />
                   <label style={{ display: 'block', fontSize: 10.5, fontWeight: 600, marginBottom: 2 }}>
-                    API Key:
+                    {srv.keyLabel}
                   </label>
                   <input
                     type="password"
                     className="aqua-input"
                     style={{ width: '100%' }}
-                    placeholder="Paste API Key"
+                    placeholder={srv.keyLabel === 'API Token:' ? 'Paste API Token' : 'Paste API Key'}
                     value={srv.key}
                     onChange={(e) => srv.setKey(e.target.value)}
                   />
@@ -535,10 +675,15 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                     radarrApiKey: wizRadarrKey,
                     sonarrUrl: wizSonarrUrl,
                     sonarrApiKey: wizSonarrKey,
+                    audiobookshelfUrl: wizAbsUrl,
+                    audiobookshelfToken: wizAbsToken,
+                    chaptarrUrl: wizChaptarrUrl,
+                    chaptarrApiKey: wizChaptarrKey,
                   });
                   onSettingsUpdated(updated);
                   setShowSetupWizard(false);
                   setFeedback({ ok: true, message: 'rTunes Store services configured and saved!' });
+                  void loadStoreHome(selectedGenre);
                 } finally {
                   setWizSaving(false);
                 }
@@ -558,219 +703,316 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
             Loading Storefront...
           </div>
         ) : activeTab === 'home' && homeData ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-            {/* Spotlight Hero Row */}
-            {homeData.featuredBanners.length > 0 && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 14 }}>
-                {homeData.featuredBanners.map((hero) => (
+          !hasAnyAvailableStore ? (
+            <div
+              className="epod-capacity-card"
+              style={{
+                maxWidth: 620,
+                margin: '32px auto',
+                padding: 24,
+                textAlign: 'center',
+              }}
+            >
+              <ShoppingBag size={28} color="#475569" style={{ marginBottom: 8 }} />
+              <h3 style={{ margin: '0 0 6px 0', fontSize: 15, color: '#0f172a' }}>
+                No Store Services Configured
+              </h3>
+              <p style={{ margin: 0, fontSize: 12, color: '#475569', lineHeight: 1.5 }}>
+                {isRemoteClient
+                  ? 'The connected rTunes Server does not have any Store services (Lidarr, Radarr, Sonarr, Audiobookshelf, or Chaptarr) enabled for your role yet.'
+                  : 'No Store services are currently configured.'}
+                {canManageApiKeys
+                  ? ' Open Preferences → Store & API Keys to connect one or more services.'
+                  : ' Ask a server administrator to enable Store integrations.'}
+              </p>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+              {/* Spotlight Hero Row */}
+              {homeData.featuredBanners.length > 0 && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
+                  {homeData.featuredBanners.map((hero) => (
+                    <div
+                      key={`hero-${hero.id}`}
+                      onClick={() => setSelectedItem(hero)}
+                      style={{
+                        background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)',
+                        color: '#ffffff',
+                        borderRadius: 8,
+                        padding: 14,
+                        display: 'flex',
+                        gap: 14,
+                        alignItems: 'center',
+                        boxShadow: '0 6px 16px rgba(0,0,0,0.2)',
+                        border: '1px solid #334155',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {hero.posterUrl && (
+                        <img
+                          src={hero.posterUrl}
+                          alt={hero.title}
+                          style={{
+                            width: 86,
+                            height: 86,
+                            objectFit: 'cover',
+                            borderRadius: 5,
+                            boxShadow: '0 4px 10px rgba(0,0,0,0.5)',
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            textTransform: 'uppercase',
+                            color: '#60a5fa',
+                            letterSpacing: 0.5,
+                            marginBottom: 3,
+                          }}
+                        >
+                          {hero.reasonBadge || 'Featured Spotlight'}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 700,
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {hero.title}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: '#cbd5e1',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            marginBottom: 8,
+                          }}
+                        >
+                          {hero.subtitle}
+                        </div>
+                        <button
+                          className="aqua-btn primary"
+                          onClick={(e) => void handleRequestItem(hero, e)}
+                        >
+                          <DownloadCloud size={11} /> {getButtonLabel(hero)}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Personalized Recommendations Shelf */}
+              {availableStores.music && homeData.recommendedForYou.length > 0 && (
+                <section>
                   <div
-                    key={`hero-${hero.id}`}
-                    onClick={() => setSelectedItem(hero)}
                     style={{
-                      background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)',
-                      color: '#ffffff',
-                      borderRadius: 8,
-                      padding: 14,
                       display: 'flex',
-                      gap: 14,
-                      alignItems: 'center',
-                      boxShadow: '0 6px 16px rgba(0,0,0,0.2)',
-                      border: '1px solid #334155',
-                      cursor: 'pointer',
+                      alignItems: 'baseline',
+                      justifyContent: 'space-between',
+                      borderBottom: '1px solid #cbd5e1',
+                      paddingBottom: 6,
+                      marginBottom: 12,
                     }}
                   >
-                    {hero.posterUrl && (
-                      <img
-                        src={hero.posterUrl}
-                        alt={hero.title}
-                        style={{
-                          width: 86,
-                          height: 86,
-                          objectFit: 'cover',
-                          borderRadius: 5,
-                          boxShadow: '0 4px 10px rgba(0,0,0,0.5)',
-                          flexShrink: 0,
-                        }}
-                      />
-                    )}
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 700,
-                          textTransform: 'uppercase',
-                          color: '#60a5fa',
-                          letterSpacing: 0.5,
-                          marginBottom: 3,
-                        }}
-                      >
-                        {hero.reasonBadge || 'Featured Spotlight'}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 700,
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                        }}
-                      >
-                        {hero.title}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          color: '#cbd5e1',
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          marginBottom: 8,
-                        }}
-                      >
-                        {hero.subtitle}
-                      </div>
-                      <button
-                        className="aqua-btn primary"
-                        onClick={(e) => void handleRequestItem(hero, e)}
-                      >
-                        <DownloadCloud size={11} /> {getButtonLabel(hero)}
-                      </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Sparkles size={16} color="#7c3aed" />
+                      <strong style={{ fontSize: 14 }}>Recommended For You</strong>
+                      {homeData.recommendationBasis.length > 0 && (
+                        <span style={{ fontSize: 11, color: '#64748b' }}>
+                          Inspired by {homeData.recommendationBasis.slice(0, 3).join(', ')}
+                        </span>
+                      )}
                     </div>
                   </div>
-                ))}
-              </div>
-            )}
-
-            {/* Personalized Recommendations Shelf */}
-            {homeData.recommendedForYou.length > 0 && (
-              <section>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'baseline',
-                    justifyContent: 'space-between',
-                    borderBottom: '1px solid #cbd5e1',
-                    paddingBottom: 6,
-                    marginBottom: 12,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <Sparkles size={16} color="#7c3aed" />
-                    <strong style={{ fontSize: 14 }}>Recommended For You</strong>
-                    {homeData.recommendationBasis.length > 0 && (
-                      <span style={{ fontSize: 11, color: '#64748b' }}>
-                        Inspired by {homeData.recommendationBasis.slice(0, 3).join(', ')}
-                      </span>
-                    )}
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                      gap: 14,
+                    }}
+                  >
+                    {homeData.recommendedForYou.slice(0, 6).map(renderStoreCard)}
                   </div>
-                </div>
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
-                    gap: 14,
-                  }}
-                >
-                  {homeData.recommendedForYou.slice(0, 6).map(renderStoreCard)}
-                </div>
-              </section>
-            )}
+                </section>
+              )}
 
-            {/* What's Hot: Top Albums */}
-            <section>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  borderBottom: '1px solid #cbd5e1',
-                  paddingBottom: 6,
-                  marginBottom: 12,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                  <Flame size={16} color="#ea580c" />
-                  <strong style={{ fontSize: 14 }}>
-                    New & Noteworthy Albums {selectedGenre !== 'All Genres' ? `(${selectedGenre})` : ''}
-                  </strong>
-                </div>
-                <button className="aqua-btn" onClick={() => setActiveTab('album')}>
-                  See All Albums →
-                </button>
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
-                  gap: 14,
-                }}
-              >
-                {homeData.topAlbums.slice(0, 12).map(renderStoreCard)}
-              </div>
-            </section>
+              {/* What's Hot: Top Albums */}
+              {availableStores.music && homeData.topAlbums.length > 0 && (
+                <section>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      borderBottom: '1px solid #cbd5e1',
+                      paddingBottom: 6,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Flame size={16} color="#ea580c" />
+                      <strong style={{ fontSize: 14 }}>
+                        New &amp; Noteworthy Albums {selectedGenre !== 'All Genres' ? `(${selectedGenre})` : ''}
+                      </strong>
+                    </div>
+                    <button className="aqua-btn" onClick={() => setActiveTab('album')}>
+                      See All Albums →
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                      gap: 14,
+                    }}
+                  >
+                    {homeData.topAlbums.slice(0, 12).map(renderStoreCard)}
+                  </div>
+                </section>
+              )}
 
-            {/* Popular Movies */}
-            <section>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  borderBottom: '1px solid #cbd5e1',
-                  paddingBottom: 6,
-                  marginBottom: 12,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                  <Film size={16} color="#2563eb" />
-                  <strong style={{ fontSize: 14 }}>Top Movies</strong>
-                </div>
-                <button className="aqua-btn" onClick={() => setActiveTab('movie')}>
-                  See All Movies →
-                </button>
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
-                  gap: 14,
-                }}
-              >
-                {homeData.topMovies.slice(0, 6).map(renderStoreCard)}
-              </div>
-            </section>
+              {/* Popular Movies */}
+              {availableStores.movies && homeData.topMovies.length > 0 && (
+                <section>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      borderBottom: '1px solid #cbd5e1',
+                      paddingBottom: 6,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Film size={16} color="#2563eb" />
+                      <strong style={{ fontSize: 14 }}>Top Movies</strong>
+                    </div>
+                    <button className="aqua-btn" onClick={() => setActiveTab('movie')}>
+                      See All Movies →
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                      gap: 14,
+                    }}
+                  >
+                    {homeData.topMovies.slice(0, 6).map(renderStoreCard)}
+                  </div>
+                </section>
+              )}
 
-            {/* Popular TV Series */}
-            <section>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  borderBottom: '1px solid #cbd5e1',
-                  paddingBottom: 6,
-                  marginBottom: 12,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                  <Star size={16} color="#0d9488" />
-                  <strong style={{ fontSize: 14 }}>Popular TV Shows</strong>
-                </div>
-                <button className="aqua-btn" onClick={() => setActiveTab('series')}>
-                  See All TV Shows →
-                </button>
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
-                  gap: 14,
-                }}
-              >
-                {homeData.topSeries.slice(0, 6).map(renderStoreCard)}
-              </div>
-            </section>
-          </div>
+              {/* Popular TV Series */}
+              {availableStores.series && homeData.topSeries.length > 0 && (
+                <section>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      borderBottom: '1px solid #cbd5e1',
+                      paddingBottom: 6,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Star size={16} color="#0d9488" />
+                      <strong style={{ fontSize: 14 }}>Popular TV Shows</strong>
+                    </div>
+                    <button className="aqua-btn" onClick={() => setActiveTab('series')}>
+                      See All TV Shows →
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                      gap: 14,
+                    }}
+                  >
+                    {homeData.topSeries.slice(0, 6).map(renderStoreCard)}
+                  </div>
+                </section>
+              )}
+
+              {/* Featured Audiobooks (Audiobookshelf) */}
+              {availableStores.audiobooks && (homeData.topAudiobooks || []).length > 0 && (
+                <section>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      borderBottom: '1px solid #cbd5e1',
+                      paddingBottom: 6,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Headphones size={16} color="#7c3aed" />
+                      <strong style={{ fontSize: 14 }}>Featured Audiobooks (Audiobookshelf)</strong>
+                    </div>
+                    <button className="aqua-btn" onClick={() => setActiveTab('audiobook')}>
+                      See All Audiobooks →
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                      gap: 14,
+                    }}
+                  >
+                    {(homeData.topAudiobooks || []).slice(0, 6).map(renderStoreCard)}
+                  </div>
+                </section>
+              )}
+
+              {/* Trending Books (Chaptarr) */}
+              {availableStores.books && (homeData.topBooks || []).length > 0 && (
+                <section>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      borderBottom: '1px solid #cbd5e1',
+                      paddingBottom: 6,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <BookOpen size={16} color="#b45309" />
+                      <strong style={{ fontSize: 14 }}>Trending Books (Chaptarr)</strong>
+                    </div>
+                    <button className="aqua-btn" onClick={() => setActiveTab('book')}>
+                      See All Books →
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                      gap: 14,
+                    }}
+                  >
+                    {(homeData.topBooks || []).slice(0, 6).map(renderStoreCard)}
+                  </div>
+                </section>
+              )}
+            </div>
+          )
         ) : activeTab === 'charts' ? (
           <div>
             <div
@@ -886,7 +1128,11 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   ? 'Top Albums'
                   : activeTab === 'movie'
                   ? 'Top Movies'
-                  : 'Popular TV Shows'}
+                  : activeTab === 'series'
+                  ? 'Popular TV Shows'
+                  : activeTab === 'audiobook'
+                  ? 'Featured Audiobooks'
+                  : 'Trending Books'}
               </strong>
               <button className="aqua-btn" onClick={() => setActiveTab('home')}>
                 ← Back to Store Home
@@ -1032,11 +1278,23 @@ export const DownloadsQueueView: React.FC<{
                             ? '#dcfce7'
                             : item.service === 'radarr'
                             ? '#fef3c7'
+                            : item.service === 'chaptarr'
+                            ? '#ffedd5'
+                            : item.service === 'audiobookshelf'
+                            ? '#f3e8ff'
                             : '#dbeafe',
                         color: '#1e293b',
                       }}
                     >
-                      {item.service === 'lidarr' ? 'Music' : item.service === 'radarr' ? 'Movie' : 'TV'}
+                      {item.service === 'lidarr'
+                        ? 'Music'
+                        : item.service === 'radarr'
+                        ? 'Movie'
+                        : item.service === 'chaptarr'
+                        ? 'Book'
+                        : item.service === 'audiobookshelf'
+                        ? 'Audiobook'
+                        : 'TV'}
                     </span>
                   </td>
                   <td style={{ fontWeight: 600 }}>{item.title}</td>

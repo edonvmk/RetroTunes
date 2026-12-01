@@ -734,11 +734,12 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                         key={star}
                         onClick={(e) => {
                           e.stopPropagation();
-                          const nextVal = track.local_star_rating === star ? 0 : star;
+                          const curRating = track.local_star_rating ?? 0;
+                          const nextVal = curRating === star ? 0 : star;
                           onRateTrack(track.id, nextVal);
                         }}
                       >
-                        {star <= track.local_star_rating ? '★' : <span className="star-dot">•</span>}
+                        {star <= (track.local_star_rating ?? 0) ? '★' : <span className="star-dot">•</span>}
                       </span>
                     ))}
                   </div>
@@ -805,7 +806,8 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                 </td>
               );
             }
-            case 'rel_score':
+            case 'rel_score': {
+              const relScore = track.artist_relative_popularity_score ?? 0;
               return (
                 <td key={col.id}>
                   <span
@@ -816,21 +818,22 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                       padding: '1px 5px',
                       borderRadius: 4,
                       background:
-                        track.artist_relative_popularity_score >= 65
+                        relScore >= 65
                           ? isCurrent
                             ? 'rgba(255,255,255,0.25)'
                             : '#dcfce7'
                           : 'transparent',
                       color:
-                        track.artist_relative_popularity_score >= 65 && !isCurrent
+                        relScore >= 65 && !isCurrent
                           ? '#166534'
                           : 'inherit',
                     }}
                   >
-                    {track.artist_relative_popularity_score.toFixed(1)}
+                    {relScore.toFixed(1)}
                   </span>
                 </td>
               );
+            }
             case 'rarity_mult':
               return (
                 <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
@@ -846,7 +849,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
             case 'play_count':
               return (
                 <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                  {track.play_count}
+                  {track.play_count ?? 0}
                 </td>
               );
             case 'format':

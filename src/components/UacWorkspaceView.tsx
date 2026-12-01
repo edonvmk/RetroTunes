@@ -50,6 +50,7 @@ interface UacWorkspaceViewProps {
   users: UserRecord[];
   approvals: PendingApprovalsPayload;
   callerMe: CallerMeResponse;
+  isRemoteSession?: boolean;
   searchQuery?: string;
   onSelectView: (next: UacViewSelection) => void;
   onRefreshData: () => Promise<void>;
@@ -211,7 +212,7 @@ const PERMISSION_FIELDS: PermissionFieldDef[] = [
     key: 'storeRequest',
     category: 'ingest_store',
     label: 'rTunes Store (*arr)',
-    description: 'Browse Top Charts and request via Lidarr/Radarr/Sonarr',
+    description: 'Browse Top Charts and request via Lidarr/Radarr/Sonarr/Audiobookshelf/Chaptarr',
     kind: 'levels',
     options: [
       { value: 0, label: 'Hidden' },
@@ -233,12 +234,13 @@ const PERMISSION_FIELDS: PermissionFieldDef[] = [
   },
 
   { key: 'approveUploads', category: 'approvals', label: 'Approve Media Uploads', description: 'Inspect, commit, or reject staged Smart Uploads', kind: 'levels', options: SWITCH_OPTIONS },
-  { key: 'approveStore', category: 'approvals', label: 'Approve Store Requests', description: 'Approve or reject queued Lidarr/Radarr/Sonarr requests', kind: 'levels', options: SWITCH_OPTIONS },
+  { key: 'approveStore', category: 'approvals', label: 'Approve Store Requests', description: 'Approve or reject queued Lidarr/Radarr/Sonarr/Chaptarr/Audiobookshelf requests', kind: 'levels', options: SWITCH_OPTIONS },
 
   { key: 'rescanLibrary', category: 'admin', label: 'Rescan Media Library', description: 'Trigger incremental background indexer scans', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'rebuildDb', category: 'admin', label: 'Rebuild Database', description: 'Reconstruct FTS5 & domain library indexes', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'manageApiKeys', category: 'admin', label: 'Manage API Keys & *arr', description: 'View/edit Store & Third-Party API keys tab', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'viewServerLogs', category: 'admin', label: 'View Server Diagnostics', description: 'Open Diagnostics logs viewer and JSON export', kind: 'levels', options: SWITCH_OPTIONS },
+  { key: 'viewRemoteRbac', category: 'admin', label: 'View RBAC in Remote Sessions', description: 'View Access Control roles & users when connected remotely (default: Label only)', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'manageUac', category: 'admin', label: 'Manage Users & Roles', description: 'Full Access Control admin (Users, Roles, Auth Gate)', kind: 'levels', options: SWITCH_OPTIONS },
 ];
 
@@ -338,13 +340,17 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
   users,
   approvals,
   callerMe,
+  isRemoteSession = false,
   searchQuery = '',
   onSelectView,
   onRefreshData,
   onOpenContextMenu,
   externalTrigger,
 }) => {
-  const canManageUac = callerMe.isSuperAdmin || callerMe.permissions.manageUac >= 1;
+  const canManageUac =
+    callerMe.isSuperAdmin ||
+    (callerMe.permissions.manageUac >= 1 &&
+      (!isRemoteSession || callerMe.permissions.viewRemoteRbac >= 1));
   const canApproveUploads = callerMe.isSuperAdmin || callerMe.permissions.approveUploads >= 1;
   const canApproveStore = callerMe.isSuperAdmin || callerMe.permissions.approveStore >= 1;
 
@@ -384,7 +390,7 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
     name: '',
     description: '',
     color: '#5a8dee',
-    basePreset: 'roadie' as 'roadie' | 'band',
+    basePreset: 'roadie' as 'roadie' | 'band' | 'manager',
   });
 
   const [resetCodeModal, setResetCodeModal] = useState<{
@@ -1999,12 +2005,13 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
                   <select
                     value={newRoleForm.basePreset}
                     onChange={(e) =>
-                      setNewRoleForm((f) => ({ ...f, basePreset: e.target.value as 'roadie' | 'band' }))
+                      setNewRoleForm((f) => ({ ...f, basePreset: e.target.value as 'roadie' | 'band' | 'manager' }))
                     }
                     style={{ width: '100%', padding: '4px 6px', marginTop: 2 }}
                   >
-                    <option value="roadie">Roadie (Minimal)</option>
-                    <option value="band">Band (Standard Contributor)</option>
+                    <option value="roadie">Roadie (Read-Only Listener)</option>
+                    <option value="band">Band (Requester & Contributor)</option>
+                    <option value="manager">Manager (Curator & Moderator)</option>
                   </select>
                 </label>
                 <label style={{ fontSize: 11.5 }}>

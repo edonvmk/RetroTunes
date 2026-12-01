@@ -586,8 +586,9 @@ export function startUnifiedHttpServer(
       }
 
       if (caller) {
+        const scopedCaller: CallerContext = { ...caller, isRemoteSession: true };
         let handledAsyncStream = false;
-        await runWithCallerContext(caller, async () => {
+        await runWithCallerContext(scopedCaller, async () => {
           if (req.method === 'GET' && reqPath === '/api/sync/delta') {
             if (!isServerRole) {
               res.writeHead(404, { 'Content-Type': 'application/json' });

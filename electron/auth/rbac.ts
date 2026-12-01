@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { getUsersDb } from '../db';
+import { getCoreDb, getUsersDb } from '../db';
 import { logger } from '../logger';
 import { getSettings } from '../settings';
 import { encryptSecret, decryptSecret, isEncryptedSecret } from './secretVault';
@@ -8,6 +8,7 @@ import {
   CallerContext,
   ForbiddenError,
   LABEL_PERMISSIONS,
+  MANAGER_PERMISSIONS,
   ROADIE_PERMISSIONS,
   RolePermissions,
   UnauthorizedError,
@@ -63,6 +64,7 @@ const ZERO_PERMISSIONS: RolePermissions = {
   rebuildDb: 0,
   manageApiKeys: 0,
   viewServerLogs: 0,
+  viewRemoteRbac: 0,
   manageUac: 0,
 };
 
@@ -164,17 +166,24 @@ export function ensureRbacSeeded(): void {
   db.transaction(() => {
     upsert.run(
       'Roadie',
-      'Standard listener with stream/playback access and capped local cache.',
+      'Read-only listener with library streaming, personal playlists, and capped local cache (no store requests or uploads).',
       '#64748b',
       0,
       JSON.stringify(ROADIE_PERMISSIONS)
     );
     upsert.run(
       'Band',
-      'Trusted household/band contributor with metadata editing, unlimited cache, and approval-staged uploads/requests.',
+      'Trusted household/band member with library streaming, unlimited cache, and approval-staged store requests & uploads (no admin controls).',
       '#2563eb',
       0,
       JSON.stringify(BAND_PERMISSIONS)
+    );
+    upsert.run(
+      'Manager',
+      'Library curator & moderator with metadata editing, direct requests/uploads, approval queue control, and library rescans (no API key or UAC admin).',
+      '#7c3aed',
+      0,
+      JSON.stringify(MANAGER_PERMISSIONS)
     );
     upsert.run(
       'Label',
@@ -194,6 +203,45 @@ export function ensureRbacSeeded(): void {
       }
     }
   })();
+
+  // One-time idempotent migration so upgraded servers adopt the rebalanced 4-tier defaults
+  // (Label -> Manager -> Band -> Roadie) without overwriting future admin customizations.
+  try {
+    const coreDb = getCoreDb();
+    const migrated = coreDb
+      .prepare("SELECT value FROM settings WHERE key = 'rbac_manager_tier_migrated_v1'")
+      .get() as { value?: string } | undefined;
+    if (migrated?.value !== '1') {
+      const updateSystemRole = db.prepare(
+        'UPDATE roles SET description = ?, permissions_json = ? WHERE name = ? AND is_system = 1'
+      );
+      db.transaction(() => {
+        updateSystemRole.run(
+          'Read-only listener with library streaming, personal playlists, and capped local cache (no store requests or uploads).',
+          JSON.stringify(ROADIE_PERMISSIONS),
+          'Roadie'
+        );
+        updateSystemRole.run(
+          'Trusted household/band member with library streaming, unlimited cache, and approval-staged store requests & uploads (no admin controls).',
+          JSON.stringify(BAND_PERMISSIONS),
+          'Band'
+        );
+        updateSystemRole.run(
+          'Library curator & moderator with metadata editing, direct requests/uploads, approval queue control, and library rescans (no API key or UAC admin).',
+          JSON.stringify(MANAGER_PERMISSIONS),
+          'Manager'
+        );
+      })();
+      coreDb
+        .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('rbac_manager_tier_migrated_v1', '1')")
+        .run();
+      logger.info('SYSTEM', 'Migrated built-in RBAC roles to 4-tier defaults (Label -> Manager -> Band -> Roadie).');
+    }
+  } catch (err) {
+    logger.warn('SYSTEM', 'Skipped one-time RBAC tier migration check', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 export function getUserCount(): number {
@@ -297,7 +345,20 @@ function isUserSuperAdmin(userId: number): boolean {
 export function listRoles(): RoleRecord[] {
   ensureRbacSeeded();
   const rows = getUsersDb()
-    .prepare('SELECT * FROM roles ORDER BY is_super_admin DESC, is_system DESC, id ASC')
+    .prepare(
+      `SELECT * FROM roles
+       ORDER BY
+         is_super_admin DESC,
+         is_system DESC,
+         CASE LOWER(name)
+           WHEN 'label' THEN 1
+           WHEN 'manager' THEN 2
+           WHEN 'band' THEN 3
+           WHEN 'roadie' THEN 4
+           ELSE 50
+         END ASC,
+         id ASC`
+    )
     .all();
   return rows.map(mapRoleRow);
 }
@@ -372,7 +433,7 @@ export function deleteRole(roleId: number): { ok: boolean } {
   const existingRow = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId) as any;
   if (!existingRow) throw new Error(`Role #${roleId} not found.`);
   if (existingRow.is_system) {
-    throw new ForbiddenError('Built-in system roles (Roadie, Band, Label) cannot be deleted.');
+    throw new ForbiddenError('Built-in system roles (Roadie, Band, Manager, Label) cannot be deleted.');
   }
   db.prepare('DELETE FROM roles WHERE id = ?').run(roleId);
   return { ok: true };

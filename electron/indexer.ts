@@ -57,7 +57,7 @@ const COVER_FILENAMES = new Set([
 
 export interface IndexProgress {
   running: boolean;
-  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'done' | 'error';
+  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'remote_sync' | 'idle' | 'done' | 'error';
   processed: number;
   total: number;
   currentFile: string;

@@ -51,6 +51,7 @@ interface LcdPlaybackHeaderProps {
   onLcdArtistClick: (artist: string) => void;
   onOpenLyrics: () => void;
   onOpenPreferences: () => void;
+  bootStatus?: string | null;
 }
 
 /**
@@ -90,6 +91,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
     onLcdArtistClick,
     onOpenLyrics,
     onOpenPreferences,
+    bootStatus,
   }) => {
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(currentTrack?.duration || 0);
@@ -283,7 +285,9 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
               <div className="lcd-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span>
                   {indexProgress.running
-                    ? indexProgress.phase === 'artists'
+                    ? indexProgress.phase === 'remote_sync'
+                      ? 'DB Sync — Syncing with Remote Server...'
+                      : indexProgress.phase === 'artists'
                       ? 'DB Sync — Step 1/3: Scanning Artists...'
                       : indexProgress.phase === 'albums'
                       ? 'DB Sync — Step 2/3: Building Album Directory...'
@@ -310,7 +314,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
               </div>
               <div className="lcd-subtitle">
                 {indexProgress.running
-                  ? indexProgress.currentFile
+                  ? indexProgress.currentFile || 'Syncing...'
                   : indexProgress.currentFile || 'Library SQLite + FTS5 index verified & up to date'}
               </div>
               <div className="lcd-scrubber-track" style={{ width: '90%' }}>
@@ -319,8 +323,13 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                   style={{
                     width: `${
                       indexProgress.running
-                        ? indexProgress.total > 0
-                          ? Math.min(100, Math.round((indexProgress.processed / Math.max(1, indexProgress.total)) * 100))
+                        ? (indexProgress.total ?? 0) > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                ((indexProgress.processed ?? 0) / Math.max(1, indexProgress.total ?? 1)) * 100
+                              )
+                            )
                           : 50
                         : 100
                     }%`,
@@ -474,7 +483,11 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                 RetroTunes
               </div>
               <div className="lcd-subtitle" style={{ marginBottom: 0 }}>
-                {trackCount.toLocaleString()} Songs • {albumCount.toLocaleString()} Albums
+                {bootStatus
+                  ? bootStatus
+                  : indexProgress.running && indexProgress.phase === 'remote_sync'
+                  ? indexProgress.currentFile || 'Syncing remote delta...'
+                  : `${trackCount.toLocaleString()} Songs • ${albumCount.toLocaleString()} Albums`}
               </div>
             </div>
           )}

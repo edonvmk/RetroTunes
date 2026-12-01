@@ -445,6 +445,15 @@ app.whenReady().then(async () => {
   }
 
   logger.info('SYSTEM', `Booting RetroTunes (rTunes) - Client Code: ePod Suite...`, { isDev });
+  // Phase 1: UI/UX First — register handlers, build menu, and open main window immediately
+  registerAllHandlers();
+  setupApplicationMenu();
+  createMainWindow();
+
+  // Yield a macrotask so Chromium starts rendering the Aqua shell before synchronous DB init
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // Phase 3 / Core Backend: initialize SQLite + RBAC + auth + HTTP/media servers
   initDatabase();
   ensureRbacSeeded();
   const currentSettings = getSettings();
@@ -453,28 +462,31 @@ app.whenReady().then(async () => {
     logger.info('SYSTEM', `Booting RetroTunes in saved ${storedRuntime.appMode} mode (Headless Web UI)...`, {
       webUiEnabled: storedRuntime.webUiEnabled,
     });
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.close();
+      }
+    }
     await bootHeadlessServer();
     return;
   }
   initAuthentikAuth(true);
   await startMediaServer();
-  registerAllHandlers();
   startHttpFallbackAndOptionalLanServer();
-  setupApplicationMenu();
-  createMainWindow();
-  startMtpUsbPoller();
-  reconcileBackgroundWatchers(currentSettings.appMode);
-  const autoMountPromise = autoMountSharesOnStartup().catch(() => {});
-  // Resume gentle background metadata & video artwork hydration
+
+  // Phase 4: Defer background watchers, USB polling, share mounts, hydration, and transcoder checks
   setTimeout(async () => {
-    await autoMountPromise;
+    startMtpUsbPoller();
+    const initialSettings = getSettings();
+    reconcileBackgroundWatchers(initialSettings.appMode);
+    await autoMountSharesOnStartup().catch(() => {});
     const activeSettings = getSettings();
     const isRemoteClient =
       activeSettings.appMode === 'client' && activeSettings.clientSource === 'remote';
     const remoteUrl = isRemoteClient
       ? resolveEffectiveRemoteServerUrl(activeSettings.dockerServerUrl)
       : resolveEffectiveRemoteServerUrl(process.env.RTUNES_SERVER_URL);
-    if (remoteUrl) {
+    if (remoteUrl && BrowserWindow.getAllWindows().length === 0) {
       void remoteServerProvider.syncDeltaFromRemoteServer(remoteUrl).catch((err) => {
         logger.warn('SYSTEM', 'Initial remote delta sync skipped', { error: String(err) });
       });
@@ -490,12 +502,8 @@ app.whenReady().then(async () => {
         void startBackgroundMetadataTrickle();
       }
     }
-  }, 2500);
-
-  // Non-blocking startup check & auto-update for FFmpeg / HandBrakeCLI
-  setTimeout(() => {
-    void runStartupTranscoderCheck(currentSettings.appMode);
-  }, 4000);
+    void runStartupTranscoderCheck(activeSettings.appMode);
+  }, 3500);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

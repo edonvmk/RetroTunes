@@ -274,9 +274,10 @@ async function analyzeBatchWithBinary(
     });
 
     child.once('close', (code) => {
-      if (code && code !== 0 && stderr.trim()) {
-        logger.debug('INDEXER', `rtunes-sonic batch exited with code ${code}`, {
-          stderr: stderr.trim().slice(0, 300),
+      if ((code && code !== 0) || (results.size === 0 && items.length > 0)) {
+        logger.warn('INDEXER', `rtunes-sonic batch exited with code ${code ?? 'null'} (${results.size}/${items.length} results)`, {
+          binaryPath,
+          stderr: stderr.trim().slice(0, 500) || '(empty)',
         });
       }
       resolve();
@@ -334,8 +335,9 @@ export async function runBackgroundSonicAnalysis(
   const start = Date.now();
   const limit = Math.max(1, Math.min(5000, Number(options.limit) || 250));
   const batchSize = Math.max(4, Math.min(128, Number(options.batchSize) || 32));
-  let analyzed = 0;
-  let failed = 0;
+    let analyzed = 0;
+    let failed = 0;
+    const sampleErrors: { id: number; filePath: string; error: string }[] = [];
 
   try {
     const candidates = db
@@ -386,6 +388,13 @@ export async function runBackgroundSonicAnalysis(
             analyzed++;
           } else {
             failed++;
+            if (sampleErrors.length < 5) {
+              sampleErrors.push({
+                id: item.id,
+                filePath: item.filePath,
+                error: out?.error || (out ? 'invalid-payload' : 'no-output'),
+              });
+            }
           }
         }
       });
@@ -400,6 +409,13 @@ export async function runBackgroundSonicAnalysis(
     }
 
     const stats = getSonicAnalysisStats();
+    if (failed > 0 && sampleErrors.length > 0) {
+      logger.warn(
+        'INDEXER',
+        `Sonic analysis had ${failed} failures (showing first ${sampleErrors.length}).`,
+        { binaryPath, sampleErrors }
+      );
+    }
     logger.info(
       'INDEXER',
       `Sonic analysis pass complete: ${analyzed} analyzed, ${failed} skipped/failed, ${stats.pendingTracks} remaining.`,

@@ -1,6 +1,47 @@
 import { TrackRow } from '../db';
+import { cosineSimilarityUnit, normalizeVector, parseSonicFeatures } from '../sonicAnalyzer';
 import { normalizeArtistKey } from './affinityCache';
-import { ScoredCandidate } from './types';
+import { BlissDistanceMetric, BlissPathMode, ScoredCandidate } from './types';
+
+function computeTrackStepSimilarity(
+  a: TrackRow,
+  b: TrackRow,
+  metric: BlissDistanceMetric
+): number {
+  const fa = parseSonicFeatures(a.sonic_features_json);
+  const fb = parseSonicFeatures(b.sonic_features_json);
+  if (fa && fb) {
+    if (metric === 'euclidean') {
+      let sq = 0;
+      for (let i = 0; i < 8; i++) {
+        const d = (fa.v[i] ?? 0.5) - (fb.v[i] ?? 0.5);
+        sq += d * d;
+      }
+      const dist = Math.sqrt(sq / 8);
+      return Math.max(0, 1 - dist);
+    }
+    const cos = cosineSimilarityUnit(normalizeVector(fa.v), normalizeVector(fb.v));
+    const bpmProx =
+      fa.bpm > 0 && fb.bpm > 0
+        ? Math.min(fa.bpm, fb.bpm) / Math.max(fa.bpm, fb.bpm)
+        : 0.9;
+    return cos * 0.8 + bpmProx * 0.2;
+  }
+  const dnaA = (a.sonic_dna || '').trim().toUpperCase();
+  const dnaB = (b.sonic_dna || '').trim().toUpperCase();
+  if (dnaA.length === 8 && dnaB.length === 8) {
+    let diff = 0;
+    for (let i = 0; i < 8; i++) {
+      const na = parseInt(dnaA[i], 16);
+      const nb = parseInt(dnaB[i], 16);
+      if (Number.isFinite(na) && Number.isFinite(nb)) {
+        diff += Math.abs(na - nb) / 15;
+      }
+    }
+    return Math.max(0, 1 - diff / 8);
+  }
+  return 0.5;
+}
 
 function weightedSampleFromPool(pool: ScoredCandidate[], count: number): ScoredCandidate[] {
   const remaining = [...pool];
@@ -32,17 +73,25 @@ function weightedSampleFromPool(pool: ScoredCandidate[], count: number): ScoredC
 export function sequenceMix(
   seedTrack: TrackRow,
   scoredCandidates: ScoredCandidate[],
-  limit: 25 | 50,
-  options: { minArtistGap?: number; maxPerAlbum?: number } = {}
+  limitInput: number,
+  options: {
+    minArtistGap?: number;
+    maxPerAlbum?: number;
+    blissMode?: BlissPathMode;
+    blissMetric?: BlissDistanceMetric;
+  } = {}
 ): { tracks: TrackRow[]; scored: ScoredCandidate[] } {
+  const limit = Math.max(5, Math.min(500, Math.round(Number(limitInput) || 25)));
   const seedArtistKey = normalizeArtistKey(seedTrack.artist);
-  const maxOtherArtistTracks = limit === 25 ? 1 : 2;
-  const maxSeedArtistTotal = 2; // Position #1 + at most 1 more
+  const maxOtherArtistTracks = Math.max(1, Math.ceil(limit / 25));
+  const maxSeedArtistTotal = Math.max(2, Math.ceil(limit / 25) + 1);
   const maxPerAlbumOther = Math.max(1, options.maxPerAlbum ?? 1);
+  const COOLDOWN_WINDOW = Math.max(0, Math.min(25, options.minArtistGap ?? 8));
 
-  // Take top 120 scored candidates for temperature sampling, and keep the rest as overflow
-  const topPool = scoredCandidates.slice(0, 120);
-  const overflowPool = scoredCandidates.slice(120);
+  // Take scaled top pool for sampling, and keep the rest as overflow
+  const poolSize = Math.max(120, limit * 3);
+  const topPool = scoredCandidates.slice(0, poolSize);
+  const overflowPool = scoredCandidates.slice(poolSize);
   const sampledOrder = [
     ...weightedSampleFromPool(topPool, topPool.length),
     ...overflowPool,
@@ -79,7 +128,7 @@ export function sequenceMix(
 
   tryAccept(sampledOrder);
 
-  // Only relax artist caps if the entire candidate pool still couldn't fill the mix
+  // Relax artist/album caps only if the candidate pool couldn't fill the requested limit
   if (accepted.length < limit - 1 && scoredCandidates.length > accepted.length) {
     const usedIds = new Set<number>([seedTrack.id, ...accepted.map((a) => a.track.id)]);
     for (const cand of scoredCandidates) {
@@ -93,14 +142,51 @@ export function sequenceMix(
     }
   }
 
-  // 3-Act Arc + Sliding-Window Cooldown (min 8-track separation for any repeated artist)
+  // Chained DJ Path walk (A -> B -> C optimizing continuous acoustic transitions)
+  if (options.blissMode === 'chained_path' && accepted.length > 1) {
+    const metric: BlissDistanceMetric = options.blissMetric === 'euclidean' ? 'euclidean' : 'cosine';
+    const remaining = [...accepted];
+    const chained: ScoredCandidate[] = [];
+    const recentArtists: string[] = [seedArtistKey];
+    let anchor = seedTrack;
+
+    while (remaining.length > 0 && chained.length < limit - 1) {
+      const recentWindow = new Set(recentArtists.slice(-COOLDOWN_WINDOW));
+      let bestIdx = -1;
+      let bestVal = -Infinity;
+
+      for (let i = 0; i < remaining.length; i++) {
+        const cand = remaining[i];
+        const aKey = normalizeArtistKey(cand.track.artist);
+        if (recentWindow.has(aKey)) continue;
+        const stepSim = computeTrackStepSimilarity(anchor, cand.track, metric);
+        const val = stepSim * 0.72 + Math.min(1, cand.breakdown.compositeScore) * 0.28;
+        if (val > bestVal) {
+          bestVal = val;
+          bestIdx = i;
+        }
+      }
+
+      if (bestIdx === -1) {
+        bestIdx = 0;
+      }
+      const [picked] = remaining.splice(bestIdx, 1);
+      chained.push(picked);
+      recentArtists.push(normalizeArtistKey(picked.track.artist));
+      anchor = picked.track;
+    }
+
+    return { tracks: [seedTrack, ...chained.map((s) => s.track)], scored: chained };
+  }
+
+  // 3-Act Arc + Sliding-Window Cooldown
   const hop1Bucket: ScoredCandidate[] = [];
   const hop2Bucket: ScoredCandidate[] = [];
   const finishBucket: ScoredCandidate[] = [];
 
   for (const cand of accepted) {
     const isFinishStar =
-      cand.track.is_loved === 1 || (cand.track.artist_relative_popularity_score || 0) >= 1.35;
+      cand.track.is_loved === 1 || (cand.track.artist_relative_popularity_score || 0) >= 65.0;
     if (cand.breakdown.hopLevel === 2) {
       hop2Bucket.push(cand);
     } else if (isFinishStar && finishBucket.length < Math.ceil(accepted.length * 0.25)) {
@@ -113,14 +199,12 @@ export function sequenceMix(
   const orderedPool = [...hop1Bucket, ...hop2Bucket, ...finishBucket];
   const sequenced: ScoredCandidate[] = [];
   const recentArtists: string[] = [seedArtistKey];
-  const COOLDOWN_WINDOW = Math.max(0, Math.min(25, options.minArtistGap ?? 8));
 
   const pending = [...orderedPool];
   while (pending.length > 0 && sequenced.length < limit - 1) {
     const recentWindow = new Set(recentArtists.slice(-COOLDOWN_WINDOW));
     let pickIdx = pending.findIndex((c) => !recentWindow.has(normalizeArtistKey(c.track.artist)));
     if (pickIdx === -1) {
-      // Fallback: pick farthest from last occurrence
       pickIdx = 0;
     }
     const [picked] = pending.splice(pickIdx, 1);

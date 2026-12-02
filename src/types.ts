@@ -53,6 +53,9 @@ export interface TrackRow {
   date_added: string;
   metadata_loaded?: number;
   exclude_from_smart_playlists?: number;
+  egenius_score?: number | null;
+  egenius_reason?: string | null;
+  egenius_breakdown_json?: string | null;
 }
 
 export interface VideoRow {
@@ -634,6 +637,9 @@ export interface AppSettings {
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   tableColumnsJson: string;
+  playlistColumnsJson?: string;
+  egeniusPlaylistColumnsJson?: string;
+  lastUsedEgeniusProfileId?: number | null;
   showOfflineDevices?: boolean;
   lcdArtistClickBehavior?: 'jump' | 'filter';
   genreMapUseLastfm?: boolean;
@@ -859,6 +865,10 @@ export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
 };
 
 export type EGeniusProfileTier = 'basic' | 'advanced' | 'formula' | 'script';
+export type EGeniusEngine = 'rtunes_hybrid' | 'bliss_acoustic' | 'listenbrainz_radio';
+export type BlissPathMode = 'seed_anchored' | 'chained_path';
+export type BlissDistanceMetric = 'cosine' | 'euclidean';
+export type ListenBrainzRadioMode = 'easy' | 'medium' | 'hard';
 
 export interface EGeniusBasicConfig {
   sonicSimilarity: number;
@@ -904,6 +914,11 @@ export interface EGeniusScriptConfig {
 
 export interface EGeniusProfileConfig {
   tier: EGeniusProfileTier;
+  engine?: EGeniusEngine;
+  blissMode?: BlissPathMode;
+  blissMetric?: BlissDistanceMetric;
+  lbRadioMode?: ListenBrainzRadioMode;
+  limit?: number;
   basic?: EGeniusBasicConfig;
   advanced?: EGeniusAdvancedConfig;
   formula?: EGeniusFormulaConfig;
@@ -971,4 +986,14 @@ export interface SonicAnalysisRunResult {
   failed: number;
   remaining: number;
   cslsUpdated: number;
+}
+
+export interface EGeniusPreviewResult {
+  ok: boolean;
+  seedTrack?: TrackRow;
+  engine?: EGeniusEngine;
+  tracks: TrackRow[];
+  scored: { track: TrackRow; breakdown: ScoreBreakdown }[];
+  validationError?: string;
+  elapsedMs: number;
 }

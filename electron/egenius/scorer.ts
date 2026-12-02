@@ -7,6 +7,7 @@ import {
   resolveTrackAffinity,
   warmHop1Affinities,
 } from './affinityCache';
+import { resolveListenBrainzRadio } from './affinityProvider';
 import { createSharedArtistScorer } from './genreMatrix';
 import {
   CompiledAst,
@@ -24,6 +25,7 @@ import {
   ArtistAffinityRecord,
   EGeniusAdvancedConfig,
   EGeniusBasicConfig,
+  EGeniusEngine,
   EGeniusProfileConfig,
   MixDepthMode,
   ScoredCandidate,
@@ -31,6 +33,12 @@ import {
   VariantType,
 } from './types';
 import { classifyVariant, evaluateVariantParity } from './variantFilter';
+
+export function clampMixLimit(raw?: number | null): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 25;
+  return Math.max(5, Math.min(500, Math.round(n)));
+}
 
 function tokenizeGenre(genre: string | null | undefined): string[] {
   if (!genre) return [];
@@ -304,18 +312,25 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
     };
   }
 
+  const engine: EGeniusEngine = profile.engine || 'rtunes_hybrid';
   const adv =
     profile.tier === 'advanced' && profile.advanced
       ? { ...DEFAULT_ADVANCED_CONFIG, ...profile.advanced }
       : normalizeBasicToAdvanced(profile.basic);
 
-  const sonicTerm = adv.useCsls
-    ? 'sonic.csls'
-    : adv.normalization === 'relative'
-    ? 'sonic.z_sim'
-    : 'sonic.sim';
+  const sonicTerm =
+    engine === 'bliss_acoustic' && profile.blissMetric === 'euclidean'
+      ? 'bliss.euclidean_sim'
+      : adv.useCsls
+      ? 'sonic.csls'
+      : adv.normalization === 'relative'
+      ? 'sonic.z_sim'
+      : 'sonic.sim';
   const popTerm = adv.popMode === 'log_ratio' ? 'pop.log_ratio' : 'pop.relative';
-  const sceneTerm = 'max(genre.raw, lb.similar_artist)';
+  const sceneTerm =
+    engine === 'listenbrainz_radio'
+      ? 'max(lb.radio_score, lb.similar_artist)'
+      : 'max(genre.raw, lb.similar_artist)';
   const genreTerm =
     adv.genreMode === 'raw'
       ? 'genre.raw'
@@ -327,15 +342,36 @@ export function compileProfileToFormula(profile: EGeniusProfileConfig): {
       ? 'max(genre.asym_cosine, genre.pmi)'
       : 'genre.raw';
 
-  const score = [
-    `(${adv.wSonic.toFixed(4)} * ${sonicTerm})`,
-    `(${adv.wGenre.toFixed(4)} * ${genreTerm})`,
-    `(${adv.wScene.toFixed(4)} * ${sceneTerm})`,
-    `(${adv.wPopularity.toFixed(4)} * ${popTerm})`,
-    `(${adv.wEra.toFixed(4)} * track.era_sim)`,
-    `(${adv.wTaste.toFixed(4)} * user.taste_likeliness)`,
-    `(${adv.wVariant.toFixed(4)} * track.variant_sim)`,
-  ].join(' + ');
+  let score: string;
+  if (engine === 'bliss_acoustic') {
+    score = [
+      `(${Math.max(0.45, adv.wSonic).toFixed(4)} * ${sonicTerm})`,
+      `(0.1800 * bliss.bpm_ratio)`,
+      `(${Math.max(0.05, adv.wGenre * 0.5).toFixed(4)} * ${genreTerm})`,
+      `(${Math.max(0.10, adv.wTaste).toFixed(4)} * user.taste_likeliness)`,
+      `(${adv.wEra.toFixed(4)} * track.era_sim)`,
+      `(${adv.wVariant.toFixed(4)} * track.variant_sim)`,
+    ].join(' + ');
+  } else if (engine === 'listenbrainz_radio') {
+    score = [
+      `(${Math.max(0.45, adv.wScene).toFixed(4)} * ${sceneTerm})`,
+      `(${Math.max(0.15, adv.wGenre).toFixed(4)} * ${genreTerm})`,
+      `(${Math.max(0.10, adv.wTaste).toFixed(4)} * user.taste_likeliness)`,
+      `(${adv.wPopularity.toFixed(4)} * ${popTerm})`,
+      `(${adv.wSonic.toFixed(4)} * ${sonicTerm})`,
+      `(${adv.wEra.toFixed(4)} * track.era_sim)`,
+    ].join(' + ');
+  } else {
+    score = [
+      `(${adv.wSonic.toFixed(4)} * ${sonicTerm})`,
+      `(${adv.wGenre.toFixed(4)} * ${genreTerm})`,
+      `(${adv.wScene.toFixed(4)} * ${sceneTerm})`,
+      `(${adv.wPopularity.toFixed(4)} * ${popTerm})`,
+      `(${adv.wEra.toFixed(4)} * track.era_sim)`,
+      `(${adv.wTaste.toFixed(4)} * user.taste_likeliness)`,
+      `(${adv.wVariant.toFixed(4)} * track.variant_sim)`,
+    ].join(' + ');
+  }
 
   const excludeLive = adv.excludeLive !== false;
   const excludeInstrumental = adv.excludeInstrumental !== false;
@@ -372,18 +408,27 @@ export async function gatherAndScoreCandidates(
   excludeTrackIds: number[] = [],
   offlineOnly = false,
   sceneThreshold = 0.55,
-  options: { profile?: EGeniusProfileConfig; userId?: number | null; forceIncludeTrackId?: number } = {}
+  options: {
+    profile?: EGeniusProfileConfig;
+    userId?: number | null;
+    forceIncludeTrackId?: number;
+    targetLimit?: number;
+  } = {}
 ): Promise<GatherAndScoreResult> {
   const db = getCoreDb();
   const seedVariant = classifyVariant(seedTrack);
   const seedArtistKey = normalizeArtistKey(seedTrack.artist);
   const priors = getLibraryPriors();
   const userProfile = getUserTasteProfile(options.userId);
+  const targetLimit = clampMixLimit(options.targetLimit ?? options.profile?.limit ?? 25);
+  const poolScale = Math.max(1, Math.ceil(targetLimit / 50));
 
   const activeProfile: EGeniusProfileConfig = options.profile || {
     tier: 'basic',
+    engine: 'rtunes_hybrid',
     basic: DEFAULT_BASIC_CONFIG,
   };
+  const activeEngine: EGeniusEngine = activeProfile.engine || 'rtunes_hybrid';
   const compiledSpec = compileProfileToFormula(activeProfile);
 
   let compiledFilter: CompiledAst | null = null;
@@ -397,11 +442,21 @@ export async function gatherAndScoreCandidates(
     compiledScorer = compileExpression(compiledSpec.score);
   }
 
-  const [seedArtistAff, seedTrackAff] = await Promise.all([
+  const needsLbRadio =
+    activeEngine === 'listenbrainz_radio' ||
+    (activeProfile.formula?.score || '').includes('lb.radio_score') ||
+    (activeProfile.formula?.filter || '').includes('lb.radio_score') ||
+    (activeProfile.script?.code || '').includes('lb.radio_score');
+
+  const [seedArtistAff, seedTrackAff, lbRadioData] = await Promise.all([
     resolveArtistAffinity(seedTrack.artist, { offlineOnly }),
     resolveTrackAffinity(seedTrack, { offlineOnly }),
+    needsLbRadio
+      ? resolveListenBrainzRadio(seedTrack, activeProfile.lbRadioMode || 'medium', { offlineOnly })
+      : Promise.resolve(null),
   ]);
-  const cacheHit = seedArtistAff.fromCache || seedTrackAff.fromCache;
+  const cacheHit =
+    seedArtistAff.fromCache || seedTrackAff.fromCache || Boolean(lbRadioData?.fromCache);
 
   const seedTagMap = buildTagMap(seedArtistAff.topTags, seedTrack.genre);
   const seedGenreSet = new Set<string>([
@@ -409,14 +464,22 @@ export async function gatherAndScoreCandidates(
     ...Array.from(seedTagMap.keys()),
   ]);
 
-  // Hop-1: direct similar tracks + top 20 similar artists (ListenBrainz / MusicBrainz / local)
+  // Hop-1: direct similar tracks + similar artists (ListenBrainz / MusicBrainz / local)
   const hop1ArtistScores = new Map<string, number>();
   const hop1ArtistNames: string[] = [];
-  for (const sim of seedArtistAff.similarArtists.slice(0, 20)) {
+  for (const sim of seedArtistAff.similarArtists.slice(0, 20 * poolScale)) {
     const k = normalizeArtistKey(sim.name);
     if (!k || k === seedArtistKey) continue;
     hop1ArtistScores.set(k, Math.max(hop1ArtistScores.get(k) || 0, sim.match));
     hop1ArtistNames.push(sim.name);
+  }
+
+  if (lbRadioData) {
+    for (const [ak, sc] of Object.entries(lbRadioData.artistScores)) {
+      if (!ak || ak === seedArtistKey) continue;
+      hop1ArtistScores.set(ak, Math.max(hop1ArtistScores.get(ak) || 0, sc));
+      hop1ArtistNames.push(ak);
+    }
   }
 
   const similarTrackLookup = new Map<string, number>();
@@ -430,7 +493,7 @@ export async function gatherAndScoreCandidates(
     }
   }
 
-  // Hop-2: warm top 4 Hop-1 artists and extract scene bridges
+  // Hop-2: warm top Hop-1 artists and extract scene bridges
   const hop1Records: ArtistAffinityRecord[] = await warmHop1Affinities(hop1ArtistNames.slice(0, 4), {
     offlineOnly,
   });
@@ -440,7 +503,7 @@ export async function gatherAndScoreCandidates(
     const sharedWithSeed = seedTagMap.size > 0 ? computeWeightedJaccard(seedTagMap, h1TagMap) : 0.5;
     if (seedTagMap.size > 0 && sharedWithSeed < 0.05) continue;
 
-    for (const sim2 of h1.similarArtists.slice(0, 18)) {
+    for (const sim2 of h1.similarArtists.slice(0, 18 * poolScale)) {
       const k2 = normalizeArtistKey(sim2.name);
       if (!k2 || k2 === seedArtistKey || hop1ArtistScores.has(k2)) continue;
       const bridgeScore = Math.min(0.75, sim2.match * 0.72 + sharedWithSeed * 0.2);
@@ -454,7 +517,7 @@ export async function gatherAndScoreCandidates(
   const scenePeerArtists = primarySeedGenre
     ? sharedScorer
         .getGenrePeers(primarySeedGenre, Math.min(0.45, sceneThreshold * 0.8))
-        .slice(0, 45)
+        .slice(0, 45 * poolScale)
         .map((a) => a.artistName)
     : [];
 
@@ -464,8 +527,8 @@ export async function gatherAndScoreCandidates(
   const targetArtists = Array.from(
     new Set([
       seedTrack.artist,
-      ...hop1ArtistNames.slice(0, 20),
-      ...Array.from(hop2ArtistScores.keys()).slice(0, 35),
+      ...hop1ArtistNames.slice(0, 35 * poolScale),
+      ...Array.from(hop2ArtistScores.keys()).slice(0, 35 * poolScale),
       ...scenePeerArtists,
     ])
   ).filter(Boolean);
@@ -478,9 +541,9 @@ export async function gatherAndScoreCandidates(
          WHERE LOWER(artist) IN (${placeholders})
            AND COALESCE(exclude_from_smart_playlists, 0) = 0
          ORDER BY is_loved DESC, artist_relative_popularity_score DESC
-         LIMIT 1500`
+         LIMIT ?`
       )
-      .all(...targetArtists.map((a) => a.toLowerCase())) as TrackRow[];
+      .all(...targetArtists.map((a) => a.toLowerCase()), Math.max(1500, targetLimit * 18)) as TrackRow[];
     for (const r of graphRows) {
       if (!excludeSet.has(r.id)) candidateMap.set(r.id, r);
     }
@@ -488,7 +551,7 @@ export async function gatherAndScoreCandidates(
 
   // Pull Z-order sonic neighbors if seed track has sonic_zorder analyzed
   if (typeof seedTrack.sonic_zorder === 'number' && Number.isFinite(seedTrack.sonic_zorder)) {
-    const zSpan = 0x10000000;
+    const zSpan = 0x10000000 * Math.min(4, poolScale);
     const zMin = Math.max(0, seedTrack.sonic_zorder - zSpan);
     const zMax = seedTrack.sonic_zorder + zSpan;
     const sonicRows = db
@@ -497,16 +560,16 @@ export async function gatherAndScoreCandidates(
          WHERE sonic_zorder BETWEEN ? AND ?
            AND COALESCE(exclude_from_smart_playlists, 0) = 0
          ORDER BY ABS(sonic_zorder - ?) ASC
-         LIMIT 300`
+         LIMIT ?`
       )
-      .all(zMin, zMax, seedTrack.sonic_zorder) as TrackRow[];
+      .all(zMin, zMax, seedTrack.sonic_zorder, Math.max(300, targetLimit * 8)) as TrackRow[];
     for (const r of sonicRows) {
       if (!excludeSet.has(r.id)) candidateMap.set(r.id, r);
     }
   }
 
-  // Local genre fallback pool
-  if (candidateMap.size < 250) {
+  // Local genre fallback pool (scaled by targetLimit)
+  if (candidateMap.size < Math.max(250, targetLimit * 4)) {
     const genreTokens = tokenizeGenre(seedTrack.genre);
     if (genreTokens.length > 0) {
       const genreClauses = genreTokens.slice(0, 3).map(() => 'genre LIKE ? COLLATE NOCASE');
@@ -517,9 +580,9 @@ export async function gatherAndScoreCandidates(
            WHERE (${genreClauses.join(' OR ')})
              AND COALESCE(exclude_from_smart_playlists, 0) = 0
            ORDER BY is_loved DESC, artist_relative_popularity_score DESC
-           LIMIT 700`
+           LIMIT ?`
         )
-        .all(...genreParams) as TrackRow[];
+        .all(...genreParams, Math.max(700, targetLimit * 8)) as TrackRow[];
       for (const r of localGenreRows) {
         if (!excludeSet.has(r.id)) candidateMap.set(r.id, r);
       }
@@ -527,17 +590,33 @@ export async function gatherAndScoreCandidates(
   }
 
   // Local era fallback pool
-  if (candidateMap.size < 120 && seedTrack.year) {
+  if (candidateMap.size < Math.max(120, targetLimit * 3) && seedTrack.year) {
     const eraRows = db
       .prepare(
         `SELECT * FROM tracks
          WHERE year BETWEEN ? AND ?
            AND COALESCE(exclude_from_smart_playlists, 0) = 0
          ORDER BY is_loved DESC, artist_relative_popularity_score DESC
-         LIMIT 400`
+         LIMIT ?`
       )
-      .all(seedTrack.year - 6, seedTrack.year + 6) as TrackRow[];
+      .all(seedTrack.year - 6, seedTrack.year + 6, Math.max(400, targetLimit * 6)) as TrackRow[];
     for (const r of eraRows) {
+      if (!excludeSet.has(r.id)) candidateMap.set(r.id, r);
+    }
+  }
+
+  // Broad library fallback when custom limit > 50 or bliss_acoustic needs wider acoustic coverage
+  if (candidateMap.size < Math.max(targetLimit * 3, activeEngine === 'bliss_acoustic' ? 400 : 120)) {
+    const broadLimit = Math.max(500, targetLimit * 6);
+    const broadRows = db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE COALESCE(exclude_from_smart_playlists, 0) = 0
+         ORDER BY is_loved DESC, artist_relative_popularity_score DESC, id ASC
+         LIMIT ?`
+      )
+      .all(broadLimit) as TrackRow[];
+    for (const r of broadRows) {
       if (!excludeSet.has(r.id)) candidateMap.set(r.id, r);
     }
   }
@@ -613,14 +692,23 @@ export async function gatherAndScoreCandidates(
       pairScoreCache.set(candArtistKey, pair);
     }
 
+    const candMbid = (cand.mbid_recording || '').trim().toLowerCase();
+    const radioArtistScore = lbRadioData ? lbRadioData.artistScores[candArtistKey] || 0 : 0;
+    const radioRecScore = lbRadioData
+      ? (candMbid ? lbRadioData.recordingScores[`mbid:${candMbid}`] || 0 : 0) ||
+        lbRadioData.recordingScores[candTrackKey] ||
+        0
+      : 0;
+    const radioScore = Math.max(radioRecScore, radioArtistScore);
+
     let hopLevel: 0 | 1 | 2 = 0;
     let graphScore = Math.max(0.18, pair.combinedArtistSim);
     if (candArtistKey === seedArtistKey) {
       hopLevel = 1;
       graphScore = 0.85;
-    } else if (directTrackMatch > 0 || h1ArtistMatch > 0) {
+    } else if (directTrackMatch > 0 || h1ArtistMatch > 0 || radioScore > 0) {
       hopLevel = 1;
-      graphScore = Math.max(directTrackMatch, h1ArtistMatch, pair.combinedArtistSim);
+      graphScore = Math.max(directTrackMatch, h1ArtistMatch, radioScore, pair.combinedArtistSim);
       hop1Count++;
     } else if (h2ArtistMatch > 0 || pair.combinedArtistSim >= sceneThreshold) {
       hopLevel = 2;
@@ -652,10 +740,21 @@ export async function gatherAndScoreCandidates(
     let sonicSim = 0.5;
     let cslsSim = 0.5;
     let zSim = 0.5;
+    let euclideanSim = 0.5;
     let bpmRatio = 0.85;
     if (seedUnit && candFeat) {
       const candUnit = normalizeVector(candFeat.v);
       sonicSim = cosineSimilarityUnit(seedUnit, candUnit);
+      if (seedFeat) {
+        let sqSum = 0;
+        for (let d = 0; d < 8; d++) {
+          const diff = (seedFeat.v[d] ?? 0.5) - (candFeat.v[d] ?? 0.5);
+          sqSum += diff * diff;
+        }
+        euclideanSim = Math.max(0, Math.min(1, 1 - Math.sqrt(sqSum / 8)));
+      } else {
+        euclideanSim = sonicSim;
+      }
       const candRk = Number(cand.csls_r_k || 0);
       if (seedRk > 0 || candRk > 0) {
         const rawCsls = 2 * sonicSim - seedRk - candRk;
@@ -678,6 +777,7 @@ export async function gatherAndScoreCandidates(
       sonicSim = Math.max(0.45, hexPrefixMatch);
       cslsSim = sonicSim;
       zSim = sonicSim;
+      euclideanSim = sonicSim;
     }
 
     const eraScore = computeEraScore(seedTrack.year, cand.year);
@@ -700,8 +800,35 @@ export async function gatherAndScoreCandidates(
 
     const candVariant = parity.candidateVariant;
     const vVec = candFeat?.v || [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+    const rtunesComposite = Math.max(
+      0,
+      Math.min(
+        1,
+        cslsSim * 0.25 +
+          asymCosine * 0.2 +
+          graphScore * 0.25 +
+          eraScore * 0.1 +
+          relDepthScore * 0.1 +
+          tasteLikeliness * 0.1
+      )
+    );
 
     const evalCtx: EvalContextNamespaces = {
+      rtunes: {
+        composite: rtunesComposite,
+        scene: graphScore,
+        era: eraScore,
+        variant_sim: parity.variantScore,
+      },
+      bliss: {
+        euclidean_sim: euclideanSim,
+        cosine_sim: sonicSim,
+        chain_step_sim: Math.max(0, Math.min(1, sonicSim * 0.75 + bpmRatio * 0.25)),
+        hex_match: hexMatch,
+        csls: cslsSim,
+        z_sim: zSim,
+        bpm_ratio: bpmRatio,
+      },
       sonic: {
         hex_match: hexMatch,
         hex_prefix_match: hexPrefixMatch,
@@ -730,6 +857,7 @@ export async function gatherAndScoreCandidates(
         artist_total_plays: artistTotalPlays,
         replay_ratio: trackListeners > 0 ? trackPlays / Math.max(1, trackListeners) : 1.0,
         similar_artist: graphScore,
+        radio_score: activeEngine === 'listenbrainz_radio' || lbRadioData ? radioScore : graphScore,
       },
       pop: {
         relative: relDepthScore,
@@ -781,10 +909,24 @@ export async function gatherAndScoreCandidates(
     const compositeScore =
       Math.max(0, astScore) * parity.parityMultiplier * loveBoost * rarityBonus * sceneCohesionMult;
 
+    const activeSonicScore =
+      activeEngine === 'bliss_acoustic' && activeProfile.blissMetric === 'euclidean'
+        ? euclideanSim
+        : cslsSim;
+
     const reasons: string[] = [];
-    if (candFeat && cslsSim >= 0.7) reasons.push(`Sonic DNA CSLS (${Math.round(cslsSim * 100)}%)`);
+    if (activeEngine === 'listenbrainz_radio' && radioScore > 0) {
+      reasons.push(`ListenBrainz Radio (${Math.round(radioScore * 100)}%)`);
+    }
+    if (candFeat && activeSonicScore >= 0.7) {
+      reasons.push(
+        activeEngine === 'bliss_acoustic'
+          ? `bliss-rs ${activeProfile.blissMetric === 'euclidean' ? 'Euclidean' : 'Cosine'} (${Math.round(activeSonicScore * 100)}%)`
+          : `Sonic DNA CSLS (${Math.round(cslsSim * 100)}%)`
+      );
+    }
     if (directTrackMatch > 0) reasons.push(`Direct track affinity (${Math.round(directTrackMatch * 100)}%)`);
-    else if (hopLevel === 1) reasons.push('Hop-1 similar artist');
+    else if (hopLevel === 1) reasons.push(radioScore > 0 ? 'LB Radio / Hop-1 artist' : 'Hop-1 similar artist');
     else if (hopLevel === 2) reasons.push('Hop-2 scene bridge');
     else reasons.push('Local sonic/genre match');
     if (tagScore >= 0.25) reasons.push(`Genre cohesion (${tagScore.toFixed(2)})`);
@@ -800,10 +942,10 @@ export async function gatherAndScoreCandidates(
         eraScore,
         relDepthScore,
         variantScore: parity.variantScore,
-        sonicScore: cslsSim,
+        sonicScore: activeSonicScore,
         tasteScore: tasteLikeliness,
         contributions: {
-          sonic: cslsSim,
+          sonic: activeSonicScore,
           genre: asymCosine,
           scene: graphScore,
           popularity: logRatio,

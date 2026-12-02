@@ -44,6 +44,13 @@ import {
 } from '../bridge';
 import { FossCreditsContent } from './AboutCreditsModal';
 import { GenreMapTab } from './GenreMapTab';
+import {
+  DEFAULT_EGENIUS_COLUMNS,
+  DEFAULT_LIBRARY_COLUMNS,
+  DEFAULT_PLAYLIST_COLUMNS,
+  mergeTableColumnsProfile,
+  TableColumnConfig,
+} from './VirtualizedMediaViews';
 
 interface PreferencesModalProps {
   settings: AppSettings;
@@ -201,6 +208,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [profileBusy, setProfileBusy] = useState(false);
+  const [columnEditorProfile, setColumnEditorProfile] = useState<'library' | 'playlist' | 'egenius'>('library');
 
   const loadScrobbleQueueStats = async () => {
     try {
@@ -3236,6 +3244,118 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   <div style={{ fontSize: 11, color: '#64748b' }}>Loading Sonic analyzer status...</div>
                 )}
               </div>
+
+              {(() => {
+                const profileKey =
+                  columnEditorProfile === 'egenius'
+                    ? 'egeniusPlaylistColumnsJson'
+                    : columnEditorProfile === 'playlist'
+                    ? 'playlistColumnsJson'
+                    : 'tableColumnsJson';
+                const defaults =
+                  columnEditorProfile === 'egenius'
+                    ? DEFAULT_EGENIUS_COLUMNS
+                    : columnEditorProfile === 'playlist'
+                    ? DEFAULT_PLAYLIST_COLUMNS
+                    : DEFAULT_LIBRARY_COLUMNS;
+                const cols: TableColumnConfig[] = mergeTableColumnsProfile(form[profileKey], defaults);
+                const updateProfileCols = (nextCols: TableColumnConfig[]) => {
+                  setForm((prev) => ({
+                    ...prev,
+                    [profileKey]: JSON.stringify(nextCols),
+                  }));
+                };
+                return (
+                  <div className="epod-capacity-card" style={{ marginBottom: 14 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <div>
+                        <strong>Default Table Columns</strong>
+                        <div style={{ fontSize: 11, color: '#475569' }}>
+                          Customize visible columns separately for Music Library, Standard/Smart Playlists, and eGenius Playlists.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="aqua-btn"
+                        style={{ fontSize: 11, padding: '2px 8px' }}
+                        onClick={() => updateProfileCols(defaults.map((c) => ({ ...c })))}
+                      >
+                        Reset Profile Defaults
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                      <div className="aqua-segmented">
+                        <button
+                          type="button"
+                          className={columnEditorProfile === 'library' ? 'active' : ''}
+                          onClick={() => setColumnEditorProfile('library')}
+                        >
+                          Library
+                        </button>
+                        <button
+                          type="button"
+                          className={columnEditorProfile === 'playlist' ? 'active' : ''}
+                          onClick={() => setColumnEditorProfile('playlist')}
+                        >
+                          Playlists
+                        </button>
+                        <button
+                          type="button"
+                          className={columnEditorProfile === 'egenius' ? 'active' : ''}
+                          onClick={() => setColumnEditorProfile('egenius')}
+                        >
+                          eGenius Playlists
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(145px, 1fr))',
+                        gap: 6,
+                      }}
+                    >
+                      {cols.map((col) => (
+                        <label
+                          key={col.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            fontSize: 11.5,
+                            padding: '4px 8px',
+                            background: '#ffffff',
+                            border: '1px solid #cbd5e1',
+                            borderRadius: 5,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={col.visible}
+                            onChange={(e) => {
+                              const next = cols.map((c) =>
+                                c.id === col.id ? { ...c, visible: e.target.checked } : c
+                              );
+                              updateProfileCols(next);
+                            }}
+                          />
+                          <span style={{ fontWeight: 600, color: '#1e293b' }}>{col.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="epod-capacity-card">
                 <strong style={{ display: 'block', marginBottom: 8 }}>

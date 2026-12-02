@@ -1,11 +1,19 @@
 import { getCoreDb, getUsersDb, TrackRow } from '../db';
 import { getCallerContext } from '../auth/callerContext';
 import { logger } from '../logger';
+import { getSettings, saveSettings } from '../settings';
 import { normalizeArtistKey, resolveArtistAffinity, resolveTrackAffinity } from './affinityCache';
-import { DEFAULT_ADVANCED_CONFIG, DEFAULT_BASIC_CONFIG, gatherAndScoreCandidates } from './scorer';
+import {
+  clampMixLimit,
+  DEFAULT_ADVANCED_CONFIG,
+  DEFAULT_BASIC_CONFIG,
+  gatherAndScoreCandidates,
+} from './scorer';
 import { sequenceMix } from './sequencer';
 import { classifyVariant } from './variantFilter';
 import {
+  EGeniusEngine,
+  EGeniusPreviewResult,
   EGeniusProfileConfig,
   EGeniusProfileRecord,
   EGeniusProfileTier,
@@ -16,6 +24,7 @@ import {
 } from './types';
 
 export * from './types';
+export { clampMixLimit } from './scorer';
 export { classifyVariant, isInterludeOrSkit } from './variantFilter';
 export * from './genreMatrix';
 export {
@@ -252,6 +261,73 @@ export function deleteEGeniusProfile(
   return { ok: true };
 }
 
+export function getLastUsedEGeniusProfileId(userId?: number | null): number | null {
+  const uid = typeof userId === 'number' && userId > 0 ? userId : 0;
+  if (uid > 0) {
+    try {
+      const row = getUsersDb()
+        .prepare('SELECT last_used_egenius_profile_id FROM users WHERE id = ?')
+        .get(uid) as { last_used_egenius_profile_id: number | null } | undefined;
+      if (row && typeof row.last_used_egenius_profile_id === 'number' && row.last_used_egenius_profile_id !== 0) {
+        return row.last_used_egenius_profile_id;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  const settingVal = getSettings().lastUsedEgeniusProfileId;
+  return typeof settingVal === 'number' && settingVal !== 0 ? settingVal : null;
+}
+
+export function setLastUsedEGeniusProfileId(userId: number | null | undefined, profileId: number | null): void {
+  const uid = typeof userId === 'number' && userId > 0 ? userId : 0;
+  if (uid > 0) {
+    try {
+      getUsersDb()
+        .prepare('UPDATE users SET last_used_egenius_profile_id = ? WHERE id = ?')
+        .run(profileId ?? null, uid);
+    } catch {
+      // Non-fatal
+    }
+    return;
+  }
+  try {
+    saveSettings({ lastUsedEgeniusProfileId: profileId ?? null });
+  } catch {
+    // Non-fatal
+  }
+}
+
+function resolveEffectiveProfile(
+  userId: number,
+  explicitProfile?: EGeniusProfileConfig,
+  explicitProfileId?: number
+): { profile?: EGeniusProfileConfig; profileId?: number } {
+  if (explicitProfile) {
+    return { profile: explicitProfile, profileId: explicitProfileId };
+  }
+  if (explicitProfileId) {
+    const rec = getEGeniusProfileById(explicitProfileId, userId);
+    if (rec) return { profile: rec.config, profileId: rec.id };
+  }
+  const list = listEGeniusProfiles(userId);
+  // 1. Signed-in user's explicit personal default (is_default = 1)
+  const customDefault = list.find((p) => !p.isBuiltIn && p.isDefault);
+  if (customDefault) {
+    return { profile: customDefault.config, profileId: customDefault.id };
+  }
+  // 2. Signed-in user's last-used profile ID
+  const lastId = getLastUsedEGeniusProfileId(userId);
+  if (lastId) {
+    const lastRec = getEGeniusProfileById(lastId, userId);
+    if (lastRec) return { profile: lastRec.config, profileId: lastRec.id };
+  }
+  // 3. Built-in Balanced Discovery fallback
+  const builtin = list.find((p) => p.id === -1) || list[0];
+  return { profile: builtin?.config, profileId: builtin?.id };
+}
+
 export async function generateMix(req: MixRequest): Promise<MixResult> {
   const start = Date.now();
   const db = getCoreDb();
@@ -263,23 +339,14 @@ export async function generateMix(req: MixRequest): Promise<MixResult> {
   }
 
   const caller = getCallerContext();
-  const effectiveUserId = req.userId !== undefined ? req.userId : caller.userId ?? 0;
+  const effectiveUserId = (req.userId != null ? req.userId : caller.userId) ?? 0;
 
-  let resolvedProfile = req.profile;
-  let resolvedProfileId = req.profileId;
-  if (!resolvedProfile && resolvedProfileId) {
-    const rec = getEGeniusProfileById(resolvedProfileId, effectiveUserId);
-    if (rec) resolvedProfile = rec.config;
-  } else if (!resolvedProfile) {
-    const list = listEGeniusProfiles(effectiveUserId);
-    const def = list.find((p) => p.isDefault) || list[0];
-    if (def) {
-      resolvedProfile = def.config;
-      resolvedProfileId = def.id;
-    }
-  }
+  const resolved = resolveEffectiveProfile(effectiveUserId, req.profile, req.profileId);
+  const resolvedProfile = resolved.profile;
+  const resolvedProfileId = resolved.profileId;
+  const activeEngine: EGeniusEngine = resolvedProfile?.engine || 'rtunes_hybrid';
 
-  const limit: 25 | 50 = req.limit === 50 ? 50 : 25;
+  const limit = clampMixLimit(req.limit ?? resolvedProfile?.limit ?? 25);
   const mode: MixDepthMode =
     req.mode === 'hits' || req.mode === 'deep' ? req.mode : 'balanced';
   const sceneThreshold =
@@ -293,21 +360,26 @@ export async function generateMix(req: MixRequest): Promise<MixResult> {
     req.excludeTrackIds || [],
     Boolean(req.offlineOnly),
     sceneThreshold,
-    { profile: resolvedProfile, userId: effectiveUserId }
+    { profile: resolvedProfile, userId: effectiveUserId, targetLimit: limit }
   );
 
   const { tracks, scored } = sequenceMix(seedTrack, gathered.candidates, limit, {
     minArtistGap: gathered.minArtistGap,
     maxPerAlbum: gathered.maxPerAlbum,
+    blissMode: resolvedProfile?.blissMode,
+    blissMetric: resolvedProfile?.blissMetric,
   });
   const distinctArtists = new Set(tracks.map((t) => normalizeArtistKey(t.artist))).size;
   const elapsedMs = Date.now() - start;
+
+  setLastUsedEGeniusProfileId(effectiveUserId, resolvedProfileId ?? -1);
 
   logger.info(
     'SMART_PLAYLIST',
     `eGenius generated ${tracks.length}-track mix from "${seedTrack.title}" by ${seedTrack.artist}`,
     {
       seedTrackId: seedTrack.id,
+      engine: activeEngine,
       mode,
       limit,
       profileId: resolvedProfileId,
@@ -323,6 +395,7 @@ export async function generateMix(req: MixRequest): Promise<MixResult> {
   return {
     seedTrack,
     seedVariant: gathered.seedVariant,
+    engine: activeEngine,
     mode,
     sceneThreshold,
     limit,
@@ -341,7 +414,7 @@ export async function generateMix(req: MixRequest): Promise<MixResult> {
 export async function refreshMix(
   playlistId: number,
   overrides: {
-    limit?: 25 | 50;
+    limit?: number;
     mode?: MixDepthMode;
     sceneThreshold?: number;
     profileId?: number;
@@ -365,8 +438,9 @@ export async function refreshMix(
     throw new Error(`Playlist ${playlistId} is not an eGenius playlist.`);
   }
 
-  const limit: 25 | 50 =
-    overrides.limit === 50 || (!overrides.limit && pl.limit_value === 50) ? 50 : 25;
+  const limit = clampMixLimit(
+    overrides.limit !== undefined ? overrides.limit : pl.limit_value ?? overrides.profile?.limit ?? 25
+  );
   const mode: MixDepthMode =
     overrides.mode || (pl.egenius_mode === 'hits' || pl.egenius_mode === 'deep' ? pl.egenius_mode : 'balanced');
   const sceneThreshold =
@@ -386,19 +460,130 @@ export async function refreshMix(
     profile: overrides.profile,
   });
 
+  const scoredMap = new Map(mix.scored.map((s) => [s.track.id, s.breakdown]));
+  const seedBreakdownJson = JSON.stringify({
+    graphScore: 1,
+    tagScore: 1,
+    eraScore: 1,
+    relDepthScore: 1,
+    variantScore: 1,
+    sonicScore: 1,
+    tasteScore: 1,
+    contributions: { sonic: 1, genre: 1, scene: 1, popularity: 1, era: 1, taste: 1 },
+    compositeScore: 1,
+    hopLevel: 0,
+    variantType: mix.seedVariant,
+    reasons: ['Seed track — origin of this eGenius Radio mix'],
+  });
+
   const tx = db.transaction(() => {
     db.prepare(
       `UPDATE playlists
        SET limit_value = ?, track_limit = ?, egenius_mode = ?, egenius_scene_threshold = ?, egenius_profile_id = ?
        WHERE id = ?`
-    ).run(limit, limit, mode, sceneThreshold, profileId ?? null, playlistId);
+    ).run(limit, limit, mode, sceneThreshold, mix.profileId ?? profileId ?? null, playlistId);
     db.prepare('DELETE FROM playlist_tracks WHERE playlist_id = ?').run(playlistId);
-    const ins = db.prepare('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)');
-    mix.tracks.forEach((t, idx) => ins.run(playlistId, t.id, idx + 1));
+    const ins = db.prepare(
+      `INSERT INTO playlist_tracks (playlist_id, track_id, position, egenius_score, egenius_reason, egenius_breakdown_json)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    mix.tracks.forEach((t, idx) => {
+      if (t.id === mix.seedTrack.id) {
+        ins.run(
+          playlistId,
+          t.id,
+          idx + 1,
+          1.0,
+          'Seed track — origin of this eGenius Radio mix',
+          seedBreakdownJson
+        );
+        return;
+      }
+      const bd = scoredMap.get(t.id);
+      ins.run(
+        playlistId,
+        t.id,
+        idx + 1,
+        bd ? Number(bd.compositeScore) : null,
+        bd ? bd.reasons.join(' · ') : null,
+        bd ? JSON.stringify(bd) : null
+      );
+    });
   });
   tx();
 
   return mix;
+}
+
+export async function previewCandidates(req: {
+  seedTrackId: number;
+  profileId?: number;
+  profile?: EGeniusProfileConfig;
+  limit?: number;
+  mode?: MixDepthMode;
+  sceneThreshold?: number;
+  userId?: number | null;
+}): Promise<EGeniusPreviewResult> {
+  const start = Date.now();
+  const db = getCoreDb();
+  const seedTrack = db.prepare('SELECT * FROM tracks WHERE id = ?').get(req.seedTrackId) as
+    | TrackRow
+    | undefined;
+  if (!seedTrack) {
+    return {
+      ok: false,
+      engine: req.profile?.engine || 'rtunes_hybrid',
+      tracks: [],
+      scored: [],
+      validationError: `Seed track ${req.seedTrackId} not found in SQLite library.`,
+      elapsedMs: Date.now() - start,
+    };
+  }
+
+  const caller = getCallerContext();
+  const effectiveUserId = (req.userId != null ? req.userId : caller.userId) ?? 0;
+  const resolved = resolveEffectiveProfile(effectiveUserId, req.profile, req.profileId);
+  const resolvedProfile = resolved.profile;
+  const activeEngine: EGeniusEngine = resolvedProfile?.engine || 'rtunes_hybrid';
+  const limit = clampMixLimit(req.limit ?? 20);
+  const mode: MixDepthMode =
+    req.mode === 'hits' || req.mode === 'deep' ? req.mode : 'balanced';
+  const sceneThreshold =
+    typeof req.sceneThreshold === 'number' && Number.isFinite(req.sceneThreshold)
+      ? Math.max(0.1, Math.min(0.95, req.sceneThreshold))
+      : 0.55;
+
+  try {
+    const gathered = await gatherAndScoreCandidates(seedTrack, mode, [], true, sceneThreshold, {
+      profile: resolvedProfile,
+      userId: effectiveUserId,
+      targetLimit: limit,
+    });
+    const { tracks, scored } = sequenceMix(seedTrack, gathered.candidates, limit, {
+      minArtistGap: gathered.minArtistGap,
+      maxPerAlbum: gathered.maxPerAlbum,
+      blissMode: resolvedProfile?.blissMode,
+      blissMetric: resolvedProfile?.blissMetric,
+    });
+    return {
+      ok: true,
+      seedTrack,
+      engine: activeEngine,
+      tracks,
+      scored,
+      elapsedMs: Date.now() - start,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      seedTrack,
+      engine: activeEngine,
+      tracks: [],
+      scored: [],
+      validationError: (err as Error).message,
+      elapsedMs: Date.now() - start,
+    };
+  }
 }
 
 export async function explainTrack(

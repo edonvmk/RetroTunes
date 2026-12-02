@@ -116,6 +116,7 @@ import {
 import {
   generateMix as generateEGeniusMix,
   refreshMix as refreshEGeniusMix,
+  previewCandidates as previewEGeniusCandidates,
   explainTrack as explainEGeniusTrack,
   listEGeniusProfiles,
   saveEGeniusProfile,
@@ -203,6 +204,7 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'egenius:refreshPlaylist': { key: 'featEgenius', min: 1 },
   'egenius:convertToStandard': { key: 'featEgenius', min: 1 },
   'egenius:explainTrack': { key: 'featEgenius', min: 1 },
+  'egenius:previewCandidates': { key: 'featEgenius', min: 1 },
   'egenius:listProfiles': { key: 'featEgenius', min: 1 },
   'egenius:saveProfile': { key: 'featEgenius', min: 1 },
   'egenius:deleteProfile': { key: 'featEgenius', min: 1 },
@@ -990,7 +992,7 @@ export function registerCoreRpcHandlers(
     'egenius:createPlaylist',
     async (payload: {
       trackId: number;
-      limit?: 25 | 50;
+      limit?: number;
       mode?: MixDepthMode;
       sceneThreshold?: number;
       profileId?: number;
@@ -1000,7 +1002,7 @@ export function registerCoreRpcHandlers(
       const caller = getCallerContext();
       const mix = await generateEGeniusMix({
         seedTrackId: payload.trackId,
-        limit: payload.limit === 50 ? 50 : 25,
+        limit: payload.limit,
         mode: payload.mode || 'balanced',
         sceneThreshold: payload.sceneThreshold ?? 0.55,
         profileId: payload.profileId,
@@ -1025,9 +1027,48 @@ export function registerCoreRpcHandlers(
           mix.profileId ?? null
         );
       const newId = Number(res.lastInsertRowid);
-      const ins = db.prepare('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)');
+      const scoredMap = new Map(mix.scored.map((s) => [s.track.id, s.breakdown]));
+      const seedBreakdownJson = JSON.stringify({
+        graphScore: 1,
+        tagScore: 1,
+        eraScore: 1,
+        relDepthScore: 1,
+        variantScore: 1,
+        sonicScore: 1,
+        tasteScore: 1,
+        contributions: { sonic: 1, genre: 1, scene: 1, popularity: 1, era: 1, taste: 1 },
+        compositeScore: 1,
+        hopLevel: 0,
+        variantType: mix.seedVariant,
+        reasons: ['Seed track — origin of this eGenius Radio mix'],
+      });
+      const ins = db.prepare(
+        `INSERT INTO playlist_tracks (playlist_id, track_id, position, egenius_score, egenius_reason, egenius_breakdown_json)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      );
       const tx = db.transaction(() => {
-        mix.tracks.forEach((t, idx) => ins.run(newId, t.id, idx + 1));
+        mix.tracks.forEach((t, idx) => {
+          if (t.id === mix.seedTrack.id) {
+            ins.run(
+              newId,
+              t.id,
+              idx + 1,
+              1.0,
+              'Seed track — origin of this eGenius Radio mix',
+              seedBreakdownJson
+            );
+            return;
+          }
+          const bd = scoredMap.get(t.id);
+          ins.run(
+            newId,
+            t.id,
+            idx + 1,
+            bd ? Number(bd.compositeScore) : null,
+            bd ? bd.reasons.join(' · ') : null,
+            bd ? JSON.stringify(bd) : null
+          );
+        });
       });
       tx();
       return { playlistId: newId, mix };
@@ -1037,7 +1078,7 @@ export function registerCoreRpcHandlers(
     'egenius:refreshPlaylist',
     async (payload: {
       playlistId: number;
-      limit?: 25 | 50;
+      limit?: number;
       mode?: MixDepthMode;
       sceneThreshold?: number;
       profileId?: number;
@@ -1072,6 +1113,28 @@ export function registerCoreRpcHandlers(
         profileId: payload.profileId,
         profile: payload.profile,
       })
+  );
+  registerChannel(
+    'egenius:previewCandidates',
+    (payload: {
+      seedTrackId: number;
+      profileId?: number;
+      profile?: EGeniusProfileConfig;
+      limit?: number;
+      mode?: MixDepthMode;
+      sceneThreshold?: number;
+    }) => {
+      const caller = getCallerContext();
+      return previewEGeniusCandidates({
+        seedTrackId: payload.seedTrackId,
+        profileId: payload.profileId,
+        profile: payload.profile,
+        limit: payload.limit,
+        mode: payload.mode,
+        sceneThreshold: payload.sceneThreshold,
+        userId: caller.userId ?? 0,
+      });
+    }
   );
   registerChannel('egenius:listProfiles', () => {
     const caller = getCallerContext();

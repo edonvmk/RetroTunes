@@ -1,14 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, Code2, Plus, Save, Sliders, Sparkles, Trash2, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Sliders,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { invokeRpc } from '../bridge';
 import type {
+  BlissDistanceMetric,
+  BlissPathMode,
   EGeniusAdvancedConfig,
   EGeniusBasicConfig,
+  EGeniusEngine,
   EGeniusFormulaConfig,
+  EGeniusPreviewResult,
   EGeniusProfileConfig,
   EGeniusProfileRecord,
   EGeniusProfileTier,
   EGeniusScriptConfig,
+  ListenBrainzRadioMode,
   PlaylistRow,
   TrackRow,
 } from '../types';
@@ -17,16 +35,20 @@ interface EGeniusStudioModalProps {
   mode: 'create' | 'customize';
   seedTrack?: TrackRow | null;
   playlist?: PlaylistRow | null;
+  libraryTracks?: TrackRow[];
+  focusField?: 'limit';
   profiles: EGeniusProfileRecord[];
   onProfilesChanged: () => Promise<void> | void;
   onApply: (payload: {
     profileId?: number;
     profile: EGeniusProfileConfig;
-    limit: 25 | 50;
+    limit: number;
     mixMode: 'hits' | 'balanced' | 'deep';
   }) => Promise<void>;
   onClose: () => void;
 }
+
+const TRACK_COUNT_PRESETS = [10, 25, 50, 75, 100] as const;
 
 const DEFAULT_BASIC: EGeniusBasicConfig = {
   sonicSimilarity: 55,
@@ -58,7 +80,8 @@ const DEFAULT_ADVANCED: EGeniusAdvancedConfig = {
 
 const DEFAULT_FORMULA: EGeniusFormulaConfig = {
   filter: 'user.loved != -1 && track.is_live == 0 && track.is_instrumental == 0',
-  score: 'sonic.csls * 0.30 + genre.asym_cosine * 0.25 + lb.similar_artist * 0.20 + pop.log_ratio * 0.10 + user.taste_likeliness * 0.15',
+  score:
+    'sonic.csls * 0.30 + genre.asym_cosine * 0.25 + lb.similar_artist * 0.20 + pop.log_ratio * 0.10 + user.taste_likeliness * 0.15',
   minArtistGap: 8,
   maxPerAlbum: 1,
 };
@@ -66,7 +89,7 @@ const DEFAULT_FORMULA: EGeniusFormulaConfig = {
 const DEFAULT_SCRIPT: EGeniusScriptConfig = {
   code: [
     'if (user.loved == -1) { return 0; }',
-    'let core = sonic.csls * 0.40 + genre.asym_cosine * 0.30 + user.taste_likeliness * 0.30;',
+    'let core = rtunes.composite * 0.45 + bliss.euclidean_sim * 0.30 + lb.radio_score * 0.25;',
     'if (user.loved == 1) { core = core + 0.15; }',
     'return clamp(core, 0, 1.5);',
   ].join('\n'),
@@ -77,7 +100,23 @@ const DEFAULT_SCRIPT: EGeniusScriptConfig = {
 
 const VARIABLE_REFERENCE_GROUPS: { label: string; tokens: string[] }[] = [
   {
-    label: 'sonic.*',
+    label: 'rtunes.* & bliss.*',
+    tokens: [
+      'rtunes.composite',
+      'rtunes.scene',
+      'rtunes.era',
+      'rtunes.variant_sim',
+      'bliss.euclidean_sim',
+      'bliss.cosine_sim',
+      'bliss.chain_step_sim',
+      'bliss.csls',
+      'bliss.z_sim',
+      'bliss.bpm_ratio',
+      'bliss.hex_match',
+    ],
+  },
+  {
+    label: 'sonic.* (8D)',
     tokens: [
       'sonic.csls',
       'sonic.sim',
@@ -102,12 +141,13 @@ const VARIABLE_REFERENCE_GROUPS: { label: string; tokens: string[] }[] = [
   {
     label: 'lb.* & pop.*',
     tokens: [
+      'lb.radio_score',
+      'lb.similar_artist',
       'lb.track_plays',
       'lb.track_listeners',
       'lb.artist_top_plays',
       'lb.artist_total_plays',
       'lb.replay_ratio',
-      'lb.similar_artist',
       'pop.relative',
       'pop.log_ratio',
       'pop.rarity',
@@ -144,6 +184,11 @@ const VARIABLE_REFERENCE_GROUPS: { label: string; tokens: string[] }[] = [
   },
 ];
 
+function clampLimit(raw: number): number {
+  if (!Number.isFinite(raw)) return 25;
+  return Math.max(5, Math.min(500, Math.round(raw)));
+}
+
 function basicToAdvanced(basic: EGeniusBasicConfig): EGeniusAdvancedConfig {
   const sum = Math.max(
     1,
@@ -166,7 +211,7 @@ function basicToAdvanced(basic: EGeniusBasicConfig): EGeniusAdvancedConfig {
   };
 }
 
-function advancedToFormula(adv: EGeniusAdvancedConfig): EGeniusFormulaConfig {
+function advancedToFormula(adv: EGeniusAdvancedConfig, engine: EGeniusEngine): EGeniusFormulaConfig {
   const sonicTerm = adv.useCsls
     ? 'sonic.csls'
     : adv.normalization === 'relative'
@@ -182,15 +227,36 @@ function advancedToFormula(adv: EGeniusAdvancedConfig): EGeniusFormulaConfig {
   const filterParts = ['user.loved != -1'];
   if (adv.excludeLive !== false) filterParts.push('track.is_live == 0');
   if (adv.excludeInstrumental !== false) filterParts.push('track.is_instrumental == 0');
-  const score = [
-    `(${adv.wSonic.toFixed(2)} * ${sonicTerm})`,
-    `(${adv.wGenre.toFixed(2)} * ${genreTerm})`,
-    `(${adv.wScene.toFixed(2)} * max(genre.raw, lb.similar_artist))`,
-    `(${adv.wPopularity.toFixed(2)} * ${popTerm})`,
-    `(${adv.wEra.toFixed(2)} * track.era_sim)`,
-    `(${adv.wTaste.toFixed(2)} * user.taste_likeliness)`,
-    `(${adv.wVariant.toFixed(2)} * track.variant_sim)`,
-  ].join(' + ');
+
+  let score: string;
+  if (engine === 'bliss_acoustic') {
+    score = [
+      `(${adv.wSonic.toFixed(2)} * bliss.euclidean_sim)`,
+      `(${adv.wGenre.toFixed(2)} * ${genreTerm})`,
+      `(${adv.wTaste.toFixed(2)} * user.taste_likeliness)`,
+      `(${adv.wEra.toFixed(2)} * track.era_sim)`,
+      `(0.15 * bliss.bpm_ratio)`,
+    ].join(' + ');
+  } else if (engine === 'listenbrainz_radio') {
+    score = [
+      `(${adv.wScene.toFixed(2)} * lb.radio_score)`,
+      `(${adv.wGenre.toFixed(2)} * ${genreTerm})`,
+      `(${adv.wTaste.toFixed(2)} * user.taste_likeliness)`,
+      `(${adv.wPopularity.toFixed(2)} * ${popTerm})`,
+      `(${adv.wSonic.toFixed(2)} * ${sonicTerm})`,
+    ].join(' + ');
+  } else {
+    score = [
+      `(${adv.wSonic.toFixed(2)} * ${sonicTerm})`,
+      `(${adv.wGenre.toFixed(2)} * ${genreTerm})`,
+      `(${adv.wScene.toFixed(2)} * max(genre.raw, lb.similar_artist))`,
+      `(${adv.wPopularity.toFixed(2)} * ${popTerm})`,
+      `(${adv.wEra.toFixed(2)} * track.era_sim)`,
+      `(${adv.wTaste.toFixed(2)} * user.taste_likeliness)`,
+      `(${adv.wVariant.toFixed(2)} * track.variant_sim)`,
+    ].join(' + ');
+  }
+
   return {
     filter: filterParts.join(' && '),
     score,
@@ -199,15 +265,11 @@ function advancedToFormula(adv: EGeniusAdvancedConfig): EGeniusFormulaConfig {
   };
 }
 
-function advancedToScript(adv: EGeniusAdvancedConfig): EGeniusScriptConfig {
-  const formula = advancedToFormula(adv);
+function advancedToScript(adv: EGeniusAdvancedConfig, engine: EGeniusEngine): EGeniusScriptConfig {
+  const formula = advancedToFormula(adv, engine);
   const lines = ['if (user.loved == -1) { return 0; }'];
-  if (adv.excludeLive !== false) {
-    lines.push('if (track.is_live == 1) { return 0; }');
-  }
-  if (adv.excludeInstrumental !== false) {
-    lines.push('if (track.is_instrumental == 1) { return 0; }');
-  }
+  if (adv.excludeLive !== false) lines.push('if (track.is_live == 1) { return 0; }');
+  if (adv.excludeInstrumental !== false) lines.push('if (track.is_instrumental == 1) { return 0; }');
   lines.push(`let base = ${formula.score};`);
   lines.push('if (user.loved == 1) { base = base * 1.10; }');
   lines.push('return clamp(base, 0, 2);');
@@ -219,10 +281,33 @@ function advancedToScript(adv: EGeniusAdvancedConfig): EGeniusScriptConfig {
   };
 }
 
+const ENGINE_META: Record<
+  EGeniusEngine,
+  { name: string; badge: string; desc: string }
+> = {
+  rtunes_hybrid: {
+    name: 'rTunes Hybrid Engine',
+    badge: 'Hybrid',
+    desc: 'Blends bliss-rs Sonic DNA (CSLS), Asymmetric Cosine genre map, ListenBrainz/MB scene graph, era & personal taste.',
+  },
+  bliss_acoustic: {
+    name: 'bliss-rs Pure Acoustic',
+    badge: 'bliss-rs',
+    desc: 'Pure acoustic proximity in 8D timbre/tempo/dynamics space with optional Seed-Anchored or Chained DJ Path sequencing.',
+  },
+  listenbrainz_radio: {
+    name: 'ListenBrainz Radio',
+    badge: 'LB Radio',
+    desc: 'Queries ListenBrainz /1/lb-radio/ similar-artist discovery (Easy / Medium / Hard) filtered against your owned library.',
+  },
+};
+
 export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
   mode,
   seedTrack,
   playlist,
+  libraryTracks,
+  focusField,
   profiles,
   onProfilesChanged,
   onApply,
@@ -238,6 +323,17 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
 
   const [selectedProfileId, setSelectedProfileId] = useState<number>(initialProfile?.id ?? -1);
   const [tier, setTier] = useState<EGeniusProfileTier>(initialProfile?.config?.tier || 'basic');
+  const [engine, setEngine] = useState<EGeniusEngine>(initialProfile?.config?.engine || 'rtunes_hybrid');
+  const [blissMode, setBlissMode] = useState<BlissPathMode>(
+    initialProfile?.config?.blissMode || 'seed_anchored'
+  );
+  const [blissMetric, setBlissMetric] = useState<BlissDistanceMetric>(
+    initialProfile?.config?.blissMetric || 'cosine'
+  );
+  const [lbRadioMode, setLbRadioMode] = useState<ListenBrainzRadioMode>(
+    initialProfile?.config?.lbRadioMode || 'medium'
+  );
+
   const [basicCfg, setBasicCfg] = useState<EGeniusBasicConfig>(
     initialProfile?.config?.basic ? { ...DEFAULT_BASIC, ...initialProfile.config.basic } : { ...DEFAULT_BASIC }
   );
@@ -262,13 +358,16 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       ? playlist.egenius_mode
       : 'balanced'
   );
-  const [limit, setLimit] = useState<25 | 50>(playlist?.limit_value === 50 ? 50 : 25);
+  const [limit, setLimit] = useState<number>(
+    clampLimit(playlist?.limit_value ?? initialProfile?.config?.limit ?? 25)
+  );
 
   const [showRefBar, setShowRefBar] = useState<boolean>(true);
   const [activeField, setActiveField] = useState<'filter' | 'score' | 'script'>('score');
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const scoreTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scriptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const customLimitInputRef = useRef<HTMLInputElement | null>(null);
 
   const [validationState, setValidationState] = useState<{
     checking: boolean;
@@ -284,6 +383,44 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
+  // Preview Seed & Live "Genius Preview" Sidebar State
+  const resolvedInitialSeed = useMemo(() => {
+    if (seedTrack) return seedTrack;
+    if (playlist?.egenius_seed_track_id && libraryTracks) {
+      const match = libraryTracks.find((t) => t.id === playlist.egenius_seed_track_id);
+      if (match) return match;
+    }
+    return libraryTracks && libraryTracks.length > 0 ? libraryTracks[0] : null;
+  }, [seedTrack, playlist?.egenius_seed_track_id, libraryTracks]);
+
+  const [previewSeedId, setPreviewSeedId] = useState<number>(resolvedInitialSeed?.id ?? 0);
+  useEffect(() => {
+    if (resolvedInitialSeed?.id && previewSeedId === 0) {
+      setPreviewSeedId(resolvedInitialSeed.id);
+    }
+  }, [resolvedInitialSeed?.id, previewSeedId]);
+
+  const previewSeedTrack = useMemo(() => {
+    if (seedTrack && seedTrack.id === previewSeedId) return seedTrack;
+    return libraryTracks?.find((t) => t.id === previewSeedId) || resolvedInitialSeed || null;
+  }, [seedTrack, libraryTracks, previewSeedId, resolvedInitialSeed]);
+
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<EGeniusPreviewResult | null>(null);
+  const prevRankMapRef = useRef<Map<number, number>>(new Map());
+  const [rankDeltas, setRankDeltas] = useState<Map<number, 'NEW' | number>>(new Map());
+
+  useEffect(() => {
+    if (focusField === 'limit') {
+      const t = setTimeout(() => {
+        customLimitInputRef.current?.focus();
+        customLimitInputRef.current?.select();
+      }, 60);
+      return () => clearTimeout(t);
+    }
+  }, [focusField]);
+
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
@@ -296,26 +433,70 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     setSelectedProfileId(prof.id);
     const nextTier = prof.config?.tier || prof.tier || 'basic';
     setTier(nextTier);
-    if (prof.config?.basic) setBasicCfg({ ...DEFAULT_BASIC, ...prof.config.basic });
-    else setBasicCfg({ ...DEFAULT_BASIC });
-    if (prof.config?.advanced) setAdvCfg({ ...DEFAULT_ADVANCED, ...prof.config.advanced });
-    else if (prof.config?.basic) setAdvCfg(basicToAdvanced(prof.config.basic));
-    else setAdvCfg({ ...DEFAULT_ADVANCED });
-    if (prof.config?.formula) setFormulaCfg({ ...DEFAULT_FORMULA, ...prof.config.formula });
-    if (prof.config?.script) setScriptCfg({ ...DEFAULT_SCRIPT, ...prof.config.script });
-    setShowSaveAsBox(false);
-    setStatusMsg(`Loaded preset "${prof.name}".`);
+    setEngine(prof.config?.engine || 'rtunes_hybrid');
+    setBlissMode(prof.config?.blissMode || 'seed_anchored');
+    setBlissMetric(prof.config?.blissMetric || 'cosine');
+    setLbRadioMode(prof.config?.lbRadioMode || 'medium');
+    if (typeof prof.config?.limit === 'number') {
+      setLimit(clampLimit(prof.config.limit));
+    }
+    setBasicCfg(
+      prof.config?.basic ? { ...DEFAULT_BASIC, ...prof.config.basic } : { ...DEFAULT_BASIC }
+    );
+    setAdvCfg(
+      prof.config?.advanced ? { ...DEFAULT_ADVANCED, ...prof.config.advanced } : { ...DEFAULT_ADVANCED }
+    );
+    setFormulaCfg(
+      prof.config?.formula ? { ...DEFAULT_FORMULA, ...prof.config.formula } : { ...DEFAULT_FORMULA }
+    );
+    setScriptCfg(
+      prof.config?.script ? { ...DEFAULT_SCRIPT, ...prof.config.script } : { ...DEFAULT_SCRIPT }
+    );
+    setStatusMsg(`Loaded "${prof.name}" (${nextTier})`);
   };
 
   const buildCurrentConfig = useCallback((): EGeniusProfileConfig => {
-    if (tier === 'basic') return { tier: 'basic', basic: basicCfg };
-    if (tier === 'advanced') return { tier: 'advanced', advanced: advCfg };
-    if (tier === 'formula') return { tier: 'formula', formula: formulaCfg };
-    return { tier: 'script', script: scriptCfg };
-  }, [tier, basicCfg, advCfg, formulaCfg, scriptCfg]);
+    return {
+      tier,
+      engine,
+      blissMode,
+      blissMetric,
+      lbRadioMode,
+      limit: clampLimit(limit),
+      basic: basicCfg,
+      advanced: advCfg,
+      formula: formulaCfg,
+      script: scriptCfg,
+    };
+  }, [tier, engine, blissMode, blissMetric, lbRadioMode, limit, basicCfg, advCfg, formulaCfg, scriptCfg]);
+
+  const handleTierSwitch = (nextTier: EGeniusProfileTier) => {
+    if (tier === 'basic' && nextTier === 'advanced') {
+      setAdvCfg(basicToAdvanced(basicCfg));
+    } else if (tier === 'basic' && nextTier === 'formula') {
+      setFormulaCfg(advancedToFormula(basicToAdvanced(basicCfg), engine));
+    } else if (tier === 'basic' && nextTier === 'script') {
+      setScriptCfg(advancedToScript(basicToAdvanced(basicCfg), engine));
+    } else if (tier === 'advanced' && nextTier === 'formula') {
+      setFormulaCfg(advancedToFormula(advCfg, engine));
+    } else if (tier === 'advanced' && nextTier === 'script') {
+      setScriptCfg(advancedToScript(advCfg, engine));
+    } else if (tier === 'formula' && nextTier === 'script') {
+      setScriptCfg({
+        code: [
+          formulaCfg.filter ? `if (!(${formulaCfg.filter})) { return 0; }` : 'if (user.loved == -1) { return 0; }',
+          `return clamp(${formulaCfg.score || 'rtunes.composite'}, 0, 2);`,
+        ].join('\n'),
+        includeDisliked: false,
+        minArtistGap: formulaCfg.minArtistGap ?? 8,
+        maxPerAlbum: formulaCfg.maxPerAlbum ?? 1,
+      });
+    }
+    setTier(nextTier);
+  };
 
   const runValidation = useCallback(async (): Promise<boolean> => {
-    if (tier !== 'formula' && tier !== 'script') {
+    if (tier === 'basic' || tier === 'advanced') {
       setValidationState({ checking: false, valid: true });
       return true;
     }
@@ -329,17 +510,15 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
           error?: string;
         }>('egenius:validateExpression', { mode: 'script', code: scriptCfg.code || '' });
         setValidationState({ checking: false, ...res });
-        return Boolean(res.valid);
+        return res.valid;
       }
 
       let totalNodes = 0;
-      const filterCode = (formulaCfg.filter || '').trim();
-      if (filterCode) {
-        const fRes = await invokeRpc<{
-          valid: boolean;
-          nodeCount?: number;
-          error?: string;
-        }>('egenius:validateExpression', { mode: 'expression', code: filterCode });
+      if ((formulaCfg.filter || '').trim().length > 0) {
+        const fRes = await invokeRpc<{ valid: boolean; nodeCount?: number; error?: string }>(
+          'egenius:validateExpression',
+          { mode: 'expression', code: formulaCfg.filter || '' }
+        );
         if (!fRes.valid) {
           setValidationState({
             checking: false,
@@ -389,9 +568,82 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     }
     const timer = setTimeout(() => {
       void runValidation();
-    }, 280);
+    }, 260);
     return () => clearTimeout(timer);
   }, [tier, runValidation]);
+
+  const runLivePreview = useCallback(async () => {
+    const activeSeedId = previewSeedTrack?.id || seedTrack?.id;
+    if (!activeSeedId) return;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const res = await invokeRpc<EGeniusPreviewResult>('egenius:previewCandidates', {
+        seedTrackId: activeSeedId,
+        profile: buildCurrentConfig(),
+        limit: 20,
+        mode: mixMode,
+      });
+      if (!res.ok) {
+        setPreviewError(res.validationError || 'Preview failed');
+        return;
+      }
+      const nextDeltas = new Map<number, 'NEW' | number>();
+      const nextRanks = new Map<number, number>();
+      const hadPrev = prevRankMapRef.current.size > 0;
+      res.tracks.forEach((tr, idx) => {
+        const rank = idx + 1;
+        nextRanks.set(tr.id, rank);
+        if (hadPrev) {
+          const oldRank = prevRankMapRef.current.get(tr.id);
+          if (oldRank === undefined) {
+            nextDeltas.set(tr.id, 'NEW');
+          } else {
+            nextDeltas.set(tr.id, oldRank - rank);
+          }
+        }
+      });
+      prevRankMapRef.current = nextRanks;
+      setRankDeltas(nextDeltas);
+      setPreviewData(res);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, [previewSeedTrack?.id, seedTrack?.id, buildCurrentConfig, mixMode]);
+
+  // Auto-debounce preview on Tabs 1–3; explicit refresh on Tab 4 (Custom DSP)
+  useEffect(() => {
+    if (tier === 'script') return;
+    if (!previewSeedTrack?.id && !seedTrack?.id) return;
+    const timer = setTimeout(() => {
+      void runLivePreview();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [
+    tier,
+    previewSeedTrack?.id,
+    seedTrack?.id,
+    engine,
+    blissMode,
+    blissMetric,
+    lbRadioMode,
+    mixMode,
+    basicCfg,
+    advCfg,
+    formulaCfg,
+    runLivePreview,
+  ]);
+
+  // Run initial preview once if opened directly onto a Tab 4 profile
+  const didInitialScriptPreview = useRef(false);
+  useEffect(() => {
+    if (tier === 'script' && !didInitialScriptPreview.current && (previewSeedTrack?.id || seedTrack?.id)) {
+      didInitialScriptPreview.current = true;
+      void runLivePreview();
+    }
+  }, [tier, previewSeedTrack?.id, seedTrack?.id, runLivePreview]);
 
   const insertTokenAtCursor = (token: string) => {
     if (tier === 'formula' && activeField === 'filter') {
@@ -399,8 +651,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       const cur = formulaCfg.filter || '';
       const start = el?.selectionStart ?? cur.length;
       const end = el?.selectionEnd ?? cur.length;
-      const next = cur.slice(0, start) + token + cur.slice(end);
-      setFormulaCfg((p) => ({ ...p, filter: next }));
+      setFormulaCfg((p) => ({ ...p, filter: cur.slice(0, start) + token + cur.slice(end) }));
       return;
     }
     if (tier === 'formula') {
@@ -408,8 +659,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       const cur = formulaCfg.score || '';
       const start = el?.selectionStart ?? cur.length;
       const end = el?.selectionEnd ?? cur.length;
-      const next = cur.slice(0, start) + token + cur.slice(end);
-      setFormulaCfg((p) => ({ ...p, score: next }));
+      setFormulaCfg((p) => ({ ...p, score: cur.slice(0, start) + token + cur.slice(end) }));
       return;
     }
     if (tier === 'script') {
@@ -417,8 +667,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       const cur = scriptCfg.code || '';
       const start = el?.selectionStart ?? cur.length;
       const end = el?.selectionEnd ?? cur.length;
-      const next = cur.slice(0, start) + token + cur.slice(end);
-      setScriptCfg((p) => ({ ...p, code: next }));
+      setScriptCfg((p) => ({ ...p, code: cur.slice(0, start) + token + cur.slice(end) }));
     }
   };
 
@@ -481,9 +730,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       await invokeRpc('egenius:deleteProfile', selectedProfile.id);
       await onProfilesChanged();
       const fallback = builtInProfiles[0];
-      if (fallback) {
-        loadProfileIntoDraft(fallback);
-      }
+      if (fallback) loadProfileIntoDraft(fallback);
       setStatusMsg(`Deleted profile "${selectedProfile.name}".`);
     } catch (err) {
       setStatusMsg(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -499,13 +746,15 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     try {
       const cfg = buildCurrentConfig();
       const passId =
-        selectedProfile && selectedProfile.tier === cfg.tier && JSON.stringify(selectedProfile.config) === JSON.stringify(cfg)
+        selectedProfile &&
+        selectedProfile.tier === cfg.tier &&
+        JSON.stringify(selectedProfile.config) === JSON.stringify(cfg)
           ? selectedProfile.id
           : undefined;
       await onApply({
         profileId: passId,
         profile: cfg,
-        limit,
+        limit: clampLimit(limit),
         mixMode,
       });
       onClose();
@@ -516,17 +765,36 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     }
   };
 
-  const isTier3 = tier === 'formula' || tier === 'script';
-  const canApply = !busy && (!isTier3 || validationState.valid);
+  const isFormulaOrScript = tier === 'formula' || tier === 'script';
+  const canApply = !busy && (!isFormulaOrScript || validationState.valid);
+
+  const stageTabs: { id: EGeniusProfileTier; num: string; label: string }[] = [
+    { id: 'basic', num: '1', label: 'Genius Mix' },
+    { id: 'advanced', num: '2', label: 'Tone Board' },
+    { id: 'formula', num: '3', label: 'Studio Console' },
+    { id: 'script', num: '4', label: 'Custom DSP' },
+  ];
+
+  const previewScoreMap = useMemo(() => {
+    const map = new Map<number, number>();
+    previewData?.scored.forEach((s) => map.set(s.track.id, s.breakdown.compositeScore));
+    return map;
+  }, [previewData]);
+
+  const previewReasonMap = useMemo(() => {
+    const map = new Map<number, string>();
+    previewData?.scored.forEach((s) => map.set(s.track.id, s.breakdown.reasons.join(' · ')));
+    return map;
+  }, [previewData]);
 
   return (
     <div className="aqua-modal-backdrop" onClick={onClose}>
       <div
         className="aqua-window"
-        style={{ width: 920, maxWidth: '96vw', height: 640, maxHeight: '92vh' }}
+        style={{ width: 1180, maxWidth: '97vw', height: 690, maxHeight: '94vh' }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Titlebar */}
+        {/* Brushed Metal Window Titlebar */}
         <div className="aqua-window-titlebar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Sparkles size={14} color="#1d4ed8" />
@@ -544,24 +812,23 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
           </button>
         </div>
 
-        {/* Body Split Pane */}
+        {/* 3-Column Body */}
         <div style={{ flex: 1, display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-          {/* Left Saved Profiles Sidebar */}
+          {/* Column 1: Saved Profiles Sidebar */}
           <div
             style={{
-              width: 230,
-              minWidth: 230,
-              background: '#d6dde6',
-              borderRight: '1px solid #8c96a5',
+              width: 220,
+              flexShrink: 0,
+              background: 'linear-gradient(180deg, #dde3eb 0%, #cdd5e0 100%)',
+              borderRight: '1px solid #9da6b4',
               display: 'flex',
               flexDirection: 'column',
-              justifyContent: 'space-between',
-              overflow: 'hidden',
+              minHeight: 0,
             }}
           >
-            <div style={{ flex: 1, overflowY: 'auto', padding: '8px 0' }}>
-              <div className="source-section-header">
-                <span>BUILT-IN PRESETS</span>
+            <div style={{ flex: 1, overflowY: 'auto', padding: '10px 0' }}>
+              <div className="source-section-title" style={{ paddingLeft: 12 }}>
+                BUILT-IN PRESETS
               </div>
               {builtInProfiles.map((prof) => {
                 const active = selectedProfileId === prof.id;
@@ -583,34 +850,34 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                 );
               })}
 
-              <div className="source-section-header" style={{ marginTop: 8 }}>
-                <span>MY SAVED PROFILES</span>
+              <div
+                className="source-section-title"
+                style={{
+                  paddingLeft: 12,
+                  marginTop: 12,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  paddingRight: 10,
+                }}
+              >
+                <span>MY PROFILES</span>
                 <button
                   type="button"
-                  style={{
-                    background: 'none',
-                    border: 'none',
-                    cursor: 'pointer',
-                    color: '#2563eb',
-                    fontWeight: 700,
-                    fontSize: 10,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 2,
-                  }}
+                  className="aqua-btn"
+                  style={{ padding: '1px 6px', fontSize: 10 }}
                   onClick={() => {
                     setSaveAsName(selectedProfile ? `${selectedProfile.name} Copy` : 'My Custom Engine');
                     setSaveAsDesc(selectedProfile?.description || '');
                     setShowSaveAsBox(true);
                   }}
-                  title="Save current configuration as a new personal profile"
                 >
-                  <Plus size={11} /> New
+                  <Plus size={10} /> New
                 </button>
               </div>
               {userProfiles.length === 0 ? (
                 <div style={{ padding: '6px 14px', fontSize: 11, color: '#475569', fontStyle: 'italic' }}>
-                  No custom profiles saved yet.
+                  No saved personal profiles.
                 </div>
               ) : (
                 userProfiles.map((prof) => {
@@ -649,7 +916,6 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               )}
             </div>
 
-            {/* Profile Management Action Cluster */}
             <div
               style={{
                 padding: 10,
@@ -666,11 +932,6 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                   className="aqua-btn"
                   disabled={!canApply || !selectedProfile || selectedProfile.isBuiltIn}
                   onClick={() => void handleSaveProfile(false, false)}
-                  title={
-                    selectedProfile?.isBuiltIn
-                      ? 'Built-in presets are read-only; use Save As New'
-                      : 'Overwrite selected saved profile'
-                  }
                 >
                   <Save size={11} /> Save
                 </button>
@@ -699,10 +960,10 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                 <button
                   type="button"
                   className="aqua-btn"
-                  disabled={busy || !selectedProfile || selectedProfile.isBuiltIn}
-                  style={{ color: selectedProfile && !selectedProfile.isBuiltIn ? '#b91c1c' : '#94a3b8' }}
-                  title="Delete selected personal profile"
+                  disabled={!selectedProfile || selectedProfile.isBuiltIn || busy}
                   onClick={() => void handleDeleteProfile()}
+                  title="Delete selected personal profile"
+                  style={{ color: '#b91c1c' }}
                 >
                   <Trash2 size={12} />
                 </button>
@@ -710,577 +971,543 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
             </div>
           </div>
 
-          {/* Right Editor Workspace */}
+          {/* Column 2: 4-Stage Apple-Esque Workbench */}
           <div
             style={{
               flex: 1,
-              padding: 14,
-              overflowY: 'auto',
+              minWidth: 0,
               display: 'flex',
               flexDirection: 'column',
-              gap: 12,
-              background: '#f3f6fa',
+              background: '#f5f6f8',
+              borderRight: '1px solid #b5bdca',
+              overflow: 'hidden',
             }}
           >
-            {/* Save As Inline Aqua Form */}
-            {showSaveAsBox && (
-              <div className="epod-capacity-card" style={{ background: '#eff6ff', borderColor: '#60a5fa' }}>
-                <div style={{ fontWeight: 700, fontSize: 11.5, marginBottom: 6, color: '#1e3a8a' }}>
-                  Save Current Engine as Personal Profile
+            {/* Segmented Stage Bar + Mix Count */}
+            <div
+              style={{
+                padding: '10px 14px',
+                borderBottom: '1px solid #cbd2dd',
+                background: 'linear-gradient(180deg, #eef1f5 0%, #e1e6ee 100%)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div className="aqua-segmented" style={{ display: 'inline-flex' }}>
+                  {stageTabs.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      className={tier === tab.id ? 'active' : ''}
+                      onClick={() => handleTierSwitch(tab.id)}
+                      style={{ fontSize: 11.5 }}
+                    >
+                      {tab.num}. {tab.label}
+                    </button>
+                  ))}
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr auto auto', gap: 6, alignItems: 'center' }}>
-                  <input
+
+                {/* Engine Picker Pill */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Engine:</span>
+                  <select
                     className="aqua-input"
-                    placeholder="Profile Name (e.g. Late Night Chill)"
-                    value={saveAsName}
-                    onChange={(e) => setSaveAsName(e.target.value)}
-                  />
-                  <input
-                    className="aqua-input"
-                    placeholder="Optional short description"
-                    value={saveAsDesc}
-                    onChange={(e) => setSaveAsDesc(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="aqua-btn primary"
-                    disabled={busy || !saveAsName.trim()}
-                    onClick={() => void handleSaveProfile(true, false)}
+                    style={{ fontSize: 11.5, padding: '3px 8px', fontWeight: 600 }}
+                    value={engine}
+                    onChange={(e) => setEngine(e.target.value as EGeniusEngine)}
                   >
-                    Create Profile
-                  </button>
-                  <button type="button" className="aqua-btn" onClick={() => setShowSaveAsBox(false)}>
-                    Cancel
-                  </button>
+                    <option value="rtunes_hybrid">rTunes Hybrid (Default)</option>
+                    <option value="bliss_acoustic">bliss-rs Pure Acoustic</option>
+                    <option value="listenbrainz_radio">ListenBrainz Radio</option>
+                  </select>
                 </div>
               </div>
-            )}
 
-            {/* Top 3-Tier Tab Bar + Length/Depth Controls */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <div className="segmented-group">
-                <button
-                  type="button"
-                  className={`segmented-btn ${tier === 'basic' ? 'active' : ''}`}
-                  onClick={() => setTier('basic')}
-                >
-                  <Sliders size={12} /> Tier 1: Basic Sliders
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn ${tier === 'advanced' ? 'active' : ''}`}
-                  onClick={() => setTier('advanced')}
-                >
-                  <Sliders size={12} /> Tier 2: Advanced Controls
-                </button>
-                <button
-                  type="button"
-                  className={`segmented-btn ${isTier3 ? 'active' : ''}`}
-                  onClick={() => setTier(tier === 'script' ? 'script' : 'formula')}
-                >
-                  <Code2 size={12} /> Tier 3: Formula &amp; Script
-                </button>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div className="segmented-group" title="Mix Popularity Depth">
-                  {(
-                    [
-                      { id: 'hits', label: 'Hits' },
-                      { id: 'balanced', label: 'Balanced' },
-                      { id: 'deep', label: 'Deep Cuts' },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      className={`segmented-btn ${mixMode === m.id ? 'active' : ''}`}
-                      onClick={() => setMixMode(m.id)}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
+              {/* Mix Count Presets + Custom Numeric (5..500) + Depth */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Tracks:</span>
+                  <div className="aqua-segmented">
+                    {TRACK_COUNT_PRESETS.map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={limit === n ? 'active' : ''}
+                        onClick={() => setLimit(n)}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
+                    <span style={{ fontSize: 10.5, color: '#475569' }}>Custom:</span>
+                    <input
+                      ref={customLimitInputRef}
+                      type="number"
+                      min={5}
+                      max={500}
+                      className="aqua-input"
+                      style={{ width: 62, fontSize: 11.5, padding: '2px 6px', fontFamily: 'var(--font-mono)' }}
+                      value={limit}
+                      onChange={(e) => setLimit(clampLimit(Number(e.target.value)))}
+                    />
+                  </div>
                 </div>
-                <div className="segmented-group" title="Target Track Count">
-                  {([25, 50] as const).map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      className={`segmented-btn ${limit === cnt ? 'active' : ''}`}
-                      onClick={() => setLimit(cnt)}
-                    >
-                      {cnt}
-                    </button>
-                  ))}
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Mix Depth:</span>
+                  <select
+                    className="aqua-input"
+                    style={{ fontSize: 11, padding: '2px 7px' }}
+                    value={mixMode}
+                    onChange={(e) => setMixMode(e.target.value as 'hits' | 'balanced' | 'deep')}
+                  >
+                    <option value="hits">Hits</option>
+                    <option value="balanced">Balanced</option>
+                    <option value="deep">Deep Cuts</option>
+                  </select>
                 </div>
               </div>
             </div>
 
-            {/* TIER 1: BASIC SLIDERS */}
-            {tier === 'basic' && (
-              <div className="epod-capacity-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <div>
-                    <strong style={{ fontSize: 12.5 }}>Basic Discovery Sliders</strong>
-                    <div style={{ fontSize: 11, color: '#475569' }}>
-                      Adjust how strongly each musical dimension influences eGenius Radio selection.
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="aqua-btn"
-                      onClick={() => {
-                        setAdvCfg(basicToAdvanced(basicCfg));
-                        setTier('advanced');
-                      }}
-                    >
-                      Fork to Advanced
-                    </button>
-                    <button
-                      type="button"
-                      className="aqua-btn"
-                      onClick={() => {
-                        setFormulaCfg(advancedToFormula(basicToAdvanced(basicCfg)));
-                        setTier('formula');
-                      }}
-                    >
-                      Fork to Formula
-                    </button>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                  {(
-                    [
-                      {
-                        key: 'sonicSimilarity' as const,
-                        label: 'Sonic Similarity (bliss-rs CSLS)',
-                        hint: 'Acoustic timbre, energy, tempo, and dynamics match',
-                      },
-                      {
-                        key: 'genreCohesion' as const,
-                        label: 'Genre Matrix (Asymmetric Cosine)',
-                        hint: 'Co-occurrence subgenre closeness across your library',
-                      },
-                      {
-                        key: 'sceneDiscovery' as const,
-                        label: 'Scene / Artist Graph (LB + MB)',
-                        hint: 'Hop-1 & Hop-2 related artists and ListenBrainz radio graph',
-                      },
-                      {
-                        key: 'eraProximity' as const,
-                        label: 'Era Proximity',
-                        hint: 'Release-year closeness to the seed recording',
-                      },
-                      {
-                        key: 'popularityBias' as const,
-                        label: 'Deep-Cut Rarity / Popularity',
-                        hint: 'Artist relative popularity & sublinear crate-digging lift',
-                      },
-                      {
-                        key: 'personalTaste' as const,
-                        label: 'Personal Taste Likeliness',
-                        hint: 'Your loves, dislikes, stars, and replay affinity profile',
-                      },
-                    ] as const
-                  ).map((item) => (
-                    <div
-                      key={item.key}
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: '#ffffff',
-                        border: '1px solid #cbd5e1',
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                        <span style={{ fontWeight: 700, fontSize: 11.5 }}>{item.label}</span>
-                        <span
-                          style={{
-                            fontFamily: 'var(--font-mono)',
-                            fontSize: 11,
-                            fontWeight: 700,
-                            color: '#1d4ed8',
-                            background: '#dbeafe',
-                            padding: '1px 6px',
-                            borderRadius: 4,
-                          }}
-                        >
-                          {basicCfg[item.key]}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        className="aqua-slider"
-                        min={0}
-                        max={100}
-                        step={5}
-                        value={basicCfg[item.key]}
-                        onChange={(e) =>
-                          setBasicCfg((prev) => ({ ...prev, [item.key]: Number(e.target.value) }))
-                        }
-                      />
-                      <div style={{ fontSize: 10.5, color: '#64748b', marginTop: 4 }}>{item.hint}</div>
-                    </div>
-                  ))}
-                </div>
+            {showSaveAsBox && (
+              <div
+                style={{
+                  margin: '10px 14px 0',
+                  padding: 10,
+                  borderRadius: 6,
+                  background: '#eef4ff',
+                  border: '1px solid #93c5fd',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <input
+                  type="text"
+                  className="aqua-input"
+                  placeholder="Profile Name..."
+                  value={saveAsName}
+                  onChange={(e) => setSaveAsName(e.target.value)}
+                  style={{ flex: '1 1 180px' }}
+                />
+                <input
+                  type="text"
+                  className="aqua-input"
+                  placeholder="Short description (optional)"
+                  value={saveAsDesc}
+                  onChange={(e) => setSaveAsDesc(e.target.value)}
+                  style={{ flex: '2 1 220px' }}
+                />
+                <button
+                  type="button"
+                  className="aqua-btn primary"
+                  disabled={busy}
+                  onClick={() => void handleSaveProfile(true, false)}
+                >
+                  Create Profile
+                </button>
+                <button type="button" className="aqua-btn" onClick={() => setShowSaveAsBox(false)}>
+                  Cancel
+                </button>
               </div>
             )}
 
-            {/* TIER 2: ADVANCED CONTROLS */}
-            {tier === 'advanced' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="epod-capacity-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <strong style={{ fontSize: 12 }}>Signal Weights &amp; Acoustic Debiasing</strong>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="aqua-btn"
-                        onClick={() => {
-                          setFormulaCfg(advancedToFormula(advCfg));
-                          setTier('formula');
-                        }}
-                      >
-                        Fork to JSON Formula
-                      </button>
-                      <button
-                        type="button"
-                        className="aqua-btn"
-                        onClick={() => {
-                          setScriptCfg(advancedToScript(advCfg));
-                          setTier('script');
-                        }}
-                      >
-                        Fork to Custom Script
-                      </button>
+            {/* Main Workbench Scroll Area */}
+            <div style={{ flex: 1, overflowY: 'auto', padding: '12px 14px' }}>
+              {/* Dynamic Engine Options Banner */}
+              <div
+                className="prefs-card"
+                style={{
+                  marginBottom: 10,
+                  padding: '8px 12px',
+                  background: '#ffffff',
+                  borderColor: '#cbd5e1',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>
+                      {ENGINE_META[engine].name}
                     </div>
+                    <div style={{ fontSize: 11, color: '#475569' }}>{ENGINE_META[engine].desc}</div>
                   </div>
+                  {engine === 'bliss_acoustic' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Path:
+                        <select
+                          className="aqua-input"
+                          style={{ marginLeft: 5, fontSize: 11, padding: '2px 6px' }}
+                          value={blissMode}
+                          onChange={(e) => setBlissMode(e.target.value as BlissPathMode)}
+                        >
+                          <option value="seed_anchored">Seed-Anchored</option>
+                          <option value="chained_path">Chained DJ Path (A→B→C)</option>
+                        </select>
+                      </label>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Metric:
+                        <select
+                          className="aqua-input"
+                          style={{ marginLeft: 5, fontSize: 11, padding: '2px 6px' }}
+                          value={blissMetric}
+                          onChange={(e) => setBlissMetric(e.target.value as BlissDistanceMetric)}
+                        >
+                          <option value="cosine">Cosine (Timbre/CSLS)</option>
+                          <option value="euclidean">Euclidean 8D</option>
+                        </select>
+                      </label>
+                    </div>
+                  )}
+                  {engine === 'listenbrainz_radio' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontSize: 11, fontWeight: 600 }}>LB Discovery Mode:</span>
+                      <div className="aqua-segmented">
+                        {(['easy', 'medium', 'hard'] as ListenBrainzRadioMode[]).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={lbRadioMode === m ? 'active' : ''}
+                            onClick={() => setLbRadioMode(m)}
+                            style={{ textTransform: 'capitalize' }}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 }}>
-                    {(
-                      [
-                        ['wSonic', 'Sonic Weight'],
-                        ['wGenre', 'Genre Weight'],
-                        ['wScene', 'Scene Weight'],
-                        ['wPopularity', 'Popularity Weight'],
-                        ['wEra', 'Era Weight'],
-                        ['wTaste', 'User Taste Weight'],
-                        ['wVariant', 'Variant Parity'],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <div
-                        key={key}
-                        style={{
-                          padding: '6px 8px',
-                          background: '#ffffff',
-                          border: '1px solid #cbd5e1',
-                          borderRadius: 5,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, fontWeight: 700 }}>
-                          <span>{label}</span>
-                          <span style={{ fontFamily: 'var(--font-mono)', color: '#1d4ed8' }}>
-                            {advCfg[key].toFixed(2)}
+              {/* Stage 1: Genius Mix */}
+              {tier === 'basic' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div
+                    className="prefs-card"
+                    style={{ padding: 12, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 16px' }}
+                  >
+                    {(engine === 'bliss_acoustic'
+                      ? ([
+                          ['sonicSimilarity', '8D Acoustic Similarity (bliss-rs)', 'Energy, tempo, timbre, grit & brightness'],
+                          ['genreCohesion', 'Genre Guardrail', 'Prevents extreme genre whiplash during acoustic walks'],
+                          ['eraProximity', 'Era Proximity', 'Release year closeness to seed'],
+                          ['personalTaste', 'Personal Taste Affinity', 'Owned ♥ / ⊘ & user rating resonance'],
+                        ] as const)
+                      : engine === 'listenbrainz_radio'
+                      ? ([
+                          ['sceneDiscovery', 'LB Radio Similarity Weight', 'Adheres closely to /1/lb-radio/ community scores'],
+                          ['genreCohesion', 'Subgenre Cohesion', 'Tightens Asymmetric Cosine tag intersection'],
+                          ['popularityBias', 'Mainstream vs Deep Cuts', 'Balances top plays vs deeper album cuts'],
+                          ['sonicSimilarity', 'Sonic DNA Tiebreaker', 'Orders Radio hits using local acoustic vectors'],
+                          ['personalTaste', 'Personal Taste Affinity', 'Boosts owned ♥ & highly rated artists'],
+                        ] as const)
+                      : ([
+                          ['sonicSimilarity', 'Sonic Similarity', '8D bliss-rs acoustic match & BPM coherence'],
+                          ['genreCohesion', 'Genre Matrix', 'Subgenre Asymmetric Cosine adjacency tightness'],
+                          ['sceneDiscovery', 'Scene / Artist Graph', 'ListenBrainz & MusicBrainz Hop-1/Hop-2 bridges'],
+                          ['popularityBias', 'Deep-Cut Rarity Bias', 'Higher values boost popular tracks; lower favors rarities'],
+                          ['eraProximity', 'Era Proximity', 'Release-year closeness to the seed track'],
+                          ['personalTaste', 'Personal Taste', 'User ♥ / ⊘ feedback, ratings & replay history'],
+                        ] as const)
+                    ).map(([key, label, hint]) => (
+                      <div key={key} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: 11.5, fontWeight: 700, color: '#1e293b' }}>{label}</span>
+                          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, fontWeight: 700, color: '#1d4ed8' }}>
+                            {basicCfg[key]}%
                           </span>
                         </div>
                         <input
                           type="range"
-                          className="aqua-slider"
                           min={0}
-                          max={1}
-                          step={0.05}
-                          value={advCfg[key]}
+                          max={100}
+                          value={basicCfg[key]}
                           onChange={(e) =>
-                            setAdvCfg((prev) => ({ ...prev, [key]: Number(e.target.value) }))
+                            setBasicCfg((prev) => ({ ...prev, [key]: Number(e.target.value) }))
                           }
                         />
+                        <span style={{ fontSize: 10, color: '#64748b' }}>{hint}</span>
                       </div>
                     ))}
                   </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      onClick={() => handleTierSwitch('advanced')}
+                    >
+                      <Sliders size={11} /> Promote to Tone Board &rarr;
+                    </button>
+                  </div>
                 </div>
+              )}
 
-                <div className="epod-capacity-card">
-                  <strong style={{ display: 'block', fontSize: 12, marginBottom: 8 }}>
-                    Normalization &amp; Sequencing Rules
-                  </strong>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
-                        Genre Matrix Normalization:
-                      </label>
-                      <select
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={advCfg.genreMode || 'asym_cosine'}
-                        onChange={(e) =>
-                          setAdvCfg((p) => ({
-                            ...p,
-                            genreMode: e.target.value as 'raw' | 'pmi' | 'asym_cosine',
-                          }))
-                        }
-                      >
-                        <option value="asym_cosine">Asymmetric Cosine (Recommended)</option>
-                        <option value="pmi">Pointwise Mutual Info (PMI)</option>
-                        <option value="raw">Raw Weighted Jaccard</option>
-                      </select>
-                      {(advCfg.genreMode || 'asym_cosine') === 'asym_cosine' && (
-                        <div style={{ marginTop: 6 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5 }}>
-                            <span>Asymmetry Alpha:</span>
-                            <code>{advCfg.alpha.toFixed(2)}</code>
+              {/* Stage 2: Tone Board */}
+              {tier === 'advanced' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="prefs-card" style={{ padding: 12 }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 8 }}>
+                      Multi-Signal Engine Weights &amp; Distance Math
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
+                      {(
+                        [
+                          ['wSonic', 'Sonic'],
+                          ['wGenre', 'Genre'],
+                          ['wScene', 'Scene'],
+                          ['wPopularity', 'Popularity'],
+                          ['wEra', 'Era'],
+                          ['wTaste', 'User Taste'],
+                          ['wVariant', 'Variant'],
+                          ['alpha', 'Asym Alpha'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <div key={key}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, fontWeight: 600 }}>
+                            <span>{label}</span>
+                            <span style={{ fontFamily: 'var(--font-mono)' }}>{Number(advCfg[key]).toFixed(2)}</span>
                           </div>
                           <input
                             type="range"
-                            className="aqua-slider"
                             min={0}
                             max={1}
                             step={0.05}
-                            value={advCfg.alpha}
+                            value={advCfg[key]}
                             onChange={(e) =>
-                              setAdvCfg((p) => ({ ...p, alpha: Number(e.target.value) }))
+                              setAdvCfg((p) => ({ ...p, [key]: Number(e.target.value) }))
                             }
+                            style={{ width: '100%' }}
                           />
                         </div>
-                      )}
+                      ))}
                     </div>
 
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
-                        Popularity Scaling Mode:
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(3, 1fr)',
+                        gap: 8,
+                        marginTop: 10,
+                        paddingTop: 10,
+                        borderTop: '1px solid #e2e8f0',
+                      }}
+                    >
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Genre Metric
+                        <select
+                          className="aqua-input"
+                          style={{ width: '100%', marginTop: 3 }}
+                          value={advCfg.genreMode}
+                          onChange={(e) =>
+                            setAdvCfg((p) => ({
+                              ...p,
+                              genreMode: e.target.value as 'raw' | 'pmi' | 'asym_cosine',
+                            }))
+                          }
+                        >
+                          <option value="asym_cosine">Asymmetric Cosine</option>
+                          <option value="pmi">PMI Co-occurrence</option>
+                          <option value="raw">Raw Weighted Jaccard</option>
+                        </select>
                       </label>
-                      <select
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={advCfg.popMode}
-                        onChange={(e) =>
-                          setAdvCfg((p) => ({ ...p, popMode: e.target.value as 'linear' | 'log_ratio' }))
-                        }
-                      >
-                        <option value="linear">Relative Depth Curve (linear)</option>
-                        <option value="log_ratio">Sublinear Log-Ratio (log_ratio)</option>
-                      </select>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600, margin: '8px 0 3px' }}>
-                        Sonic Normalization:
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Popularity Scaling
+                        <select
+                          className="aqua-input"
+                          style={{ width: '100%', marginTop: 3 }}
+                          value={advCfg.popMode}
+                          onChange={(e) =>
+                            setAdvCfg((p) => ({ ...p, popMode: e.target.value as 'linear' | 'log_ratio' }))
+                          }
+                        >
+                          <option value="log_ratio">Sublinear Log Ratio</option>
+                          <option value="linear">Relative Linear</option>
+                        </select>
                       </label>
-                      <select
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={advCfg.normalization}
-                        onChange={(e) =>
-                          setAdvCfg((p) => ({
-                            ...p,
-                            normalization: e.target.value as 'relative' | 'absolute',
-                          }))
-                        }
-                      >
-                        <option value="relative">Relative Library Z-Score Zoom</option>
-                        <option value="absolute">Absolute Cosine Space</option>
-                      </select>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Vector Normalization
+                        <select
+                          className="aqua-input"
+                          style={{ width: '100%', marginTop: 3 }}
+                          value={advCfg.normalization}
+                          onChange={(e) =>
+                            setAdvCfg((p) => ({
+                              ...p,
+                              normalization: e.target.value as 'relative' | 'absolute',
+                            }))
+                          }
+                        >
+                          <option value="relative">Z-Score (Library Relative)</option>
+                          <option value="absolute">Raw Cosine Vector</option>
+                        </select>
+                      </label>
                     </div>
 
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                        <div>
-                          <label style={{ display: 'block', fontSize: 10.5, fontWeight: 600 }}>
-                            Min Artist Gap:
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            max={25}
-                            className="aqua-input"
-                            style={{ width: '100%' }}
-                            value={advCfg.minArtistGap}
-                            onChange={(e) =>
-                              setAdvCfg((p) => ({ ...p, minArtistGap: Number(e.target.value) || 0 }))
-                            }
-                          />
-                        </div>
-                        <div>
-                          <label style={{ display: 'block', fontSize: 10.5, fontWeight: 600 }}>
-                            Max Per Album:
-                          </label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={10}
-                            className="aqua-input"
-                            style={{ width: '100%' }}
-                            value={advCfg.maxPerAlbum}
-                            onChange={(e) =>
-                              setAdvCfg((p) => ({ ...p, maxPerAlbum: Math.max(1, Number(e.target.value) || 1) }))
-                            }
-                          />
-                        </div>
-                      </div>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, cursor: 'pointer' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, marginTop: 10, alignItems: 'center' }}>
+                      <label style={{ fontSize: 11, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <input
                           type="checkbox"
                           checked={advCfg.useCsls}
                           onChange={(e) => setAdvCfg((p) => ({ ...p, useCsls: e.target.checked }))}
                         />
-                        <span>Use CSLS Hubness Debiasing</span>
+                        CSLS Hubness Debiasing
                       </label>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, cursor: 'pointer' }}>
+                      <label style={{ fontSize: 11, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <input
                           type="checkbox"
-                          checked={advCfg.excludeLive !== false}
+                          checked={advCfg.excludeLive}
                           onChange={(e) => setAdvCfg((p) => ({ ...p, excludeLive: e.target.checked }))}
                         />
-                        <span>Exclude Live Versions</span>
+                        Exclude Live Versions
                       </label>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, cursor: 'pointer' }}>
+                      <label style={{ fontSize: 11, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <input
                           type="checkbox"
-                          checked={advCfg.excludeInstrumental !== false}
+                          checked={advCfg.excludeInstrumental}
                           onChange={(e) =>
                             setAdvCfg((p) => ({ ...p, excludeInstrumental: e.target.checked }))
                           }
                         />
-                        <span>Exclude Instrumentals</span>
+                        Exclude Instrumentals
+                      </label>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Min Artist Gap:
+                        <input
+                          type="number"
+                          min={0}
+                          max={25}
+                          className="aqua-input"
+                          style={{ width: 54, marginLeft: 5 }}
+                          value={advCfg.minArtistGap}
+                          onChange={(e) =>
+                            setAdvCfg((p) => ({ ...p, minArtistGap: Math.max(0, Number(e.target.value) || 0) }))
+                          }
+                        />
+                      </label>
+                      <label style={{ fontSize: 11, fontWeight: 600 }}>
+                        Max/Album:
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          className="aqua-input"
+                          style={{ width: 54, marginLeft: 5 }}
+                          value={advCfg.maxPerAlbum}
+                          onChange={(e) =>
+                            setAdvCfg((p) => ({ ...p, maxPerAlbum: Math.max(1, Number(e.target.value) || 1) }))
+                          }
+                        />
                       </label>
                     </div>
                   </div>
-                </div>
-              </div>
-            )}
-
-            {/* TIER 3: FORMULA & CUSTOM SCRIPT EDITOR */}
-            {isTier3 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="epod-capacity-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
-                    <div className="segmented-group">
-                      <button
-                        type="button"
-                        className={`segmented-btn ${tier === 'formula' ? 'active' : ''}`}
-                        onClick={() => setTier('formula')}
-                      >
-                        JSON Formula (filter + score)
-                      </button>
-                      <button
-                        type="button"
-                        className={`segmented-btn ${tier === 'script' ? 'active' : ''}`}
-                        onClick={() => setTier('script')}
-                      >
-                        Custom Script (let / if-else / return)
-                      </button>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <button
-                        type="button"
-                        className="aqua-btn"
-                        onClick={() => void runValidation()}
-                      >
-                        Validate AST
-                      </button>
-                      {validationState.checking ? (
-                        <span style={{ fontSize: 11, color: '#475569' }}>Checking AST...</span>
-                      ) : validationState.valid ? (
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 700,
-                            padding: '2px 8px',
-                            borderRadius: 10,
-                            background: '#dcfce7',
-                            color: '#166534',
-                            border: '1px solid #86efac',
-                          }}
-                        >
-                          Valid AST ({validationState.nodeCount ?? 0} nodes · sample: {validationState.sampleOutput ?? 0})
-                        </span>
-                      ) : (
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 700,
-                            padding: '2px 8px',
-                            borderRadius: 10,
-                            background: '#fee2e2',
-                            color: '#b91c1c',
-                            border: '1px solid #fca5a5',
-                          }}
-                        >
-                          Syntax / Sandbox Error
-                        </span>
-                      )}
-                    </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      onClick={() => handleTierSwitch('formula')}
+                    >
+                      <Code2 size={11} /> Export to Studio Console &rarr;
+                    </button>
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      onClick={() => handleTierSwitch('script')}
+                    >
+                      <Code2 size={11} /> Export to Custom DSP &rarr;
+                    </button>
                   </div>
+                </div>
+              )}
 
-                  {tier === 'formula' ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div>
-                        <label style={{ display: 'block', fontSize: 11, fontWeight: 700, marginBottom: 3 }}>
-                          Filter Expression (0 excludes track, optional):
-                        </label>
-                        <input
-                          ref={filterInputRef}
-                          className="aqua-input"
-                          style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
-                          placeholder="user.loved != -1 && sonic.csls >= 0.35"
-                          value={formulaCfg.filter || ''}
-                          onFocus={() => setActiveField('filter')}
-                          onChange={(e) => setFormulaCfg((p) => ({ ...p, filter: e.target.value }))}
-                        />
-                      </div>
-                      <div>
-                        <label style={{ display: 'block', fontSize: 11, fontWeight: 700, marginBottom: 3 }}>
-                          Score Expression:
-                        </label>
-                        <textarea
-                          ref={scoreTextareaRef}
-                          className="aqua-input"
-                          rows={4}
-                          style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: 11.5, resize: 'vertical' }}
-                          value={formulaCfg.score}
-                          onFocus={() => setActiveField('score')}
-                          onChange={(e) => setFormulaCfg((p) => ({ ...p, score: e.target.value }))}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', gap: 12 }}>
+              {/* Stages 3 & 4: Studio Console & Custom DSP */}
+              {(tier === 'formula' || tier === 'script') && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="prefs-card" style={{ padding: 10 }}>
+                    {tier === 'formula' ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                         <div>
-                          <label style={{ fontSize: 11, fontWeight: 600, marginRight: 6 }}>Min Artist Gap:</label>
+                          <label style={{ display: 'block', fontSize: 11, fontWeight: 700, marginBottom: 3 }}>
+                            Boolean Candidate Filter Expression (optional):
+                          </label>
                           <input
-                            type="number"
-                            min={0}
-                            max={25}
+                            ref={filterInputRef}
+                            type="text"
                             className="aqua-input"
-                            style={{ width: 64 }}
-                            value={formulaCfg.minArtistGap ?? 8}
-                            onChange={(e) =>
-                              setFormulaCfg((p) => ({ ...p, minArtistGap: Number(e.target.value) || 0 }))
-                            }
+                            style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: 11.5 }}
+                            value={formulaCfg.filter || ''}
+                            onFocus={() => setActiveField('filter')}
+                            onChange={(e) => setFormulaCfg((p) => ({ ...p, filter: e.target.value }))}
                           />
                         </div>
                         <div>
-                          <label style={{ fontSize: 11, fontWeight: 600, marginRight: 6 }}>Max Per Album:</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={10}
+                          <label style={{ display: 'block', fontSize: 11, fontWeight: 700, marginBottom: 3 }}>
+                            Candidate Ranking Formula Expression:
+                          </label>
+                          <textarea
+                            ref={scoreTextareaRef}
                             className="aqua-input"
-                            style={{ width: 64 }}
-                            value={formulaCfg.maxPerAlbum ?? 1}
-                            onChange={(e) =>
-                              setFormulaCfg((p) => ({
-                                ...p,
-                                maxPerAlbum: Math.max(1, Number(e.target.value) || 1),
-                              }))
-                            }
+                            rows={4}
+                            style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: 11.5, resize: 'vertical' }}
+                            value={formulaCfg.score}
+                            onFocus={() => setActiveField('score')}
+                            onChange={(e) => setFormulaCfg((p) => ({ ...p, score: e.target.value }))}
                           />
                         </div>
+                        <div style={{ display: 'flex', gap: 14 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600 }}>
+                            Min Artist Gap:{' '}
+                            <input
+                              type="number"
+                              min={0}
+                              max={25}
+                              className="aqua-input"
+                              style={{ width: 58 }}
+                              value={formulaCfg.minArtistGap ?? 8}
+                              onChange={(e) =>
+                                setFormulaCfg((p) => ({ ...p, minArtistGap: Number(e.target.value) || 0 }))
+                              }
+                            />
+                          </label>
+                          <label style={{ fontSize: 11, fontWeight: 600 }}>
+                            Max Per Album:{' '}
+                            <input
+                              type="number"
+                              min={1}
+                              max={10}
+                              className="aqua-input"
+                              style={{ width: 58 }}
+                              value={formulaCfg.maxPerAlbum ?? 1}
+                              onChange={(e) =>
+                                setFormulaCfg((p) => ({
+                                  ...p,
+                                  maxPerAlbum: Math.max(1, Number(e.target.value) || 1),
+                                }))
+                              }
+                            />
+                          </label>
+                        </div>
                       </div>
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div>
-                        <label style={{ display: 'block', fontSize: 11, fontWeight: 700, marginBottom: 3 }}>
-                          Sandboxed Custom Script (`let` / `if-else` / `return`; score &le; 0 excludes):
-                        </label>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <label style={{ fontSize: 11, fontWeight: 700 }}>
+                            Sandboxed Custom DSP Script (score &le; 0 excludes; press Ctrl+Enter to update preview):
+                          </label>
+                          <button
+                            type="button"
+                            className="aqua-btn primary"
+                            style={{ padding: '2px 8px', fontSize: 11 }}
+                            disabled={previewLoading}
+                            onClick={() => void runLivePreview()}
+                          >
+                            <Play size={10} /> Refresh Preview
+                          </button>
+                        </div>
                         <textarea
                           ref={scriptTextareaRef}
                           className="aqua-input"
@@ -1288,130 +1515,366 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                           style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: 11.5, resize: 'vertical' }}
                           value={scriptCfg.code}
                           onFocus={() => setActiveField('script')}
+                          onKeyDown={(e) => {
+                            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void runLivePreview();
+                            }
+                          }}
                           onChange={(e) => setScriptCfg((p) => ({ ...p, code: e.target.value }))}
                         />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(scriptCfg.includeDisliked)}
-                            onChange={(e) =>
-                              setScriptCfg((p) => ({ ...p, includeDisliked: e.target.checked }))
-                            }
-                          />
-                          <span>Pass Disliked (`user.loved == -1`) tracks to script (override hard exclusion)</span>
-                        </label>
-                        <div style={{ display: 'flex', gap: 10 }}>
-                          <div>
-                            <label style={{ fontSize: 11, fontWeight: 600, marginRight: 5 }}>Min Gap:</label>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>
                             <input
-                              type="number"
-                              min={0}
-                              max={25}
-                              className="aqua-input"
-                              style={{ width: 60 }}
-                              value={scriptCfg.minArtistGap ?? 8}
+                              type="checkbox"
+                              checked={Boolean(scriptCfg.includeDisliked)}
                               onChange={(e) =>
-                                setScriptCfg((p) => ({ ...p, minArtistGap: Number(e.target.value) || 0 }))
+                                setScriptCfg((p) => ({ ...p, includeDisliked: e.target.checked }))
                               }
                             />
-                          </div>
-                          <div>
-                            <label style={{ fontSize: 11, fontWeight: 600, marginRight: 5 }}>Max/Album:</label>
-                            <input
-                              type="number"
-                              min={1}
-                              max={10}
-                              className="aqua-input"
-                              style={{ width: 60 }}
-                              value={scriptCfg.maxPerAlbum ?? 1}
-                              onChange={(e) =>
-                                setScriptCfg((p) => ({
-                                  ...p,
-                                  maxPerAlbum: Math.max(1, Number(e.target.value) || 1),
-                                }))
-                              }
-                            />
+                            <span>Pass Disliked (`user.loved == -1`) tracks to script</span>
+                          </label>
+                          <div style={{ display: 'flex', gap: 10 }}>
+                            <label style={{ fontSize: 11, fontWeight: 600 }}>
+                              Min Gap:{' '}
+                              <input
+                                type="number"
+                                min={0}
+                                max={25}
+                                className="aqua-input"
+                                style={{ width: 56 }}
+                                value={scriptCfg.minArtistGap ?? 8}
+                                onChange={(e) =>
+                                  setScriptCfg((p) => ({ ...p, minArtistGap: Number(e.target.value) || 0 }))
+                                }
+                              />
+                            </label>
+                            <label style={{ fontSize: 11, fontWeight: 600 }}>
+                              Max/Album:{' '}
+                              <input
+                                type="number"
+                                min={1}
+                                max={10}
+                                className="aqua-input"
+                                style={{ width: 56 }}
+                                value={scriptCfg.maxPerAlbum ?? 1}
+                                onChange={(e) =>
+                                  setScriptCfg((p) => ({
+                                    ...p,
+                                    maxPerAlbum: Math.max(1, Number(e.target.value) || 1),
+                                  }))
+                                }
+                              />
+                            </label>
                           </div>
                         </div>
                       </div>
-                    </div>
-                  )}
-
-                  {!validationState.valid && validationState.error && (
-                    <div
-                      style={{
-                        marginTop: 8,
-                        padding: '6px 10px',
-                        borderRadius: 5,
-                        background: '#fef2f2',
-                        border: '1px solid #fca5a5',
-                        color: '#991b1b',
-                        fontFamily: 'var(--font-mono)',
-                        fontSize: 11,
-                      }}
-                    >
-                      {validationState.error}
-                    </div>
-                  )}
-
-                  {/* Collapsible Reference Pill Bar */}
-                  <div style={{ marginTop: 10, borderTop: '1px solid #cbd5e1', paddingTop: 8 }}>
-                    <button
-                      type="button"
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: 0,
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        color: '#334155',
-                      }}
-                      onClick={() => setShowRefBar((p) => !p)}
-                    >
-                      {showRefBar ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                      Available Variables &amp; Math Functions Reference (click token to insert)
-                    </button>
-                    {showRefBar && (
-                      <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 5 }}>
-                        {VARIABLE_REFERENCE_GROUPS.map((grp) => (
-                          <div key={grp.label} style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-                            <span style={{ fontSize: 10, fontWeight: 700, color: '#64748b', minWidth: 78 }}>
-                              {grp.label}
-                            </span>
-                            {grp.tokens.map((tok) => (
-                              <button
-                                key={tok}
-                                type="button"
-                                className="aqua-btn"
-                                style={{
-                                  padding: '1px 6px',
-                                  fontSize: 10,
-                                  fontFamily: 'var(--font-mono)',
-                                  background: '#ffffff',
-                                }}
-                                onClick={() => insertTokenAtCursor(tok)}
-                              >
-                                {tok}
-                              </button>
-                            ))}
-                          </div>
-                        ))}
-                      </div>
                     )}
+
+                    {/* Validation Badge */}
+                    <div style={{ marginTop: 8, fontSize: 11 }}>
+                      {validationState.valid ? (
+                        <span style={{ color: '#15803d', fontWeight: 600 }}>
+                          ✓ AST Valid ({validationState.nodeCount ?? 0} nodes
+                          {typeof validationState.sampleOutput === 'number'
+                            ? ` · sample = ${validationState.sampleOutput.toFixed(3)}`
+                            : ''}
+                          )
+                        </span>
+                      ) : (
+                        <div
+                          style={{
+                            padding: '5px 8px',
+                            borderRadius: 5,
+                            background: '#fef2f2',
+                            border: '1px solid #fca5a5',
+                            color: '#991b1b',
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                        >
+                          {validationState.error}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Variable & Function Pills */}
+                    <div style={{ marginTop: 8, borderTop: '1px solid #cbd5e1', paddingTop: 7 }}>
+                      <button
+                        type="button"
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          padding: 0,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: '#334155',
+                        }}
+                        onClick={() => setShowRefBar((p) => !p)}
+                      >
+                        {showRefBar ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        Cross-Engine Variables &amp; Math Functions (click to insert)
+                      </button>
+                      {showRefBar && (
+                        <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                          {VARIABLE_REFERENCE_GROUPS.map((grp) => (
+                            <div key={grp.label} style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 10, fontWeight: 700, color: '#64748b', minWidth: 96 }}>
+                                {grp.label}
+                              </span>
+                              {grp.tokens.map((tok) => (
+                                <button
+                                  key={tok}
+                                  type="button"
+                                  className="aqua-btn"
+                                  style={{
+                                    padding: '1px 5px',
+                                    fontSize: 9.5,
+                                    fontFamily: 'var(--font-mono)',
+                                    background: '#ffffff',
+                                  }}
+                                  onClick={() => insertTokenAtCursor(tok)}
+                                >
+                                  {tok}
+                                </button>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
+              )}
+            </div>
+          </div>
+
+          {/* Column 3: Live "Genius Preview" Sidebar */}
+          <div
+            style={{
+              width: 315,
+              flexShrink: 0,
+              background: '#eef2f7',
+              display: 'flex',
+              flexDirection: 'column',
+              minHeight: 0,
+            }}
+          >
+            <div
+              style={{
+                padding: '9px 12px',
+                borderBottom: '1px solid #c2cad6',
+                background: 'linear-gradient(180deg, #e7ecf3 0%, #d8e0eb 100%)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#1e293b', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Sparkles size={12} color="#1d4ed8" /> Genius Preview (Top 20)
+                </span>
+                <button
+                  type="button"
+                  className="aqua-btn"
+                  style={{ padding: '1px 7px', fontSize: 10.5 }}
+                  disabled={previewLoading || !previewSeedTrack}
+                  onClick={() => void runLivePreview()}
+                  title="Recompute live preview"
+                >
+                  <RefreshCw size={10} /> Refresh
+                </button>
+              </div>
+              {!seedTrack && libraryTracks && libraryTracks.length > 0 ? (
+                <select
+                  className="aqua-input"
+                  style={{ width: '100%', fontSize: 10.5, padding: '2px 6px' }}
+                  value={previewSeedId}
+                  onChange={(e) => {
+                    prevRankMapRef.current = new Map();
+                    setRankDeltas(new Map());
+                    setPreviewSeedId(Number(e.target.value));
+                  }}
+                >
+                  {libraryTracks.slice(0, 60).map((t) => (
+                    <option key={t.id} value={t.id}>
+                      Seed: {t.title} — {t.artist}
+                    </option>
+                  ))}
+                </select>
+              ) : previewSeedTrack ? (
+                <div
+                  style={{
+                    fontSize: 10.5,
+                    color: '#475569',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  Seed: <strong>{previewSeedTrack.title}</strong> ({previewSeedTrack.artist})
+                </div>
+              ) : null}
+            </div>
+
+            {previewError && (
+              <div
+                style={{
+                  margin: '8px 10px 0',
+                  padding: '6px 8px',
+                  borderRadius: 5,
+                  background: '#fef2f2',
+                  border: '1px solid #fca5a5',
+                  color: '#991b1b',
+                  fontSize: 10.5,
+                  fontFamily: 'var(--font-mono)',
+                }}
+              >
+                {previewError}
+              </div>
+            )}
+
+            <div style={{ flex: 1, overflowY: 'auto', padding: '6px 8px' }}>
+              {!previewSeedTrack ? (
+                <div style={{ padding: 12, fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>
+                  Select a seed track to preview engine matches.
+                </div>
+              ) : previewLoading && !previewData ? (
+                <div style={{ padding: 12, fontSize: 11, color: '#475569' }}>
+                  Auditioning top candidates...
+                </div>
+              ) : previewData && previewData.tracks.length === 0 ? (
+                <div style={{ padding: 12, fontSize: 11, color: '#64748b' }}>
+                  No candidates matched current filter/engine rules.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {(previewData?.tracks || []).map((tr, idx) => {
+                    const isSeed = tr.id === previewSeedTrack.id;
+                    const score = isSeed ? 1.0 : previewScoreMap.get(tr.id);
+                    const delta = rankDeltas.get(tr.id);
+                    const reasonText = isSeed
+                      ? 'Seed track'
+                      : previewReasonMap.get(tr.id) || tr.genre || '';
+                    return (
+                      <div
+                        key={tr.id}
+                        title={reasonText}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '5px 7px',
+                          borderRadius: 5,
+                          background: idx % 2 === 0 ? '#ffffff' : '#edf3fe',
+                          border: isSeed ? '1px solid #60a5fa' : '1px solid #dbe2ec',
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 18,
+                            fontSize: 10,
+                            fontFamily: 'var(--font-mono)',
+                            color: '#64748b',
+                            textAlign: 'right',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {idx + 1}
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 700,
+                              color: '#0f172a',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {tr.title}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 10,
+                              color: '#475569',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {tr.artist}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, flexShrink: 0 }}>
+                          <span
+                            style={{
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: 10,
+                              fontWeight: 700,
+                              color: '#1e40af',
+                              background: '#dbeafe',
+                              padding: '0 5px',
+                              borderRadius: 8,
+                            }}
+                          >
+                            {score != null ? score.toFixed(2) : '—'}
+                          </span>
+                          {delta !== undefined && delta !== 0 && (
+                            <span
+                              style={{
+                                fontSize: 9,
+                                fontWeight: 700,
+                                padding: '0 4px',
+                                borderRadius: 6,
+                                background:
+                                  delta === 'NEW'
+                                    ? '#fef3c7'
+                                    : delta > 0
+                                    ? '#dcfce7'
+                                    : '#fee2e2',
+                                color:
+                                  delta === 'NEW'
+                                    ? '#92400e'
+                                    : delta > 0
+                                    ? '#166534'
+                                    : '#991b1b',
+                              }}
+                            >
+                              {delta === 'NEW' ? 'NEW' : delta > 0 ? `▲ +${delta}` : `▼ ${delta}`}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {previewData && (
+              <div
+                style={{
+                  padding: '5px 10px',
+                  borderTop: '1px solid #cbd2dd',
+                  fontSize: 10,
+                  color: '#475569',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span>{previewLoading ? 'Updating...' : `${previewData.tracks.length} preview tracks`}</span>
+                <span>{previewData.elapsedMs}ms</span>
               </div>
             )}
           </div>
         </div>
 
-        {/* Modal Footer */}
+        {/* Footer */}
         <div
           style={{
             padding: '10px 16px',

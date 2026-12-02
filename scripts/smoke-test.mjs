@@ -766,6 +766,207 @@ async function main() {
   const roadieDelBandProf = await rpc(serverUrl, 'egenius:deleteProfile', [bandProfId], roadieToken);
   assert.strictEqual(roadieDelBandProf.ok, false, 'roadie1 must not be able to delete band1 eGenius profile');
 
+  // 11. Pass 6C Multi-Engine, Arbitrary Limits (10/75/135), Persisted Scores, Preview Sidebar, & Profile Resolution
+  const mix10 = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, limit: 10, mode: 'balanced' }],
+    bandToken
+  );
+  assert.strictEqual(mix10.ok, true, 'createPlaylist limit=10 failed');
+  assert.strictEqual(mix10.data?.mix?.limit, 10);
+
+  const mix75 = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, limit: 75, mode: 'balanced' }],
+    bandToken
+  );
+  assert.strictEqual(mix75.ok, true, 'createPlaylist limit=75 failed');
+  assert.strictEqual(mix75.data?.mix?.limit, 75);
+
+  const mix135 = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, limit: 135, mode: 'balanced' }],
+    bandToken
+  );
+  assert.strictEqual(mix135.ok, true, 'createPlaylist custom limit=135 failed');
+  assert.strictEqual(mix135.data?.mix?.limit, 135);
+
+  const persistedTracksRes = await rpc(
+    serverUrl,
+    'playlists:getTracks',
+    [mix135.data.playlistId],
+    bandToken
+  );
+  assert.strictEqual(persistedTracksRes.ok, true, 'playlists:getTracks failed');
+  const persistedTracks = persistedTracksRes.data || [];
+  assert.ok(persistedTracks.length >= 2, 'Expected persisted eGenius playlist tracks');
+  const persistedCandidate = persistedTracks.find((t) => t.id !== idSeed);
+  assert.ok(persistedCandidate, 'Expected non-seed candidate in persisted eGenius playlist');
+  assert.ok(
+    typeof persistedCandidate.egenius_score === 'number' &&
+      typeof persistedCandidate.egenius_reason === 'string' &&
+      persistedCandidate.egenius_reason.length > 0 &&
+      typeof persistedCandidate.egenius_breakdown_json === 'string',
+    'playlist_tracks must persist & return egenius_score, egenius_reason, and egenius_breakdown_json'
+  );
+
+  // All 3 engines
+  const blissEuclideanMix = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [
+      {
+        trackId: idSeed,
+        limit: 15,
+        profile: {
+          tier: 'basic',
+          engine: 'bliss_acoustic',
+          blissMode: 'seed_anchored',
+          blissMetric: 'euclidean',
+          limit: 15,
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(blissEuclideanMix.ok, true, 'bliss_acoustic seed_anchored failed');
+  assert.strictEqual(blissEuclideanMix.data?.mix?.engine, 'bliss_acoustic');
+
+  const blissChainedMix = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [
+      {
+        trackId: idSeed,
+        limit: 15,
+        profile: {
+          tier: 'basic',
+          engine: 'bliss_acoustic',
+          blissMode: 'chained_path',
+          blissMetric: 'cosine',
+          limit: 15,
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(blissChainedMix.ok, true, 'bliss_acoustic chained_path failed');
+  assert.strictEqual(blissChainedMix.data?.mix?.engine, 'bliss_acoustic');
+
+  const lbRadioMix = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [
+      {
+        trackId: idSeed,
+        limit: 15,
+        profile: {
+          tier: 'basic',
+          engine: 'listenbrainz_radio',
+          lbRadioMode: 'medium',
+          limit: 15,
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(lbRadioMix.ok, true, 'listenbrainz_radio createPlaylist failed');
+  assert.strictEqual(lbRadioMix.data?.mix?.engine, 'listenbrainz_radio');
+
+  // Tier 4 cross-engine expression + read-only egenius:previewCandidates
+  const crossEngineCode =
+    'if (user.loved == -1) { return 0; }\nreturn clamp(rtunes.composite * 0.4 + bliss.euclidean_sim * 0.4 + lb.radio_score * 0.2, 0, 1.5);';
+  const crossVal = await rpc(
+    serverUrl,
+    'egenius:validateExpression',
+    [{ mode: 'script', code: crossEngineCode }],
+    bandToken
+  );
+  assert.strictEqual(crossVal.data?.valid, true, `Cross-engine script must validate: ${JSON.stringify(crossVal)}`);
+
+  const playlistsBeforePreview = (await rpc(serverUrl, 'playlists:list', [], bandToken)).data || [];
+  const previewRes = await rpc(
+    serverUrl,
+    'egenius:previewCandidates',
+    [
+      {
+        seedTrackId: idSeed,
+        limit: 20,
+        profile: {
+          tier: 'script',
+          engine: 'rtunes_hybrid',
+          script: { code: crossEngineCode },
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(previewRes.ok, true, 'egenius:previewCandidates failed');
+  assert.strictEqual(previewRes.data?.ok, true, `previewCandidates error: ${previewRes.data?.validationError}`);
+  assert.ok((previewRes.data?.scored?.length || 0) >= 1, 'Expected scored tracks in previewCandidates');
+  const playlistsAfterPreview = (await rpc(serverUrl, 'playlists:list', [], bandToken)).data || [];
+  assert.strictEqual(
+    playlistsAfterPreview.length,
+    playlistsBeforePreview.length,
+    'egenius:previewCandidates must be strictly read-only and create no playlists'
+  );
+
+  // Default -> Last-Used -> Built-in resolution order on labelToken
+  const pickTwin = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed, profileId: -2 }],
+    labelToken
+  );
+  assert.strictEqual(pickTwin.ok, true, 'Creating mix with built-in -2 failed');
+  const useLastUsed = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed }],
+    labelToken
+  );
+  assert.strictEqual(useLastUsed.ok, true, 'Creating mix using last_used_egenius_profile_id failed');
+  assert.strictEqual(
+    useLastUsed.data?.mix?.profileId,
+    -2,
+    'Expected last_used_egenius_profile_id (-2) when no personal default is set'
+  );
+  const labelDefaultProf = await rpc(
+    serverUrl,
+    'egenius:saveProfile',
+    [
+      {
+        name: 'Label Studio Default',
+        description: 'Smoke test default override',
+        isDefault: true,
+        config: { tier: 'basic', engine: 'bliss_acoustic', limit: 12 },
+      },
+    ],
+    labelToken
+  );
+  assert.strictEqual(labelDefaultProf.ok, true, 'Saving personal default profile failed');
+  const usePersonalDefault = await rpc(
+    serverUrl,
+    'egenius:createPlaylist',
+    [{ trackId: idSeed }],
+    labelToken
+  );
+  assert.strictEqual(usePersonalDefault.ok, true);
+  assert.strictEqual(
+    usePersonalDefault.data?.mix?.profileId,
+    labelDefaultProf.data?.id,
+    'Personal isDefault=true profile must take precedence over last_used_egenius_profile_id'
+  );
+  assert.strictEqual(
+    usePersonalDefault.data?.mix?.limit,
+    12,
+    'Profile limit (12) should apply when caller omits limit'
+  );
+  logPass('11. Pass 6C Multi-Engine, Arbitrary Limits (10/75/135), Persisted Scores, Preview Sidebar, & Profile Resolution');
+
   // Verify uac:deleteUser cleans up user_egenius_profiles
   const usersListNow = (await rpc(serverUrl, 'uac:listUsers', [], labelToken)).data;
   const bandUserObj = usersListNow.find((u) => u.username === 'band1');

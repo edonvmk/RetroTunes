@@ -687,7 +687,7 @@ async function cmdPlaylistEgenius(flags: Record<string, string | boolean>, asJso
     throw new Error('Missing required --track-id <id>');
   }
   const rawLimit = Number(flags.limit || 25);
-  const limit: 25 | 50 = rawLimit === 50 ? 50 : 25;
+  const limit = Number.isFinite(rawLimit) ? Math.max(5, Math.min(500, Math.round(rawLimit))) : 25;
   const rawMode = String(flags.mode || 'balanced').toLowerCase();
   const mode: MixDepthMode = rawMode === 'hits' || rawMode === 'deep' ? rawMode : 'balanced';
   const profileId =

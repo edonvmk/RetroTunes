@@ -387,3 +387,114 @@ export async function warmHop1Affinities(
   const unique = Array.from(new Set(artistNames.filter(Boolean))).slice(0, 5);
   return await Promise.all(unique.map((name) => resolveArtistAffinity(name, options)));
 }
+
+const LB_RADIO_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export async function resolveListenBrainzRadio(
+  seedTrack: Pick<TrackRow, 'artist' | 'mbid_artist' | 'title'>,
+  mode: 'easy' | 'medium' | 'hard' = 'medium',
+  options: { offlineOnly?: boolean; userToken?: string } = {}
+): Promise<{
+  artistScores: Record<string, number>;
+  recordingScores: Record<string, number>;
+  fromCache: boolean;
+}> {
+  const artistName = seedTrack.artist || '';
+  const artistKey = normalizeArtistKey(artistName);
+  const safeMode = mode === 'easy' || mode === 'hard' ? mode : 'medium';
+  const cacheKey = `lb_radio:${safeMode}:${artistKey}`;
+  const cacheDb = getCacheDb();
+
+  if (artistKey) {
+    try {
+      const row = cacheDb
+        .prepare('SELECT payload_json, updated_at FROM external_metadata_cache WHERE cache_key = ?')
+        .get(cacheKey) as { payload_json: string; updated_at: number } | undefined;
+      if (row && Date.now() - row.updated_at < LB_RADIO_CACHE_TTL_MS) {
+        const parsed = JSON.parse(row.payload_json) as {
+          artistScores?: Record<string, number>;
+          recordingScores?: Record<string, number>;
+        };
+        return {
+          artistScores: parsed.artistScores || {},
+          recordingScores: parsed.recordingScores || {},
+          fromCache: true,
+        };
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
+  const artistScores: Record<string, number> = {};
+  const recordingScores: Record<string, number> = {};
+
+  if (!options.offlineOnly && artistName.trim()) {
+    try {
+      const mbid = (seedTrack.mbid_artist || '').trim() || (await resolveArtistMbid(artistName));
+      if (mbid) {
+        const token = (options.userToken || getSettings().listenbrainzToken || '').trim();
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Token ${token}`;
+        const url = `https://api.listenbrainz.org/1/lb-radio/artist/${encodeURIComponent(
+          mbid
+        )}?mode=${safeMode}&max_similar_artists=40&max_recordings_per_artist=4&pop_begin=0&pop_end=100`;
+        const lbData = await fetchJsonWithHeaders(url, headers);
+        if (lbData && typeof lbData === 'object') {
+          const entries = Object.values(lbData) as any[];
+          let rank = 0;
+          for (const recList of entries) {
+            if (!Array.isArray(recList) || recList.length === 0) continue;
+            const artistBase = Math.max(0.3, Math.min(0.98, 0.96 - rank * 0.015));
+            rank++;
+            for (const rec of recList) {
+              const simArtist = String(rec?.similar_artist_name || rec?.artist_name || '').trim();
+              const ak = normalizeArtistKey(simArtist);
+              if (ak && ak !== artistKey) {
+                artistScores[ak] = Math.max(artistScores[ak] || 0, artistBase);
+              }
+              const recTitle = String(rec?.recording_name || '').trim().toLowerCase();
+              if (ak && recTitle) {
+                const tk = `${ak}::${recTitle}`;
+                recordingScores[tk] = Math.max(recordingScores[tk] || 0, Math.min(1, artistBase + 0.04));
+              }
+              if (rec?.recording_mbid) {
+                const mk = String(rec.recording_mbid).trim().toLowerCase();
+                if (mk) recordingScores[`mbid:${mk}`] = Math.max(recordingScores[`mbid:${mk}`] || 0, Math.min(1, artistBase + 0.05));
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore network failure and fall through to local scene augmentation
+    }
+  }
+
+  // Augment sparse/offline LB Radio results using cached artist affinity & local genre scene
+  if (Object.keys(artistScores).length < 10 && artistName.trim()) {
+    const aff = await resolveArtistAffinity(artistName, { offlineOnly: options.offlineOnly });
+    const modeBias = safeMode === 'easy' ? 0.92 : safeMode === 'hard' ? 0.72 : 0.82;
+    for (const sim of aff.similarArtists) {
+      const ak = normalizeArtistKey(sim.name);
+      if (ak && ak !== artistKey && !artistScores[ak]) {
+        artistScores[ak] = Math.round(Math.max(0.25, Math.min(0.95, sim.match * modeBias)) * 1000) / 1000;
+      }
+    }
+  }
+
+  if (!options.offlineOnly && artistKey && Object.keys(artistScores).length > 0) {
+    try {
+      cacheDb
+        .prepare(
+          `INSERT OR REPLACE INTO external_metadata_cache (cache_key, source, payload_json, updated_at)
+           VALUES (?, 'listenbrainz_radio', ?, ?)`
+        )
+        .run(cacheKey, JSON.stringify({ artistScores, recordingScores }), Date.now());
+    } catch {
+      // ignore cache write failure
+    }
+  }
+
+  return { artistScores, recordingScores, fromCache: false };
+}

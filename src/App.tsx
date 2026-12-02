@@ -29,6 +29,7 @@ import {
   Image,
   Video,
   Layers,
+  MoreHorizontal,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -99,6 +100,10 @@ import {
 import { LcdPlaybackHeader } from './components/LcdPlaybackHeader';
 import {
   CoverFlowStage,
+  DEFAULT_EGENIUS_COLUMNS,
+  DEFAULT_LIBRARY_COLUMNS,
+  DEFAULT_PLAYLIST_COLUMNS,
+  mergeTableColumnsProfile,
   TableColumnConfig,
   VirtualizedAlbumGrid,
   VirtualizedColumnPane,
@@ -171,28 +176,7 @@ type NavSelection =
   | { kind: 'uac_all_users' }
   | { kind: 'uac_approvals' };
 
-const DEFAULT_TABLE_COLUMNS: TableColumnConfig[] = [
-  { id: 'track_num', label: '#', visible: true, width: 52, sortKey: 'track_num' },
-  { id: 'cache', label: 'Cache', visible: true, width: 52 },
-  { id: 'title', label: 'Name', visible: true, sortKey: 'title' },
-  { id: 'duration', label: 'Time', visible: true, width: 58, sortKey: 'duration' },
-  { id: 'artist', label: 'Artist', visible: true, sortKey: 'artist' },
-  { id: 'album', label: 'Album', visible: true, sortKey: 'album' },
-  { id: 'genre', label: 'Genre', visible: true, width: 95, sortKey: 'genre' },
-  { id: 'year', label: 'Year', visible: false, width: 58, sortKey: 'year' },
-  { id: 'rating', label: 'Rating', visible: true, width: 85, sortKey: 'local_star_rating' },
-  { id: 'loved', label: '♥ / ⊘', visible: true, width: 58, sortKey: 'is_loved' },
-  { id: 'lb_plays', label: 'LB Plays', visible: false, width: 82, sortKey: 'global_listen_count' },
-  { id: 'lastfm_plays', label: 'LastFM Plays', visible: false, width: 92, sortKey: 'lastfm_plays' },
-  { id: 'audiodb_plays', label: 'AudioDB Plays', visible: false, width: 96, sortKey: 'audiodb_plays' },
-  { id: 'combined_global_plays', label: 'Global Plays', visible: true, width: 96, sortKey: 'combined_global_plays' },
-  { id: 'rel_score', label: 'Rel. Score', visible: true, width: 82, sortKey: 'artist_relative_popularity_score' },
-  { id: 'rarity_mult', label: 'Rarity Mult.', visible: true, width: 86, sortKey: 'artist_rarity_multiplier' },
-  { id: 'final_score', label: 'Final Score', visible: true, width: 86, sortKey: 'discovery_score' },
-  { id: 'play_count', label: 'User Plays', visible: false, width: 80, sortKey: 'play_count' },
-  { id: 'sonic_dna', label: 'Sonic DNA', visible: false, width: 92, sortKey: 'sonic_dna' },
-  { id: 'format', label: 'Format', visible: true, width: 82, sortKey: 'bitrate' },
-];
+const DEFAULT_TABLE_COLUMNS: TableColumnConfig[] = DEFAULT_LIBRARY_COLUMNS;
 
 export const App: React.FC = () => {
   // Core backend state
@@ -306,9 +290,10 @@ export const App: React.FC = () => {
   const [egeniusProfiles, setEgeniusProfiles] = useState<EGeniusProfileRecord[]>([]);
   const [egeniusStudioModal, setEgeniusStudioModal] = useState<
     | { mode: 'create'; seedTrack: TrackRow }
-    | { mode: 'customize'; playlist: PlaylistRow }
+    | { mode: 'customize'; playlist: PlaylistRow; focusField?: 'limit' }
     | null
   >(null);
+  const [showEgeniusOverflowMenu, setShowEgeniusOverflowMenu] = useState(false);
   const [explainPopover, setExplainPopover] = useState<{
     loading: boolean;
     track: TrackRow;
@@ -399,11 +384,37 @@ export const App: React.FC = () => {
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
   const hasRecordedPlayRef = useRef<number | null>(null);
 
-  // Configurable Columns + TV Show Selection
-  const [tableColumns, setTableColumns] = useState<TableColumnConfig[]>(DEFAULT_TABLE_COLUMNS);
+  // Configurable Columns (Library / Standard Playlist / eGenius Playlist) + TV Show Selection
+  const [libraryColumns, setLibraryColumns] = useState<TableColumnConfig[]>(DEFAULT_LIBRARY_COLUMNS);
+  const [playlistColumns, setPlaylistColumns] = useState<TableColumnConfig[]>(DEFAULT_PLAYLIST_COLUMNS);
+  const [egeniusColumns, setEgeniusColumns] = useState<TableColumnConfig[]>(DEFAULT_EGENIUS_COLUMNS);
   const [showColumnPopover, setShowColumnPopover] = useState<boolean>(false);
   const [selectedTvShow, setSelectedTvShow] = useState<string | null>(null);
   const [selectedTvSeason, setSelectedTvSeason] = useState<number | 'All'>('All');
+
+  const activeColumnProfileKind: 'library' | 'playlist' | 'egenius' = useMemo(() => {
+    if (nav.kind === 'playlist') {
+      const activePl = playlists.find((p) => p.id === nav.id);
+      if (activePl?.egenius_seed_track_id) return 'egenius';
+      return 'playlist';
+    }
+    return 'library';
+  }, [nav, playlists]);
+
+  const tableColumns = useMemo(
+    () =>
+      activeColumnProfileKind === 'egenius'
+        ? egeniusColumns
+        : activeColumnProfileKind === 'playlist'
+        ? playlistColumns
+        : libraryColumns,
+    [activeColumnProfileKind, egeniusColumns, playlistColumns, libraryColumns]
+  );
+
+  useEffect(() => {
+    setShowEgeniusOverflowMenu(false);
+    setShowColumnPopover(false);
+  }, [nav]);
 
   const isRemoteClientMode =
     settings?.appMode === 'client' && settings?.clientSource === 'remote';
@@ -557,18 +568,9 @@ export const App: React.FC = () => {
   };
 
   const applyLoadedTableColumns = (cfg: AppSettings) => {
-    if (cfg.tableColumnsJson) {
-      try {
-        const parsedCols = JSON.parse(cfg.tableColumnsJson) as TableColumnConfig[];
-        if (Array.isArray(parsedCols) && parsedCols.length > 0) {
-          const existingIds = new Set(parsedCols.map((c) => c.id));
-          const missing = DEFAULT_TABLE_COLUMNS.filter((dc) => !existingIds.has(dc.id));
-          setTableColumns([...parsedCols, ...missing]);
-        }
-      } catch {
-        // ignore
-      }
-    }
+    setLibraryColumns(mergeTableColumnsProfile(cfg.tableColumnsJson, DEFAULT_LIBRARY_COLUMNS));
+    setPlaylistColumns(mergeTableColumnsProfile(cfg.playlistColumnsJson, DEFAULT_PLAYLIST_COLUMNS));
+    setEgeniusColumns(mergeTableColumnsProfile(cfg.egeniusPlaylistColumnsJson, DEFAULT_EGENIUS_COLUMNS));
   };
 
   // Ordered 4-phase boot: 1. UI/UX First -> 2. Server Connection -> 3. Database -> 4. Everything Else
@@ -1698,6 +1700,31 @@ export const App: React.FC = () => {
       const pl =
         activePl || (nav.kind === 'playlist' ? playlists.find((p) => p.id === nav.id) : undefined);
       if (!pl?.egenius_seed_track_id) return;
+      if (track.egenius_breakdown_json) {
+        try {
+          const parsed = JSON.parse(track.egenius_breakdown_json) as TrackExplanation['breakdown'];
+          if (parsed && typeof parsed.compositeScore === 'number') {
+            const seed =
+              tracks.find((t) => t.id === pl.egenius_seed_track_id) ||
+              playlistTracks.find((t) => t.id === pl.egenius_seed_track_id) ||
+              track;
+            setExplainPopover({
+              loading: false,
+              track,
+              explanation: {
+                seedTrack: seed,
+                candidateTrack: track,
+                breakdown: parsed,
+              },
+              x: coords.x,
+              y: coords.y,
+            });
+            return;
+          }
+        } catch {
+          // Fall back to live RPC computation
+        }
+      }
       setExplainPopover({
         loading: true,
         track,
@@ -1735,7 +1762,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [nav, playlists]
+    [nav, playlists, tracks, playlistTracks]
   );
 
   const checkLocalCacheQuotaBeforePin = (nextKeep: boolean): boolean => {
@@ -1820,9 +1847,26 @@ export const App: React.FC = () => {
   );
 
   const saveColumnConfig = async (nextCols: TableColumnConfig[]) => {
-    setTableColumns(nextCols);
+    const serialized = JSON.stringify(nextCols);
+    if (activeColumnProfileKind === 'egenius') {
+      setEgeniusColumns(nextCols);
+      const updated = await invokeRpc<AppSettings>('settings:save', {
+        egeniusPlaylistColumnsJson: serialized,
+      });
+      setSettings(updated);
+      return;
+    }
+    if (activeColumnProfileKind === 'playlist') {
+      setPlaylistColumns(nextCols);
+      const updated = await invokeRpc<AppSettings>('settings:save', {
+        playlistColumnsJson: serialized,
+      });
+      setSettings(updated);
+      return;
+    }
+    setLibraryColumns(nextCols);
     const updated = await invokeRpc<AppSettings>('settings:save', {
-      tableColumnsJson: JSON.stringify(nextCols),
+      tableColumnsJson: serialized,
     });
     setSettings(updated);
   };
@@ -2724,7 +2768,27 @@ export const App: React.FC = () => {
             =================================================================== */}
         <main className="main-pane">
           {/* 1. MUSIC OR PLAYLIST VIEW */}
-          {(nav.kind === 'music' || nav.kind === 'playlist') && (
+          {(nav.kind === 'music' || nav.kind === 'playlist') && (() => {
+            const activePl =
+              nav.kind === 'playlist' ? playlists.find((p) => p.id === nav.id) || null : null;
+            const isViewingEgeniusPlaylist = Boolean(activePl?.egenius_seed_track_id);
+            const activeEgeniusLimit = activePl?.limit_value ?? 25;
+            const EGENIUS_LIMIT_PRESETS = [10, 25, 50, 75, 100];
+            const isCustomEgeniusLimit = !EGENIUS_LIMIT_PRESETS.includes(activeEgeniusLimit);
+            const showGenreMapShortcut =
+              !(
+                (settings?.appMode === 'desktop-server' ||
+                  settings?.appMode === 'headless-server') &&
+                settings?.serverSidebarVisibility?.genreMap === false
+              ) && effectivePerms.featGenreMap > 0;
+            const resetDefaultsForCurrentProfile =
+              activeColumnProfileKind === 'egenius'
+                ? DEFAULT_EGENIUS_COLUMNS
+                : activeColumnProfileKind === 'playlist'
+                ? DEFAULT_PLAYLIST_COLUMNS
+                : DEFAULT_LIBRARY_COLUMNS;
+
+            return (
             <>
               {/* Action / Toolbar Strip */}
               <div
@@ -2742,248 +2806,255 @@ export const App: React.FC = () => {
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <strong>
-                    {nav.kind === 'playlist'
-                      ? playlists.find((p) => p.id === nav.id)?.name || 'Playlist'
-                      : 'Music Library'}
+                    {activePl ? activePl.name : 'Music Library'}
                   </strong>
-                  {nav.kind === 'playlist' &&
-                    (() => {
-                      const pl = playlists.find((p) => p.id === nav.id);
-                      if (!pl) return null;
-                      return (
+                  {activePl && (
+                    <>
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          padding: '1px 6px',
+                          borderRadius: 4,
+                          background: isViewingEgeniusPlaylist ? '#dbeafe' : '#e2e8f0',
+                          color: isViewingEgeniusPlaylist ? '#1d4ed8' : '#334155',
+                          textTransform: 'uppercase',
+                        }}
+                      >
+                        {isViewingEgeniusPlaylist
+                          ? 'eGenius'
+                          : activePl.is_smart
+                          ? 'Smart'
+                          : activePl.media_type || 'music'}
+                      </span>
+
+                      {isViewingEgeniusPlaylist ? (
                         <>
-                          <span
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 700,
-                              padding: '1px 6px',
-                              borderRadius: 4,
-                              background: pl.egenius_seed_track_id ? '#dbeafe' : '#e2e8f0',
-                              color: pl.egenius_seed_track_id ? '#1d4ed8' : '#334155',
-                              textTransform: 'uppercase',
-                            }}
-                          >
-                            {pl.egenius_seed_track_id ? 'eGenius' : pl.is_smart ? 'Smart' : pl.media_type || 'music'}
-                          </span>
-                          {Boolean(pl.egenius_seed_track_id) && (() => {
-                            const activeProf =
-                              egeniusProfiles.find((p) => p.id === pl.egenius_profile_id) ||
-                              egeniusProfiles.find((p) => p.isDefault) ||
-                              egeniusProfiles[0];
-                            return (
-                            <>
-                              <span
-                                style={{
-                                  fontSize: 10.5,
-                                  fontWeight: 700,
-                                  padding: '1px 7px',
-                                  borderRadius: 10,
-                                  background: '#eff6ff',
-                                  color: '#1e40af',
-                                  border: '1px solid #93c5fd',
-                                }}
-                                title={activeProf?.description || 'Active eGenius Engine Profile'}
-                              >
-                                {activeProf ? `${activeProf.name} (${activeProf.tier})` : 'Custom Engine'}
-                              </span>
-                              {egeniusProfiles.length > 0 && (
-                                <select
-                                  className="aqua-input"
-                                  style={{ padding: '1px 6px', fontSize: 11, height: 22 }}
-                                  value={pl.egenius_profile_id ?? activeProf?.id ?? -1}
-                                  title="Quick-switch eGenius Engine Profile & Refresh Mix"
-                                  onChange={async (e) => {
-                                    const nextProfileId = Number(e.target.value);
-                                    const res = await invokeRpc<{
-                                      playlistId: number;
-                                      mix: { tracks: TrackRow[]; distinctArtists: number };
-                                    }>('egenius:refreshPlaylist', {
-                                      playlistId: pl.id,
-                                      limit: pl.limit_value === 50 ? 50 : 25,
-                                      mode: pl.egenius_mode || 'balanced',
-                                      profileId: nextProfileId,
-                                    });
-                                    setPlaylistTracks(res.mix.tracks);
-                                    await refreshAllData();
-                                    const chosen = egeniusProfiles.find((p) => p.id === nextProfileId);
-                                    showToast(
-                                      `Switched eGenius to "${chosen?.name || 'Profile'}" (${res.mix.distinctArtists} artists).`
-                                    );
-                                  }}
-                                >
-                                  {egeniusProfiles.map((prof) => (
-                                    <option key={prof.id} value={prof.id}>
-                                      {prof.name} ({prof.tier})
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
+                          <div className="aqua-segmented" title="Target playlist track count">
+                            {EGENIUS_LIMIT_PRESETS.map((n) => (
                               <button
+                                key={n}
                                 type="button"
-                                className="aqua-btn primary"
-                                style={{ padding: '1px 8px', fontSize: 11 }}
-                                onClick={() =>
-                                  setEgeniusStudioModal({ mode: 'customize', playlist: pl })
-                                }
-                              >
-                                <Sparkles size={11} /> Customize Engine...
-                              </button>
-                              <div style={{ display: 'inline-flex', gap: 3, alignItems: 'center' }}>
-                                <button
-                                  className={`aqua-btn ${(pl.limit_value ?? 25) === 25 ? 'primary' : ''}`}
-                                  style={{ padding: '1px 7px', fontSize: 11 }}
-                                  onClick={async () => {
-                                    const res = await invokeRpc<{
-                                      playlistId: number;
-                                      mix: { tracks: TrackRow[]; distinctArtists: number };
-                                    }>('egenius:refreshPlaylist', {
-                                      playlistId: pl.id,
-                                      limit: 25,
-                                      mode: pl.egenius_mode || 'balanced',
-                                    });
-                                    setPlaylistTracks(res.mix.tracks);
-                                    await refreshAllData();
-                                    showToast(`eGenius updated to 25 tracks (${res.mix.distinctArtists} artists).`);
-                                  }}
-                                >
-                                  25
-                                </button>
-                                <button
-                                  className={`aqua-btn ${pl.limit_value === 50 ? 'primary' : ''}`}
-                                  style={{ padding: '1px 7px', fontSize: 11 }}
-                                  onClick={async () => {
-                                    const res = await invokeRpc<{
-                                      playlistId: number;
-                                      mix: { tracks: TrackRow[]; distinctArtists: number };
-                                    }>('egenius:refreshPlaylist', {
-                                      playlistId: pl.id,
-                                      limit: 50,
-                                      mode: pl.egenius_mode || 'balanced',
-                                    });
-                                    setPlaylistTracks(res.mix.tracks);
-                                    await refreshAllData();
-                                    showToast(`eGenius updated to 50 tracks (${res.mix.distinctArtists} artists).`);
-                                  }}
-                                >
-                                  50
-                                </button>
-                              </div>
-                              <div style={{ display: 'inline-flex', gap: 3, alignItems: 'center' }}>
-                                {(
-                                  [
-                                    { id: 'hits', label: 'Hits' },
-                                    { id: 'balanced', label: 'Balanced' },
-                                    { id: 'deep', label: 'Deep Cuts' },
-                                  ] as const
-                                ).map((m) => (
-                                  <button
-                                    key={m.id}
-                                    className={`aqua-btn ${(pl.egenius_mode || 'balanced') === m.id ? 'primary' : ''}`}
-                                    style={{ padding: '1px 7px', fontSize: 11 }}
-                                    onClick={async () => {
-                                      const res = await invokeRpc<{
-                                        playlistId: number;
-                                        mix: { tracks: TrackRow[]; distinctArtists: number };
-                                      }>('egenius:refreshPlaylist', {
-                                        playlistId: pl.id,
-                                        limit: pl.limit_value === 50 ? 50 : 25,
-                                        mode: m.id,
-                                      });
-                                      setPlaylistTracks(res.mix.tracks);
-                                      await refreshAllData();
-                                      showToast(`eGenius "${m.label}" mix (${res.mix.distinctArtists} artists).`);
-                                    }}
-                                  >
-                                    {m.label}
-                                  </button>
-                                ))}
-                              </div>
-                              <div style={{ display: 'inline-flex', gap: 3, alignItems: 'center' }}>
-                                {(
-                                  [
-                                    { label: 'Strict 0.80', threshold: 0.8 },
-                                    { label: 'Scene 0.55', threshold: 0.55 },
-                                    { label: 'Wide 0.35', threshold: 0.35 },
-                                  ] as const
-                                ).map((sc) => {
-                                  const activeTh = pl.egenius_scene_threshold ?? 0.55;
-                                  const isSel = Math.abs(activeTh - sc.threshold) < 0.05;
-                                  return (
-                                    <button
-                                      key={sc.label}
-                                      className={`aqua-btn ${isSel ? 'primary' : ''}`}
-                                      style={{ padding: '1px 7px', fontSize: 11 }}
-                                      onClick={async () => {
-                                        const res = await invokeRpc<{
-                                          playlistId: number;
-                                          mix: { tracks: TrackRow[]; distinctArtists: number };
-                                        }>('egenius:refreshPlaylist', {
-                                          playlistId: pl.id,
-                                          limit: pl.limit_value === 50 ? 50 : 25,
-                                          mode: pl.egenius_mode || 'balanced',
-                                          sceneThreshold: sc.threshold,
-                                        });
-                                        setPlaylistTracks(res.mix.tracks);
-                                        await refreshAllData();
-                                        showToast(`eGenius "${sc.label}" crossover (${res.mix.distinctArtists} artists).`);
-                                      }}
-                                    >
-                                      {sc.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                              {!(
-                                (settings?.appMode === 'desktop-server' ||
-                                  settings?.appMode === 'headless-server') &&
-                                settings?.serverSidebarVisibility?.genreMap === false
-                              ) &&
-                                effectivePerms.featGenreMap > 0 && (
-                                <button
-                                  className="aqua-btn"
-                                  style={{ padding: '1px 8px' }}
-                                  onClick={() => {
-                                    setPrefsInitialTab('genreMap');
-                                    setShowPreferences(true);
-                                  }}
-                                >
-                                  Genre Map
-                                </button>
-                              )}
-                              <button
-                                className="aqua-btn"
-                                style={{ padding: '1px 8px', color: '#1d4ed8' }}
+                                className={activeEgeniusLimit === n ? 'active' : ''}
                                 onClick={async () => {
                                   const res = await invokeRpc<{
                                     playlistId: number;
                                     mix: { tracks: TrackRow[]; distinctArtists: number };
                                   }>('egenius:refreshPlaylist', {
-                                    playlistId: pl.id,
-                                    limit: pl.limit_value === 50 ? 50 : 25,
-                                    mode: pl.egenius_mode || 'balanced',
+                                    playlistId: activePl.id,
+                                    limit: n,
+                                    mode: activePl.egenius_mode || 'balanced',
                                   });
                                   setPlaylistTracks(res.mix.tracks);
                                   await refreshAllData();
-                                  showToast(`Refreshed eGenius mix (${res.mix.distinctArtists} artists).`);
+                                  showToast(
+                                    `eGenius updated to ${res.mix.tracks.length} tracks (${res.mix.distinctArtists} artists).`
+                                  );
                                 }}
                               >
-                                <RefreshCw size={11} /> Refresh Mix
+                                {n}
                               </button>
-                              <button
-                                className="aqua-btn"
-                                style={{ padding: '1px 8px' }}
-                                onClick={async () => {
-                                  await invokeRpc('egenius:convertToStandard', pl.id);
-                                  await refreshAllData();
-                                  showToast(`Saved "${pl.name}" as a Standard Playlist.`);
+                            ))}
+                            <button
+                              type="button"
+                              className={isCustomEgeniusLimit ? 'active' : ''}
+                              title="Set custom playlist track count (5–500) in Engine Studio"
+                              onClick={() =>
+                                setEgeniusStudioModal({
+                                  mode: 'customize',
+                                  playlist: activePl,
+                                  focusField: 'limit',
+                                })
+                              }
+                            >
+                              {isCustomEgeniusLimit ? `Custom (${activeEgeniusLimit})` : 'Custom'}
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="aqua-btn primary"
+                            style={{ padding: '1px 8px', fontSize: 11 }}
+                            onClick={() =>
+                              setEgeniusStudioModal({ mode: 'customize', playlist: activePl })
+                            }
+                          >
+                            <Sparkles size={11} /> Customize Engine...
+                          </button>
+
+                          <button
+                            type="button"
+                            className="aqua-btn"
+                            style={{ padding: '1px 8px', color: '#1d4ed8' }}
+                            onClick={async () => {
+                              const res = await invokeRpc<{
+                                playlistId: number;
+                                mix: { tracks: TrackRow[]; distinctArtists: number };
+                              }>('egenius:refreshPlaylist', {
+                                playlistId: activePl.id,
+                                limit: activeEgeniusLimit,
+                                mode: activePl.egenius_mode || 'balanced',
+                              });
+                              setPlaylistTracks(res.mix.tracks);
+                              await refreshAllData();
+                              showToast(
+                                `Refreshed eGenius mix (${res.mix.tracks.length} tracks, ${res.mix.distinctArtists} artists).`
+                              );
+                            }}
+                          >
+                            <RefreshCw size={11} /> Refresh Mix
+                          </button>
+
+                          <div style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              className="aqua-btn"
+                              style={{ padding: '1px 7px' }}
+                              title="More playlist actions"
+                              onClick={() => setShowEgeniusOverflowMenu((prev) => !prev)}
+                            >
+                              <MoreHorizontal size={13} />
+                            </button>
+                            {showEgeniusOverflowMenu && (
+                              <div
+                                style={{
+                                  position: 'absolute',
+                                  top: 26,
+                                  left: 0,
+                                  zIndex: 999,
+                                  minWidth: 195,
+                                  background: '#f8fafc',
+                                  border: '1px solid #94a3b8',
+                                  borderRadius: 6,
+                                  boxShadow: '0 10px 24px rgba(0,0,0,0.22)',
+                                  padding: '4px 0',
+                                  fontSize: 11.5,
                                 }}
                               >
-                                Save as Standard Playlist
-                              </button>
-                            </>
-                            );
-                          })()}
-                          {!pl.is_smart && (
+                                <button
+                                  type="button"
+                                  style={{
+                                    display: 'block',
+                                    width: '100%',
+                                    textAlign: 'left',
+                                    padding: '6px 12px',
+                                    border: 'none',
+                                    background: 'transparent',
+                                    cursor: 'pointer',
+                                    color: '#0f172a',
+                                  }}
+                                  onClick={async () => {
+                                    setShowEgeniusOverflowMenu(false);
+                                    await invokeRpc('egenius:convertToStandard', activePl.id);
+                                    await refreshAllData();
+                                    showToast(`Saved "${activePl.name}" as a Standard Playlist.`);
+                                  }}
+                                >
+                                  Save as Standard Playlist
+                                </button>
+                                {showGenreMapShortcut && (
+                                  <button
+                                    type="button"
+                                    style={{
+                                      display: 'block',
+                                      width: '100%',
+                                      textAlign: 'left',
+                                      padding: '6px 12px',
+                                      border: 'none',
+                                      background: 'transparent',
+                                      cursor: 'pointer',
+                                      color: '#0f172a',
+                                    }}
+                                    onClick={() => {
+                                      setShowEgeniusOverflowMenu(false);
+                                      setPrefsInitialTab('genreMap');
+                                      setShowPreferences(true);
+                                    }}
+                                  >
+                                    Genre Map
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  style={{
+                                    display: 'block',
+                                    width: '100%',
+                                    textAlign: 'left',
+                                    padding: '6px 12px',
+                                    border: 'none',
+                                    background: 'transparent',
+                                    cursor: 'pointer',
+                                    color: '#0f172a',
+                                  }}
+                                  onClick={async () => {
+                                    setShowEgeniusOverflowMenu(false);
+                                    const visibleIds = new Set(filteredTracks.map((t) => t.id));
+                                    const nextOrder = [
+                                      ...filteredTracks,
+                                      ...playlistTracks.filter((t) => !visibleIds.has(t.id)),
+                                    ];
+                                    setPlaylistTracks(nextOrder);
+                                    setSortCol('track_num');
+                                    setSortAsc(true);
+                                    await invokeRpc(
+                                      'playlists:reorderTracks',
+                                      activePl.id,
+                                      nextOrder.map((t) => t.id)
+                                    );
+                                    showToast(`Saved current order for "${activePl.name}".`);
+                                  }}
+                                >
+                                  Reset Order from Sort
+                                </button>
+                                <button
+                                  type="button"
+                                  style={{
+                                    display: 'block',
+                                    width: '100%',
+                                    textAlign: 'left',
+                                    padding: '6px 12px',
+                                    border: 'none',
+                                    background: 'transparent',
+                                    cursor: 'pointer',
+                                    color: '#0f172a',
+                                  }}
+                                  onClick={() => {
+                                    setShowEgeniusOverflowMenu(false);
+                                    setShowColumnPopover(true);
+                                  }}
+                                >
+                                  Columns...
+                                </button>
+                                <div style={{ height: 1, background: '#cbd5e1', margin: '4px 0' }} />
+                                <button
+                                  type="button"
+                                  style={{
+                                    display: 'block',
+                                    width: '100%',
+                                    textAlign: 'left',
+                                    padding: '6px 12px',
+                                    border: 'none',
+                                    background: 'transparent',
+                                    cursor: 'pointer',
+                                    color: '#b91c1c',
+                                    fontWeight: 600,
+                                  }}
+                                  onClick={async () => {
+                                    setShowEgeniusOverflowMenu(false);
+                                    await invokeRpc('playlists:delete', activePl.id);
+                                    await refreshAllData();
+                                    setNav({ kind: 'music' });
+                                  }}
+                                >
+                                  Delete Playlist
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          {!activePl.is_smart && (
                             <button
                               className="aqua-btn"
                               style={{ padding: '1px 8px' }}
@@ -2999,22 +3070,22 @@ export const App: React.FC = () => {
                                 setSortAsc(true);
                                 await invokeRpc(
                                   'playlists:reorderTracks',
-                                  pl.id,
+                                  activePl.id,
                                   nextOrder.map((t) => t.id)
                                 );
-                                showToast(`Saved current order for "${pl.name}".`);
+                                showToast(`Saved current order for "${activePl.name}".`);
                               }}
                             >
                               Reset Order from Sort
                             </button>
                           )}
-                          {Boolean(pl.is_smart) && (
+                          {Boolean(activePl.is_smart) && (
                             <>
                               <button
                                 className="aqua-btn"
                                 style={{ padding: '1px 8px' }}
                                 onClick={() => {
-                                  setEditingPlaylist(pl);
+                                  setEditingPlaylist(activePl);
                                   setShowSmartModal(true);
                                 }}
                               >
@@ -3025,10 +3096,10 @@ export const App: React.FC = () => {
                                 style={{ padding: '1px 8px' }}
                                 title="Re-evaluate and regenerate tracks for this Smart Playlist"
                                 onClick={async () => {
-                                  const nextTracks = await invokeRpc<TrackRow[]>('playlists:regenerate', pl.id);
+                                  const nextTracks = await invokeRpc<TrackRow[]>('playlists:regenerate', activePl.id);
                                   setPlaylistTracks(nextTracks);
                                   await refreshAllData();
-                                  showToast(`Regenerated "${pl.name}" (${nextTracks.length} tracks).`);
+                                  showToast(`Regenerated "${activePl.name}" (${nextTracks.length} tracks).`);
                                 }}
                               >
                                 <RefreshCw size={11} /> Regenerate
@@ -3048,16 +3119,16 @@ export const App: React.FC = () => {
                               </button>
                             </>
                           )}
-                          {Boolean(pl.ai_prompt) && (
+                          {Boolean(activePl.ai_prompt) && (
                             <button
                               className="aqua-btn"
                               style={{ padding: '1px 8px', color: '#1d4ed8' }}
-                              title={`Rerun AI with prompt: "${pl.ai_prompt}"`}
+                              title={`Rerun AI with prompt: "${activePl.ai_prompt}"`}
                               onClick={async () => {
-                                const nextTracks = await invokeRpc<TrackRow[]>('playlists:rerunAi', pl.id);
+                                const nextTracks = await invokeRpc<TrackRow[]>('playlists:rerunAi', activePl.id);
                                 setPlaylistTracks(nextTracks);
                                 await refreshAllData();
-                                showToast(`AI generated a fresh mix for "${pl.name}" (${nextTracks.length} tracks).`);
+                                showToast(`AI generated a fresh mix for "${activePl.name}" (${nextTracks.length} tracks).`);
                               }}
                             >
                               <Sparkles size={11} /> Rerun AI
@@ -3067,7 +3138,7 @@ export const App: React.FC = () => {
                             className="aqua-btn"
                             style={{ padding: '1px 8px', color: '#b91c1c' }}
                             onClick={async () => {
-                              await invokeRpc('playlists:delete', pl.id);
+                              await invokeRpc('playlists:delete', activePl.id);
                               await refreshAllData();
                               setNav({ kind: 'music' });
                             }}
@@ -3075,8 +3146,9 @@ export const App: React.FC = () => {
                             Delete Playlist
                           </button>
                         </>
-                      );
-                    })()}
+                      )}
+                    </>
+                  )}
                   {toastBanner && (
                     <span
                       style={{
@@ -3095,19 +3167,21 @@ export const App: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'flex', gap: 6, position: 'relative' }}>
-                  <button
-                    className="aqua-btn"
-                    onClick={() => setShowColumnPopover(!showColumnPopover)}
-                    title="Configure Table Columns & Order"
-                  >
-                    <Settings size={12} /> Columns
-                  </button>
+                  {!isViewingEgeniusPlaylist && (
+                    <button
+                      className="aqua-btn"
+                      onClick={() => setShowColumnPopover(!showColumnPopover)}
+                      title="Configure Table Columns & Order"
+                    >
+                      <Settings size={12} /> Columns
+                    </button>
+                  )}
                   {showColumnPopover && (
                     <div
                       style={{
                         position: 'absolute',
                         top: 28,
-                        left: 0,
+                        right: 0,
                         zIndex: 999,
                         width: 245,
                         background: '#f8fafc',
@@ -3135,7 +3209,7 @@ export const App: React.FC = () => {
                           <button
                             className="aqua-btn"
                             style={{ padding: '0 6px', fontSize: 10 }}
-                            onClick={() => void saveColumnConfig(DEFAULT_TABLE_COLUMNS)}
+                            onClick={() => void saveColumnConfig(resetDefaultsForCurrentProfile)}
                           >
                             Reset
                           </button>
@@ -3215,12 +3289,13 @@ export const App: React.FC = () => {
                     </div>
                   )}
 
-                  {effectivePerms.mediaUpload > 0 && (
+                  {!isViewingEgeniusPlaylist && effectivePerms.mediaUpload > 0 && (
                     <button className="aqua-btn" onClick={handleScanDirectoryQuick}>
                       <FolderSearch size={12} /> Import Music...
                     </button>
                   )}
-                  {(isDesktopRemoteClient ? effectivePerms.libMusic > 0 : effectivePerms.rescanLibrary > 0) && (
+                  {!isViewingEgeniusPlaylist &&
+                    (isDesktopRemoteClient ? effectivePerms.libMusic > 0 : effectivePerms.rescanLibrary > 0) && (
                     <button
                       className="aqua-btn"
                       onClick={() => {
@@ -3255,7 +3330,7 @@ export const App: React.FC = () => {
                         : 'Rescan Library'}
                     </button>
                   )}
-                  {effectivePerms.libMusic >= 2 && (
+                  {!isViewingEgeniusPlaylist && effectivePerms.libMusic >= 2 && (
                     <button
                       className="aqua-btn"
                       onClick={handleSyncListenBrainzPopularity}
@@ -3377,7 +3452,8 @@ export const App: React.FC = () => {
                 />
               )}
             </>
-          )}
+            );
+          })()}
 
           {/* 2A. TV SHOWS ORGANIZED BY SHOW -> SEASON -> EPISODE */}
           {nav.kind === 'tv' && (
@@ -4992,6 +5068,7 @@ export const App: React.FC = () => {
           }}
           onSaved={(updated) => {
             setSettings(updated);
+            applyLoadedTableColumns(updated);
             void refreshAllData();
           }}
           onAuthChanged={setAuthState}
@@ -5267,7 +5344,7 @@ export const App: React.FC = () => {
                       const res = await invokeRpc<{
                         playlistId: number;
                         mix: { tracks: TrackRow[]; distinctArtists: number; elapsedMs: number };
-                      }>('egenius:createPlaylist', { trackId: t.id, limit: 25, mode: 'balanced' });
+                      }>('egenius:createPlaylist', { trackId: t.id, mode: 'balanced' });
                       await refreshAllData();
                       setNav({ kind: 'playlist', id: res.playlistId });
                       setPlaylistTracks(res.mix.tracks);
@@ -5304,7 +5381,7 @@ export const App: React.FC = () => {
                     setEgeniusStudioModal({ mode: 'create', seedTrack: t });
                   }}
                 >
-                  <Sparkles size={13} /> Start eGenius Radio with Engine...
+                  <Sparkles size={13} /> Customize eGenius Engine...
                 </button>
               )}
               {nav.kind === 'playlist' &&
@@ -6435,13 +6512,15 @@ export const App: React.FC = () => {
       )}
 
       {/* =====================================================================
-          EGENIUS 3-TIER ENGINE STUDIO MODAL
+          EGENIUS 4-TIER ENGINE STUDIO MODAL
           ===================================================================== */}
       {egeniusStudioModal && (
         <EGeniusStudioModal
           mode={egeniusStudioModal.mode}
           seedTrack={egeniusStudioModal.mode === 'create' ? egeniusStudioModal.seedTrack : undefined}
           playlist={egeniusStudioModal.mode === 'customize' ? egeniusStudioModal.playlist : undefined}
+          libraryTracks={tracks}
+          focusField={egeniusStudioModal.mode === 'customize' ? egeniusStudioModal.focusField : undefined}
           profiles={egeniusProfiles}
           onProfilesChanged={refreshEGeniusProfiles}
           onApply={async ({ profileId, profile, limit, mixMode }) => {

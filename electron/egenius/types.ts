@@ -12,6 +12,11 @@ export type MixDepthMode = 'hits' | 'balanced' | 'deep';
 
 export type EGeniusProfileTier = 'basic' | 'advanced' | 'formula' | 'script';
 
+export type EGeniusEngine = 'rtunes_hybrid' | 'bliss_acoustic' | 'listenbrainz_radio';
+export type BlissPathMode = 'seed_anchored' | 'chained_path';
+export type BlissDistanceMetric = 'cosine' | 'euclidean';
+export type ListenBrainzRadioMode = 'easy' | 'medium' | 'hard';
+
 export interface EGeniusBasicConfig {
   sonicSimilarity: number;    // 0..100
   genreCohesion: number;      // 0..100
@@ -56,6 +61,11 @@ export interface EGeniusScriptConfig {
 
 export interface EGeniusProfileConfig {
   tier: EGeniusProfileTier;
+  engine?: EGeniusEngine;
+  blissMode?: BlissPathMode;
+  blissMetric?: BlissDistanceMetric;
+  lbRadioMode?: ListenBrainzRadioMode;
+  limit?: number;
   basic?: EGeniusBasicConfig;
   advanced?: EGeniusAdvancedConfig;
   formula?: EGeniusFormulaConfig;
@@ -111,7 +121,7 @@ export interface TrackAffinityRecord {
 
 export interface MixRequest {
   seedTrackId: number;
-  limit?: 25 | 50;
+  limit?: number;
   mode?: MixDepthMode;
   sceneThreshold?: number;
   excludeTrackIds?: number[];
@@ -155,7 +165,8 @@ export interface MixResult {
   seedVariant: VariantType;
   mode: MixDepthMode;
   sceneThreshold: number;
-  limit: 25 | 50;
+  limit: number;
+  engine?: EGeniusEngine;
   profileId?: number;
   profileTier?: EGeniusProfileTier;
   tracks: TrackRow[];
@@ -171,4 +182,14 @@ export interface TrackExplanation {
   seedTrack: TrackRow;
   candidateTrack: TrackRow;
   breakdown: ScoreBreakdown;
+}
+
+export interface EGeniusPreviewResult {
+  ok: boolean;
+  seedTrack?: TrackRow;
+  engine?: EGeniusEngine;
+  tracks: TrackRow[];
+  scored: ScoredCandidate[];
+  validationError?: string;
+  elapsedMs: number;
 }

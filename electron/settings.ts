@@ -245,6 +245,9 @@ export interface AppSettings {
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   tableColumnsJson: string;
+  playlistColumnsJson?: string;
+  egeniusPlaylistColumnsJson?: string;
+  lastUsedEgeniusProfileId?: number | null;
   showOfflineDevices?: boolean;
   lcdArtistClickBehavior?: 'jump' | 'filter';
   genreMapUseLastfm?: boolean;
@@ -428,6 +431,9 @@ export function getDefaultSettings(): AppSettings {
     hardwareAccelMode: 'auto',
     metadataHydrationMode: 'hybrid',
     tableColumnsJson: '',
+    playlistColumnsJson: '',
+    egeniusPlaylistColumnsJson: '',
+    lastUsedEgeniusProfileId: null,
     showOfflineDevices: false,
     lcdArtistClickBehavior: 'jump',
     genreMapUseLastfm: false,

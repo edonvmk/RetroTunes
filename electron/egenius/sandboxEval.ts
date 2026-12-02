@@ -1,4 +1,6 @@
 export interface EvalContextNamespaces {
+  rtunes: Record<string, number>;
+  bliss: Record<string, number>;
   sonic: Record<string, number>;
   genre: Record<string, number>;
   lb: Record<string, number>;
@@ -31,7 +33,7 @@ export class SandboxStepLimitError extends Error {
 export const MAX_AST_NODES = 500;
 export const MAX_EVAL_STEPS = 500;
 
-const ALLOWED_NAMESPACES = new Set(['sonic', 'genre', 'lb', 'pop', 'track', 'user']);
+const ALLOWED_NAMESPACES = new Set(['rtunes', 'bliss', 'sonic', 'genre', 'lb', 'pop', 'track', 'user']);
 const FORBIDDEN_IDENTIFIERS = new Set([
   'eval',
   'function',
@@ -680,6 +682,21 @@ export function evaluateCompiled(
 
 export function createSampleEvalContext(): EvalContextNamespaces {
   return {
+    rtunes: {
+      composite: 0.82,
+      scene: 0.78,
+      era: 0.9,
+      variant_sim: 1.0,
+    },
+    bliss: {
+      euclidean_sim: 0.84,
+      cosine_sim: 0.86,
+      chain_step_sim: 0.81,
+      hex_match: 1,
+      csls: 0.78,
+      z_sim: 0.8,
+      bpm_ratio: 0.95,
+    },
     sonic: {
       hex_match: 1,
       hex_prefix_match: 0.75,
@@ -708,6 +725,7 @@ export function createSampleEvalContext(): EvalContextNamespaces {
       artist_total_plays: 1200000,
       replay_ratio: 6.98,
       similar_artist: 0.85,
+      radio_score: 0.88,
     },
     pop: {
       relative: 0.75,

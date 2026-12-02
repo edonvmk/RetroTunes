@@ -64,6 +64,9 @@ export interface TrackRow {
   date_added: string;
   metadata_loaded?: number;
   exclude_from_smart_playlists?: number;
+  egenius_score?: number | null;
+  egenius_reason?: string | null;
+  egenius_breakdown_json?: string | null;
 }
 
 export interface VideoRow {
@@ -802,6 +805,16 @@ export function initDatabase(customPath?: string): Database.Database {
         CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pid ON playlist_tracks(playlist_id, position);
       `);
     }
+    const ptColsAfter = coreDb.prepare("PRAGMA table_info('playlist_tracks')").all() as { name: string }[];
+    if (!ptColsAfter.some((c) => c.name === 'egenius_score')) {
+      coreDb.exec('ALTER TABLE playlist_tracks ADD COLUMN egenius_score REAL');
+    }
+    if (!ptColsAfter.some((c) => c.name === 'egenius_reason')) {
+      coreDb.exec("ALTER TABLE playlist_tracks ADD COLUMN egenius_reason TEXT DEFAULT ''");
+    }
+    if (!ptColsAfter.some((c) => c.name === 'egenius_breakdown_json')) {
+      coreDb.exec("ALTER TABLE playlist_tracks ADD COLUMN egenius_breakdown_json TEXT DEFAULT ''");
+    }
     const dCols = coreDb.prepare("PRAGMA table_info('devices')").all() as { name: string }[];
     if (!dCols.some((c) => c.name === 'transport_mode')) {
       coreDb.exec("ALTER TABLE devices ADD COLUMN transport_mode TEXT DEFAULT 'ums'");
@@ -1370,6 +1383,11 @@ export function initDatabase(customPath?: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_user_egenius_profiles_uid ON user_egenius_profiles(user_id);
   `);
+
+  const uCols = usersDb.prepare("PRAGMA table_info('users')").all() as { name: string }[];
+  if (!uCols.some((c) => c.name === 'last_used_egenius_profile_id')) {
+    usersDb.exec('ALTER TABLE users ADD COLUMN last_used_egenius_profile_id INTEGER');
+  }
 
   coreDbInstance = coreDb;
   cacheDbInstance = cacheDb;

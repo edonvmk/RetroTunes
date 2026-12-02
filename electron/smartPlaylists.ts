@@ -589,7 +589,7 @@ export function getPlaylistTracks(playlistId: number): TrackRow[] {
 
   return db
     .prepare(
-      `SELECT t.*
+      `SELECT t.*, pt.egenius_score, pt.egenius_reason, pt.egenius_breakdown_json
        FROM playlist_tracks pt
        JOIN tracks t ON t.id = pt.track_id
        WHERE pt.playlist_id = ?

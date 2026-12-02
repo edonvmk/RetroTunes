@@ -1,7 +1,12 @@
 use bliss_audio::decoder::{Decoder as DecoderTrait, DefaultDecoder as Decoder};
 use serde::Serialize;
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 struct SonicFeatures {
@@ -108,6 +113,48 @@ fn encode_dna_and_zorder(v: &[f32; 8]) -> (String, u32) {
     (hex, zorder)
 }
 
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn transcode_to_temp_wav(trimmed: &str) -> Result<TempFileGuard, String> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = env::temp_dir().join(format!("rtunes-sonic-{}-{}.wav", std::process::id(), seq));
+    let guard = TempFileGuard(tmp_path.clone());
+    let ffmpeg_bin = env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let output = Command::new(&ffmpeg_bin)
+        .arg("-nostdin")
+        .arg("-v")
+        .arg("error")
+        .arg("-y")
+        .arg("-i")
+        .arg(trimmed)
+        .arg("-vn")
+        .arg("-ac")
+        .arg("1")
+        .arg("-ar")
+        .arg("22050")
+        .arg("-f")
+        .arg("wav")
+        .arg(&tmp_path)
+        .output()
+        .map_err(|e| format!("ffmpeg spawn failed ({}): {}", ffmpeg_bin, e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("ffmpeg exited with status {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(guard)
+}
+
 fn analyze_file(file_path: &str) -> SonicOutput {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -121,7 +168,17 @@ fn analyze_file(file_path: &str) -> SonicOutput {
         };
     }
 
-    match Decoder::song_from_path(trimmed) {
+    let primary_res = Decoder::song_from_path(trimmed);
+    let final_res = match primary_res {
+        Ok(song) => Ok(song),
+        Err(primary_err) => match transcode_to_temp_wav(trimmed) {
+            Ok(guard) => Decoder::song_from_path(&guard.0)
+                .map_err(|wav_err| format!("{} | ffmpeg WAV fallback failed: {}", primary_err, wav_err)),
+            Err(ff_err) => Err(format!("{} | ffmpeg fallback failed: {}", primary_err, ff_err)),
+        },
+    };
+
+    match final_res {
         Ok(song) => {
             let vec = song.analysis.as_vec();
             let (v, bpm, lufs) = map_analysis_to_features(&vec);
@@ -141,7 +198,7 @@ fn analyze_file(file_path: &str) -> SonicOutput {
             sonic_dna: None,
             sonic_zorder: None,
             features: None,
-            error: Some(format!("{}", err)),
+            error: Some(err),
         },
     }
 }

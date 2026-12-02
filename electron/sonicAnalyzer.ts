@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import readline from 'readline';
 import { getCoreDb } from './db';
@@ -293,7 +294,7 @@ async function analyzeBatchWithBinary(
 }
 
 export async function runBackgroundSonicAnalysis(
-  options: { limit?: number; batchSize?: number; recomputeCsls?: boolean } = {}
+  options: { limit?: number; batchSize?: number; concurrency?: number; recomputeCsls?: boolean } = {}
 ): Promise<SonicAnalysisRunResult> {
   if (analysisRunning) {
     const stats = getSonicAnalysisStats();
@@ -334,10 +335,14 @@ export async function runBackgroundSonicAnalysis(
   analysisRunning = true;
   const start = Date.now();
   const limit = Math.max(1, Math.min(5000, Number(options.limit) || 250));
-  const batchSize = Math.max(4, Math.min(128, Number(options.batchSize) || 32));
-    let analyzed = 0;
-    let failed = 0;
-    const sampleErrors: { id: number; filePath: string; error: string }[] = [];
+  const batchSize = Math.max(4, Math.min(256, Number(options.batchSize) || 64));
+  const concurrency = Math.max(
+    1,
+    Math.min(4, Number(options.concurrency) || Math.max(1, (os.cpus()?.length || 2) - 1))
+  );
+  let analyzed = 0;
+  let failed = 0;
+  const sampleErrors: { id: number; filePath: string; error: string }[] = [];
 
   try {
     const candidates = db
@@ -373,7 +378,21 @@ export async function runBackgroundSonicAnalysis(
 
     for (let i = 0; i < runnable.length; i += batchSize) {
       const slice = runnable.slice(i, i + batchSize);
-      const batchRes = await analyzeBatchWithBinary(binaryPath, slice);
+      const chunks: { id: number; filePath: string }[][] = [];
+      const chunkLen = Math.max(1, Math.ceil(slice.length / concurrency));
+      for (let c = 0; c < slice.length; c += chunkLen) {
+        chunks.push(slice.slice(c, c + chunkLen));
+      }
+
+      const chunkMaps = await Promise.all(
+        chunks.map((chunk) => analyzeBatchWithBinary(binaryPath, chunk))
+      );
+      const batchRes = new Map<string, WorkerLineResult>();
+      for (const m of chunkMaps) {
+        for (const [k, v] of m.entries()) {
+          batchRes.set(k, v);
+        }
+      }
 
       const tx = db.transaction(() => {
         for (const item of slice) {

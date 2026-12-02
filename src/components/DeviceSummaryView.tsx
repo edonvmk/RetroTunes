@@ -386,6 +386,8 @@ export const DeviceSummaryView: React.FC<DeviceSummaryViewProps> = ({
                       {device.mtp_storages.map((pool) => {
                         const isSelected =
                           (profile.selectedStorageId || '0xffff0002') === pool.storageId;
+                        const poolFree = pool.freeSpaceInBytes ?? pool.freeBytes ?? 0;
+                        const poolMax = pool.maxCapacity ?? pool.totalBytes ?? 0;
                         return (
                           <button
                             key={pool.storageId}
@@ -398,12 +400,12 @@ export const DeviceSummaryView: React.FC<DeviceSummaryViewProps> = ({
                                   transportMode: 'mtp',
                                   selectedStorageId: pool.storageId,
                                 },
-                                `Switched active MTP storage pool to ${pool.description} (${formatBytes(pool.freeSpaceInBytes)} free).`
+                                `Switched active MTP storage pool to ${pool.description} (${formatBytes(poolFree)} free).`
                               )
                             }
                           >
-                            {pool.description} ({formatBytes(pool.freeSpaceInBytes)} free /{' '}
-                            {formatBytes(pool.maxCapacity)})
+                            {pool.description} ({formatBytes(poolFree)} free /{' '}
+                            {formatBytes(poolMax)})
                           </button>
                         );
                       })}

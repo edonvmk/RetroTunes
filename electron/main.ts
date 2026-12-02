@@ -177,6 +177,12 @@ function registerAllHandlers() {
     const sanitizedPartial = { ...(partial || {}) };
     delete sanitizedPartial.remoteServerToken;
     const saved = saveSettings(sanitizedPartial);
+    const zoomFactor = Math.min(1.75, Math.max(0.75, Number(saved.uiScale) || 1));
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.isDestroyed()) {
+        w.webContents.setZoomFactor(zoomFactor);
+      }
+    }
     syncOptionalLanServer(saved, {
       modeJustChanged: prevMode !== saved.appMode,
     });
@@ -424,6 +430,11 @@ function createMainWindow() {
       nodeIntegration: false,
       additionalArguments: isDev ? ['--rtunes-dev'] : [],
     },
+  });
+
+  win.webContents.on('did-finish-load', () => {
+    const zoomFactor = Math.min(1.75, Math.max(0.75, Number(getSettings().uiScale) || 1));
+    win.webContents.setZoomFactor(zoomFactor);
   });
 
   if (process.env.VITE_DEV_SERVER_URL) {

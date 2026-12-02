@@ -642,6 +642,7 @@ export interface AppSettings {
   desktopServerWebUiEnabled?: boolean;
   desktopServerAutoOpenWebUi?: boolean;
   headlessAutoOpenBrowser?: boolean;
+  uiScale?: number;
   serverSidebarVisibility: ServerSidebarVisibility;
   backgroundWatchers: boolean;
 

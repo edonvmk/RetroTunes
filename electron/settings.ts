@@ -253,6 +253,7 @@ export interface AppSettings {
   desktopServerWebUiEnabled?: boolean;
   desktopServerAutoOpenWebUi?: boolean;
   headlessAutoOpenBrowser?: boolean;
+  uiScale?: number;
   serverSidebarVisibility: ServerSidebarVisibility;
   backgroundWatchers: boolean;
 
@@ -435,6 +436,7 @@ export function getDefaultSettings(): AppSettings {
     desktopServerWebUiEnabled: true,
     desktopServerAutoOpenWebUi: false,
     headlessAutoOpenBrowser: false,
+    uiScale: 1,
     serverSidebarVisibility: getDefaultServerSidebarVisibility(runtime.appMode),
     backgroundWatchers: true,
 

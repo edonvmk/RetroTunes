@@ -3014,6 +3014,27 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div className="epod-capacity-card">
                 <strong style={{ display: 'block', marginBottom: 8 }}>
+                  UI &amp; Display Scaling
+                </strong>
+                <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                  Window Zoom / UI Scale (Desktop App):
+                </label>
+                <select
+                  className="aqua-input"
+                  style={{ width: '100%' }}
+                  value={String(form.uiScale ?? 1)}
+                  onChange={(e) => updateField('uiScale', Number(e.target.value))}
+                >
+                  <option value="0.85">85% (Compact)</option>
+                  <option value="1">100% (Default)</option>
+                  <option value="1.15">115% (Comfortable)</option>
+                  <option value="1.25">125% (Large)</option>
+                  <option value="1.5">150% (Extra Large)</option>
+                </select>
+              </div>
+
+              <div className="epod-capacity-card">
+                <strong style={{ display: 'block', marginBottom: 8 }}>
                   LCD Display Click Behavior
                 </strong>
                 <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>

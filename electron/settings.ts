@@ -235,11 +235,13 @@ export interface AppSettings {
   ffprobeBinaryPath: string;
   handbrakeBinaryPath: string;
 
-  // Cache Management
+  // Cache Management & Server Transcode Scratch
   cacheMaxSizeGb: number;
   autoEvictLru: boolean;
   autoCachePlayback: boolean;
   enableClientLocalTranscoding: boolean;
+  serverTranscodeTempPath: string;
+  serverTranscodeMaxGb: number;
   transcoderUpdateSchedule: TranscoderUpdateSchedule;
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
@@ -426,6 +428,8 @@ export function getDefaultSettings(): AppSettings {
     autoEvictLru: true,
     autoCachePlayback: true,
     enableClientLocalTranscoding: false,
+    serverTranscodeTempPath: '',
+    serverTranscodeMaxGb: 20,
     transcoderUpdateSchedule: 'weekly',
     lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',

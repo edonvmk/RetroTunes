@@ -175,18 +175,16 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'indexer:cancel': { key: 'rescanLibrary', min: 1 },
   'indexer:syncPopularity': { key: 'rescanLibrary', min: 1 },
   'indexer:recalculateMedians': { key: 'rescanLibrary', min: 1 },
-  'indexer:cleanAllTitles': { key: 'rescanLibrary', min: 1 },
+  'indexer:cleanAllTitles': { key: 'manageServerSettings', min: 1 },
   'indexer:deduplicate': { key: 'rescanLibrary', min: 1 },
   'indexer:pruneOutOfScope': { key: 'rescanLibrary', min: 1 },
   'indexer:scanExtended': { key: 'rescanLibrary', min: 1 },
   'logs:get': { key: 'viewServerLogs', min: 1 },
   'logs:clear': { key: 'viewServerLogs', min: 1 },
   'logs:testEvent': { key: 'viewServerLogs', min: 1 },
-  'indexer:analyzeSonic': { key: 'rescanLibrary', min: 1 },
-  'settings:save': { key: 'manageApiKeys', min: 1 },
-  'settings:testConnection': { key: 'manageApiKeys', min: 1 },
-  'transcoder:checkUpdateBinaries': { key: 'manageApiKeys', min: 1 },
-  'transcoder:checkUpdates': { key: 'manageApiKeys', min: 1 },
+  'indexer:analyzeSonic': { key: 'manageServerSettings', min: 1 },
+  'transcoder:checkUpdateBinaries': { key: 'manageServerSettings', min: 1 },
+  'transcoder:checkUpdates': { key: 'manageServerSettings', min: 1 },
   'cache:clear': { key: 'localCacheTier', min: 1 },
   'cache:precacheAllPlaylists': { key: 'localCacheTier', min: 1 },
   'cache:toggleTrack': { key: 'localCacheTier', min: 1 },
@@ -311,8 +309,8 @@ export function assertChannelPermission(channel: string, caller: CallerContext):
     return;
   }
 
-  if (channel.startsWith('shares:') && caller.permissions.manageApiKeys < 1) {
-    throw new ForbiddenError(`Permission denied for ${channel} (requires manageApiKeys).`);
+  if (channel.startsWith('shares:') && caller.permissions.manageServerSettings < 1) {
+    throw new ForbiddenError(`Permission denied for ${channel} (requires manageServerSettings).`);
   }
   if (channel.startsWith('devices:') && caller.permissions.featDevicesSync < 1) {
     throw new ForbiddenError(`Permission denied for ${channel} (requires featDevicesSync).`);
@@ -554,18 +552,153 @@ export function registerCoreRpcHandlers(
   registerChannel('shell:showItemInFolder', UNSUPPORTED_SERVER_CHANNEL);
 
   // --- Settings & Connection Testers ---
+  const API_KEY_SETTINGS_FIELDS = new Set<string>([
+    'listenbrainzToken',
+    'listenbrainzUsername',
+    'lastfmApiKey',
+    'theAudioDbApiKey',
+    'plexUrl',
+    'plexToken',
+    'lidarrUrl',
+    'lidarrApiKey',
+    'lidarrQualityProfileId',
+    'lidarrMetadataProfileId',
+    'lidarrRootFolderPath',
+    'radarrUrl',
+    'radarrApiKey',
+    'radarrQualityProfileId',
+    'radarrRootFolderPath',
+    'sonarrUrl',
+    'sonarrApiKey',
+    'sonarrQualityProfileId',
+    'sonarrRootFolderPath',
+    'chaptarrUrl',
+    'chaptarrApiKey',
+    'audiobookshelfUrl',
+    'audiobookshelfToken',
+    'immichUrl',
+    'immichApiKey',
+    'tmdbApiKey',
+    'tvdbApiKey',
+  ]);
+  const SERVER_HOST_SETTINGS_FIELDS = new Set<string>([
+    'appMode',
+    'nfsSharePath',
+    'musicRootPath',
+    'videoRootPath',
+    'tvRootPath',
+    'musicVideosRootPath',
+    'booksRootPath',
+    'audiobooksRootPath',
+    'photosRootPath',
+    'ffmpegBinaryPath',
+    'ffprobeBinaryPath',
+    'handbrakeBinaryPath',
+    'serverTranscodeTempPath',
+    'serverTranscodeMaxGb',
+    'transcoderUpdateSchedule',
+    'lastTranscoderUpdateCheckAt',
+    'hardwareAccelMode',
+    'metadataHydrationMode',
+    'lanServerPort',
+    'desktopServerWebUiEnabled',
+    'desktopServerAutoOpenWebUi',
+    'headlessAutoOpenBrowser',
+    'serverSidebarVisibility',
+    'backgroundWatchers',
+    'authGateEnabled',
+    'authMode',
+    'allowGuestRoadie',
+    'authentikIssuerUrl',
+    'authentikClientId',
+    'authentikRedirectUri',
+    'homelabGatewayUrl',
+    'trustedProxyHeader',
+    'localPinHash',
+    'localPinPlaintext',
+  ]);
+  const CLIENT_LOCAL_SETTINGS_FIELDS = new Set<string>([
+    'uiScale',
+    'lcdArtistClickBehavior',
+    'tableColumnsJson',
+    'playlistColumnsJson',
+    'egeniusPlaylistColumnsJson',
+    'lastUsedEgeniusProfileId',
+    'autoStarOnLove',
+    'autoStarOnDislike',
+    'autoLoveOnStarMin',
+    'autoDislikeOnStarMax',
+    'showOfflineDevices',
+    'localCachePath',
+    'cacheMaxSizeGb',
+    'autoEvictLru',
+    'autoCachePlayback',
+    'enableClientLocalTranscoding',
+    'clientSource',
+    'dockerServerUrl',
+    'hasCompletedOnboarding',
+    'personalListenbrainzToken',
+    'personalListenbrainzUsername',
+    'genreMapUseLastfm',
+    'genreMapLastfmWeight',
+  ]);
+
   registerChannel('settings:get', () => redactSettingsForCaller(getSettings(), getCallerContext()));
   registerChannel('settings:save', (partial: Partial<AppSettings>) => {
-    const sanitizedPartial = { ...partial };
+    const caller = getCallerContext();
+    const sanitizedPartial = { ...(partial || {}) };
     delete sanitizedPartial.remoteServerToken;
+
+    if (!caller.isSuperAdmin) {
+      for (const [key, val] of Object.entries(sanitizedPartial)) {
+        if (val === undefined) continue;
+        if (API_KEY_SETTINGS_FIELDS.has(key)) {
+          if (caller.permissions.manageApiKeys < 1) {
+            throw new ForbiddenError(`Permission denied modifying "${key}" (requires manageApiKeys).`);
+          }
+          continue;
+        }
+        if (SERVER_HOST_SETTINGS_FIELDS.has(key)) {
+          if (caller.permissions.manageServerSettings < 1) {
+            throw new ForbiddenError(
+              `Permission denied modifying "${key}" (requires manageServerSettings).`
+            );
+          }
+          continue;
+        }
+        if (CLIENT_LOCAL_SETTINGS_FIELDS.has(key)) {
+          continue;
+        }
+        if (caller.permissions.manageServerSettings < 1 && caller.permissions.manageApiKeys < 1) {
+          throw new ForbiddenError(
+            `Permission denied modifying "${key}" (requires manageServerSettings or manageApiKeys).`
+          );
+        }
+      }
+    }
+
     const saved = saveSettings(sanitizedPartial);
     reconcileBackgroundWatchers(saved.appMode);
     triggerBackgroundRemoteSync(saved);
-    return redactSettingsForCaller(saved, getCallerContext());
+    return redactSettingsForCaller(saved, caller);
   });
-  registerChannel('settings:testConnection', (target: any, overrideConfig?: Partial<AppSettings>) =>
-    testIntegrationConnection(target, overrideConfig)
-  );
+  registerChannel('settings:testConnection', (target: any, overrideConfig?: Partial<AppSettings>) => {
+    const caller = getCallerContext();
+    if (!caller.isSuperAdmin) {
+      if (target === 'paths' || target === 'binaries') {
+        if (caller.permissions.manageServerSettings < 1) {
+          throw new ForbiddenError(
+            `Permission denied for settings:testConnection (${target} requires manageServerSettings).`
+          );
+        }
+      } else if (caller.permissions.manageApiKeys < 1) {
+        throw new ForbiddenError(
+          `Permission denied for settings:testConnection (${String(target)} requires manageApiKeys).`
+        );
+      }
+    }
+    return testIntegrationConnection(target, overrideConfig);
+  });
 
   // --- Library Tracks & Videos (SQLite + FTS5) ---
   registerChannel('tracks:search', (query = '', limit = 200000) => {

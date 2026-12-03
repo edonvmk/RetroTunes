@@ -995,12 +995,12 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <div className="aqua-segmented" style={{ display: 'inline-flex' }}>
+                <div className="segmented-group" style={{ display: 'inline-flex' }}>
                   {stageTabs.map((tab) => (
                     <button
                       key={tab.id}
                       type="button"
-                      className={tier === tab.id ? 'active' : ''}
+                      className={`segmented-btn ${tier === tab.id ? 'active' : ''}`}
                       onClick={() => handleTierSwitch(tab.id)}
                       style={{ fontSize: 11.5 }}
                     >
@@ -1029,12 +1029,12 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Tracks:</span>
-                  <div className="aqua-segmented">
+                  <div className="segmented-group">
                     {TRACK_COUNT_PRESETS.map((n) => (
                       <button
                         key={n}
                         type="button"
-                        className={limit === n ? 'active' : ''}
+                        className={`segmented-btn ${limit === n ? 'active' : ''}`}
                         onClick={() => setLimit(n)}
                       >
                         {n}
@@ -1120,7 +1120,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
             <div style={{ flex: 1, overflowY: 'auto', padding: '12px 14px' }}>
               {/* Dynamic Engine Options Banner */}
               <div
-                className="prefs-card"
+                className="aqua-group-box"
                 style={{
                   marginBottom: 10,
                   padding: '8px 12px',
@@ -1166,12 +1166,12 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                   {engine === 'listenbrainz_radio' && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <span style={{ fontSize: 11, fontWeight: 600 }}>LB Discovery Mode:</span>
-                      <div className="aqua-segmented">
+                      <div className="segmented-group">
                         {(['easy', 'medium', 'hard'] as ListenBrainzRadioMode[]).map((m) => (
                           <button
                             key={m}
                             type="button"
-                            className={lbRadioMode === m ? 'active' : ''}
+                            className={`segmented-btn ${lbRadioMode === m ? 'active' : ''}`}
                             onClick={() => setLbRadioMode(m)}
                             style={{ textTransform: 'capitalize' }}
                           >
@@ -1188,7 +1188,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               {tier === 'basic' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div
-                    className="prefs-card"
+                    className="aqua-group-box"
                     style={{ padding: 12, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 16px' }}
                   >
                     {(engine === 'bliss_acoustic'
@@ -1250,7 +1250,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               {/* Stage 2: Tone Board */}
               {tier === 'advanced' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div className="prefs-card" style={{ padding: 12 }}>
+                  <div className="aqua-group-box" style={{ padding: 12 }}>
                     <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 8 }}>
                       Multi-Signal Engine Weights &amp; Distance Math
                     </div>
@@ -1427,7 +1427,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               {/* Stages 3 & 4: Studio Console & Custom DSP */}
               {(tier === 'formula' || tier === 'script') && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="prefs-card" style={{ padding: 10 }}>
+                  <div className="aqua-group-box" style={{ padding: 10 }}>
                     {tier === 'formula' ? (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                         <div>

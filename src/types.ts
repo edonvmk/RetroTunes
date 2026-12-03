@@ -536,6 +536,7 @@ export interface RolePermissions {
   rescanLibrary: SwitchPerm;
   rebuildDb: SwitchPerm;
   manageApiKeys: SwitchPerm;
+  manageServerSettings: SwitchPerm;
   viewServerLogs: SwitchPerm;
   viewRemoteRbac: SwitchPerm;
   manageUac: SwitchPerm;
@@ -632,6 +633,8 @@ export interface AppSettings {
   autoEvictLru: boolean;
   autoCachePlayback: boolean;
   enableClientLocalTranscoding: boolean;
+  serverTranscodeTempPath?: string;
+  serverTranscodeMaxGb?: number;
   transcoderUpdateSchedule: TranscoderUpdateSchedule;
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
@@ -859,6 +862,7 @@ export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
   rescanLibrary: 1,
   rebuildDb: 1,
   manageApiKeys: 1,
+  manageServerSettings: 1,
   viewServerLogs: 1,
   viewRemoteRbac: 1,
   manageUac: 1,

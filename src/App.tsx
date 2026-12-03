@@ -283,7 +283,7 @@ export const App: React.FC = () => {
 
   // Modals & Drag-and-Drop Playlist state
   const [showPreferences, setShowPreferences] = useState(false);
-  const [prefsInitialTab, setPrefsInitialTab] = useState<'paths' | 'genreMap'>('paths');
+  const [prefsInitialTab, setPrefsInitialTab] = useState<'general' | 'genreMap'>('general');
   const [showAbout, setShowAbout] = useState(false);
   const [showSmartModal, setShowSmartModal] = useState(false);
   const [showAiPlaylistModal, setShowAiPlaylistModal] = useState(false);
@@ -5064,7 +5064,7 @@ export const App: React.FC = () => {
           initialTab={prefsInitialTab}
           onClose={() => {
             setShowPreferences(false);
-            setPrefsInitialTab('paths');
+            setPrefsInitialTab('general');
           }}
           onSaved={(updated) => {
             setSettings(updated);
@@ -5074,7 +5074,7 @@ export const App: React.FC = () => {
           onAuthChanged={setAuthState}
           onOpenUac={() => {
             setShowPreferences(false);
-            setPrefsInitialTab('paths');
+            setPrefsInitialTab('general');
             setNav({ kind: 'uac_all_users' });
           }}
           onProfileUpdated={() => {
@@ -5086,12 +5086,12 @@ export const App: React.FC = () => {
           }}
           onRequestSignIn={(url, info) => {
             setShowPreferences(false);
-            setPrefsInitialTab('paths');
+            setPrefsInitialTab('general');
             void openServerAuthModal(url, info);
           }}
           onRequestServerSetup={(url) => {
             setShowPreferences(false);
-            setPrefsInitialTab('paths');
+            setPrefsInitialTab('general');
             const clean =
               normalizeServerUrl(url) ||
               normalizeServerUrl(settings?.dockerServerUrl) ||
@@ -5100,10 +5100,6 @@ export const App: React.FC = () => {
             if (clean) setOnboardingServerUrl(clean);
             setShowServerSetupModal(true);
           }}
-          onOpenUpload={() => {
-            setShowPreferences(false);
-            setShowUploadWizard(true);
-          }}
           onOpenDiagnostics={() => {
             setShowPreferences(false);
             setShowDiagnostics(true);
@@ -5111,17 +5107,6 @@ export const App: React.FC = () => {
           onOpenAbout={() => {
             setShowPreferences(false);
             setShowAbout(true);
-          }}
-          onOpenNewPlaylist={() => {
-            setShowPreferences(false);
-            setNewPlaylistName('New Playlist');
-            setNewPlaylistMediaType('mixed');
-            setShowNewPlaylistModal(true);
-          }}
-          onOpenNewSmartPlaylist={() => {
-            setShowPreferences(false);
-            setEditingPlaylist(null);
-            setShowSmartModal(true);
           }}
           onRescanLibrary={() => {
             if (isDesktopRemoteClient) {

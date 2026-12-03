@@ -25,6 +25,7 @@ export interface RolePermissions {
   rescanLibrary: SwitchPerm;
   rebuildDb: SwitchPerm;
   manageApiKeys: SwitchPerm;
+  manageServerSettings: SwitchPerm;
   viewServerLogs: SwitchPerm;
   viewRemoteRbac: SwitchPerm;
   manageUac: SwitchPerm;
@@ -51,6 +52,7 @@ export const ROADIE_PERMISSIONS: RolePermissions = {
   rescanLibrary: 0,
   rebuildDb: 0,
   manageApiKeys: 0,
+  manageServerSettings: 0,
   viewServerLogs: 0,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -77,6 +79,7 @@ export const BAND_PERMISSIONS: RolePermissions = {
   rescanLibrary: 0,
   rebuildDb: 0,
   manageApiKeys: 0,
+  manageServerSettings: 0,
   viewServerLogs: 0,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -103,6 +106,7 @@ export const MANAGER_PERMISSIONS: RolePermissions = {
   rescanLibrary: 1,
   rebuildDb: 0,
   manageApiKeys: 0,
+  manageServerSettings: 0,
   viewServerLogs: 1,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -129,6 +133,7 @@ export const LABEL_PERMISSIONS: RolePermissions = {
   rescanLibrary: 1,
   rebuildDb: 1,
   manageApiKeys: 1,
+  manageServerSettings: 1,
   viewServerLogs: 1,
   viewRemoteRbac: 1,
   manageUac: 1,

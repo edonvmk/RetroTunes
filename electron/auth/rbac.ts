@@ -63,6 +63,7 @@ const ZERO_PERMISSIONS: RolePermissions = {
   rescanLibrary: 0,
   rebuildDb: 0,
   manageApiKeys: 0,
+  manageServerSettings: 0,
   viewServerLogs: 0,
   viewRemoteRbac: 0,
   manageUac: 0,

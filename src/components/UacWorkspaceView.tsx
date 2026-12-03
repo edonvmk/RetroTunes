@@ -239,6 +239,7 @@ const PERMISSION_FIELDS: PermissionFieldDef[] = [
   { key: 'rescanLibrary', category: 'admin', label: 'Rescan Media Library', description: 'Trigger incremental background indexer scans', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'rebuildDb', category: 'admin', label: 'Rebuild Database', description: 'Reconstruct FTS5 & domain library indexes', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'manageApiKeys', category: 'admin', label: 'Manage API Keys & *arr', description: 'View/edit Store & Third-Party API keys tab', kind: 'levels', options: SWITCH_OPTIONS },
+  { key: 'manageServerSettings', category: 'admin', label: 'Manage Server & Host Settings', description: 'Configure host media paths, NFS/SMB shares, transcoder scratch disk, binaries, and sonic analysis', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'viewServerLogs', category: 'admin', label: 'View Server Diagnostics', description: 'Open Diagnostics logs viewer and JSON export', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'viewRemoteRbac', category: 'admin', label: 'View RBAC in Remote Sessions', description: 'View Access Control roles & users when connected remotely (default: Label only)', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'manageUac', category: 'admin', label: 'Manage Users & Roles', description: 'Full Access Control admin (Users, Roles, Auth Gate)', kind: 'levels', options: SWITCH_OPTIONS },

@@ -967,6 +967,61 @@ async function main() {
   );
   logPass('11. Pass 6C Multi-Engine, Arbitrary Limits (10/75/135), Persisted Scores, Preview Sidebar, & Profile Resolution');
 
+  // 12. Pass 6D manageServerSettings RBAC & Server Transcode Scratch Decoupling
+  const allRolesRes = await rpc(serverUrl, 'uac:listRoles', [], labelToken);
+  assert.strictEqual(allRolesRes.ok, true, 'uac:listRoles failed in Suite 12');
+  const rByName = Object.fromEntries((allRolesRes.data || []).map((r) => [r.name, r]));
+  assert.strictEqual(rByName.Label?.permissions?.manageServerSettings, 1, 'Label must default manageServerSettings=1');
+  assert.strictEqual(rByName.Manager?.permissions?.manageServerSettings, 0, 'Manager must default manageServerSettings=0');
+  assert.strictEqual(rByName.Band?.permissions?.manageServerSettings, 0, 'Band must default manageServerSettings=0');
+  assert.strictEqual(rByName.Roadie?.permissions?.manageServerSettings, 0, 'Roadie must default manageServerSettings=0');
+
+  for (const [roleLbl, tok] of [
+    ['Manager', managerToken],
+    ['Roadie', roadieToken],
+  ]) {
+    const sharesDeny = await rpc(serverUrl, 'shares:list', [], tok);
+    assert.strictEqual(sharesDeny.status, 403, `${roleLbl} shares:list must return 403`);
+    const transcoderDeny = await rpc(serverUrl, 'transcoder:checkUpdates', [], tok);
+    assert.strictEqual(transcoderDeny.status, 403, `${roleLbl} transcoder:checkUpdates must return 403`);
+    const scratchSaveDeny = await rpc(
+      serverUrl,
+      'settings:save',
+      [{ serverTranscodeTempPath: '/tmp/unauthorized-scratch' }],
+      tok
+    );
+    assert.strictEqual(
+      scratchSaveDeny.status,
+      403,
+      `${roleLbl} settings:save serverTranscodeTempPath must return 403`
+    );
+  }
+
+  const beforeScratchCfg = (await rpc(serverUrl, 'settings:get', [], labelToken)).data;
+  const baselineCachePath = beforeScratchCfg?.localCachePath;
+  const baselineCacheGb = beforeScratchCfg?.cacheMaxSizeGb;
+  const scratchSaveRes = await rpc(
+    serverUrl,
+    'settings:save',
+    [{ serverTranscodeTempPath: '/nvme/rtunes-scratch', serverTranscodeMaxGb: 45 }],
+    labelToken
+  );
+  assert.strictEqual(scratchSaveRes.ok, true, 'Label saving server transcode scratch settings failed');
+  const afterScratchCfg = (await rpc(serverUrl, 'settings:get', [], labelToken)).data;
+  assert.strictEqual(afterScratchCfg?.serverTranscodeTempPath, '/nvme/rtunes-scratch');
+  assert.strictEqual(afterScratchCfg?.serverTranscodeMaxGb, 45);
+  assert.strictEqual(
+    afterScratchCfg?.localCachePath,
+    baselineCachePath,
+    'Server transcode scratch save must not mutate client localCachePath'
+  );
+  assert.strictEqual(
+    afterScratchCfg?.cacheMaxSizeGb,
+    baselineCacheGb,
+    'Server transcode scratch save must not mutate client cacheMaxSizeGb'
+  );
+  logPass('12. Pass 6D manageServerSettings RBAC 403s & server transcode scratch decoupling');
+
   // Verify uac:deleteUser cleans up user_egenius_profiles
   const usersListNow = (await rpc(serverUrl, 'uac:listUsers', [], labelToken)).data;
   const bandUserObj = usersListNow.find((u) => u.username === 'band1');

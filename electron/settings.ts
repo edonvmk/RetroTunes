@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { getDb } from './db';
@@ -242,7 +243,7 @@ export interface AppSettings {
   enableClientLocalTranscoding: boolean;
   serverTranscodeTempPath: string;
   serverTranscodeMaxGb: number;
-  sonicCpuLimitPct: number;
+  sonicWorkerCount: number;
   transcoderUpdateSchedule: TranscoderUpdateSchedule;
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
@@ -431,7 +432,7 @@ export function getDefaultSettings(): AppSettings {
     enableClientLocalTranscoding: false,
     serverTranscodeTempPath: '',
     serverTranscodeMaxGb: 20,
-    sonicCpuLimitPct: 35,
+    sonicWorkerCount: Math.max(1, Math.min(2, (os.cpus()?.length || 2) - 1)),
     transcoderUpdateSchedule: 'weekly',
     lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',
@@ -730,11 +731,12 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
     }
   }
 
-  if (sanitized.sonicCpuLimitPct !== undefined) {
-    const rawPct = Number(sanitized.sonicCpuLimitPct);
-    sanitized.sonicCpuLimitPct = Number.isFinite(rawPct)
-      ? Math.max(0, Math.min(80, Math.round(rawPct)))
-      : 35;
+  if (sanitized.sonicWorkerCount !== undefined) {
+    const rawWorkers = Number(sanitized.sonicWorkerCount);
+    const maxWorkers = Math.max(1, (os.cpus()?.length || 2) - 1);
+    sanitized.sonicWorkerCount = Number.isFinite(rawWorkers)
+      ? Math.max(0, Math.min(maxWorkers, Math.round(rawWorkers)))
+      : Math.max(1, Math.min(2, maxWorkers));
   }
 
   if (typeof sanitized.localPinPlaintext === 'string' && sanitized.localPinPlaintext.trim().length > 0) {

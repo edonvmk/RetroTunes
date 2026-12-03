@@ -1063,7 +1063,7 @@ export async function runLibraryScan(
     if (settings.metadataHydrationMode === 'hybrid' && !cancelRequested && allowLocalTrickle) {
       void startBackgroundMetadataTrickle();
     }
-    if (allowLocalTrickle && !cancelRequested && (settings.sonicCpuLimitPct ?? 35) > 0) {
+    if (allowLocalTrickle && !cancelRequested && (settings.sonicWorkerCount ?? 2) > 0) {
       setTimeout(() => {
         void runBackgroundSonicAnalysis({ continuous: true }).catch(() => {});
       }, 1500);

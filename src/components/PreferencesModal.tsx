@@ -134,7 +134,7 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'photosRootPath',
   'serverTranscodeTempPath',
   'serverTranscodeMaxGb',
-  'sonicCpuLimitPct',
+  'sonicWorkerCount',
   'ffmpegBinaryPath',
   'ffprobeBinaryPath',
   'handbrakeBinaryPath',
@@ -1281,11 +1281,10 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
   const renderSonicCard = (useRemoteRpc: boolean) => {
     const activeCfg = useRemoteRpc ? serverHostForm : form;
-    const rawLimit = activeCfg.sonicCpuLimitPct ?? sonicStats?.cpuLimitPct ?? 35;
-    const cpuLimitPct = Math.max(0, Math.min(80, Math.round(rawLimit)));
     const totalCpus = sonicStats?.totalCpus || 2;
-    const estWorkers =
-      cpuLimitPct <= 0 ? 0 : Math.max(1, Math.min(totalCpus, Math.ceil(totalCpus * (cpuLimitPct / 100))));
+    const maxWorkers = sonicStats?.maxWorkers || Math.max(1, totalCpus - 1);
+    const rawWorkers = activeCfg.sonicWorkerCount ?? sonicStats?.workerLimit ?? Math.min(2, maxWorkers);
+    const workerLimit = Math.max(0, Math.min(maxWorkers, Math.round(rawWorkers)));
     const isRunning = Boolean(sonicStats?.running || runningSonic);
     const activeTracks = sonicStats?.activeTracks || [];
     const progressPct =
@@ -1327,17 +1326,17 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 <button
                   type="button"
                   className="aqua-btn primary"
-                  disabled={!sonicStats?.binaryAvailable || cpuLimitPct <= 0}
+                  disabled={!sonicStats?.binaryAvailable || workerLimit <= 0}
                   onClick={async () => {
                     setRunningSonic(true);
                     setStatusBanner(
-                      `Started continuous Sonic DNA analysis at ${cpuLimitPct}% CPU limit...`
+                      `Started continuous Sonic DNA analysis with ${workerLimit} worker${workerLimit === 1 ? '' : 's'}...`
                     );
                     try {
                       const res = await invokeForServerScope<SonicAnalysisRunResult>(
                         useRemoteRpc,
                         'indexer:analyzeSonic',
-                        { continuous: true, cpuLimitPct }
+                        { continuous: true, workerCount: workerLimit }
                       );
                       const refreshed = await invokeForServerScope<SonicAnalysisStats>(
                         useRemoteRpc,
@@ -1347,7 +1346,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       setRunningSonic(Boolean(refreshed.running));
                       if (res.skipped) {
                         setStatusBanner(
-                          'Sonic analyzer binary unavailable or CPU limit set to 0%.'
+                          'Sonic analyzer binary unavailable or worker count set to 0.'
                         );
                       }
                     } catch (err) {
@@ -1365,7 +1364,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           )}
         </div>
 
-        {/* CPU Limiter Slider (0% - 80%) */}
+        {/* Worker Concurrency Slider (0 to CPU Cores - 1) */}
         <div
           style={{
             marginBottom: 10,
@@ -1377,37 +1376,35 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
             <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>
-              Background CPU Limit:
+              Worker Concurrency (CPU Cores - 1 Max):
             </span>
             <span className="aqua-dev-badge">
-              {cpuLimitPct === 0
-                ? '0% (Paused / Off)'
-                : `${cpuLimitPct}% CPU • ~${estWorkers} of ${totalCpus} cores`}
+              {workerLimit === 0
+                ? '0 Workers (Paused / Off)'
+                : `${workerLimit} Worker${workerLimit === 1 ? '' : 's'} (max ${maxWorkers} of ${totalCpus} cores)`}
             </span>
           </div>
           <input
             type="range"
             className="aqua-slider"
             min={0}
-            max={80}
-            step={5}
-            value={cpuLimitPct}
+            max={maxWorkers}
+            step={1}
+            value={workerLimit}
             onChange={(e) => {
-              const nextPct = Number(e.target.value);
-              if (useRemoteRpc) updateServerHostField('sonicCpuLimitPct', nextPct);
-              else updateField('sonicCpuLimitPct', nextPct);
-              setSonicStats((prev) => (prev ? { ...prev, cpuLimitPct: nextPct } : prev));
+              const nextWorkers = Number(e.target.value);
+              if (useRemoteRpc) updateServerHostField('sonicWorkerCount', nextWorkers);
+              else updateField('sonicWorkerCount', nextWorkers);
+              setSonicStats((prev) => (prev ? { ...prev, workerLimit: nextWorkers } : prev));
               void invokeForServerScope(useRemoteRpc, 'settings:save', {
-                sonicCpuLimitPct: nextPct,
+                sonicWorkerCount: nextWorkers,
               }).catch(() => {});
             }}
           />
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, color: '#64748b', marginTop: 3 }}>
-            <span>0% Off</span>
-            <span>20% Quiet</span>
-            <span>40% Balanced</span>
-            <span>60% Fast</span>
-            <span>80% Max</span>
+            <span>0 (Off)</span>
+            {maxWorkers > 2 && <span>{Math.ceil(maxWorkers / 2)} Workers</span>}
+            <span>{maxWorkers} (Cores - 1)</span>
           </div>
         </div>
 
@@ -1492,9 +1489,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   {isRunning
                     ? 'Preparing next audio tracks for bliss-rs analysis...'
                     : sonicStats.pendingTracks > 0
-                    ? cpuLimitPct <= 0
-                      ? 'CPU limit is 0% (Off) — raise slider above 0% to enable background analysis.'
-                      : 'Click "Run Sonic Analysis" to stream through remaining pending tracks at your CPU limit.'
+                    ? workerLimit <= 0
+                      ? 'Worker concurrency is 0 (Off) — raise slider above 0 to enable background analysis.'
+                      : `Click "Run Sonic Analysis" to stream through remaining pending tracks with ${workerLimit} worker${workerLimit === 1 ? '' : 's'}.`
                     : 'Sonic DNA & CSLS hubness vectors are up to date.'}
                 </div>
               )}

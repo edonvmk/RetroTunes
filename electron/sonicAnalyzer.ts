@@ -27,7 +27,8 @@ export interface SonicAnalysisStats {
   binaryPath: string | null;
   binaryAvailable: boolean;
   running: boolean;
-  cpuLimitPct: number;
+  workerLimit: number;
+  maxWorkers: number;
   totalCpus: number;
   activeWorkers: number;
   tracksPerMin?: number;
@@ -85,7 +86,7 @@ interface QueuedTrack {
 let analysisRunning = false;
 let cancelRequested = false;
 let loggedMissingBinary = false;
-let liveCpuLimitPct = 35;
+let liveWorkerLimit = 2;
 let liveSessionAnalyzed = 0;
 let liveSessionFailed = 0;
 let liveSessionStartedAt = 0;
@@ -94,19 +95,17 @@ const activeTracksMap = new Map<number, SonicActiveTrack>();
 const liveWorkerProcs = new Set<ChildProcessWithoutNullStreams>();
 let wakePoolController: (() => void) | null = null;
 
-export function clampSonicCpuLimit(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return 35;
-  return Math.max(0, Math.min(80, Math.round(n)));
+export function getMaxSonicWorkers(): { totalCpus: number; maxWorkers: number } {
+  const totalCpus = Math.max(1, os.cpus()?.length || 2);
+  const maxWorkers = Math.max(1, totalCpus - 1);
+  return { totalCpus, maxWorkers };
 }
 
-function computePoolPacing(cpuLimitPct: number, totalCpus: number): { targetWorkers: number; duty: number } {
-  const clamped = clampSonicCpuLimit(cpuLimitPct);
-  if (clamped <= 0) return { targetWorkers: 0, duty: 0 };
-  const budget = Math.max(0.05, totalCpus * (clamped / 100));
-  const targetWorkers = Math.max(1, Math.min(totalCpus, Math.ceil(budget)));
-  const duty = Math.max(0.05, Math.min(1, budget / targetWorkers));
-  return { targetWorkers, duty };
+export function clampSonicWorkerCount(raw: unknown): number {
+  const { maxWorkers } = getMaxSonicWorkers();
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return Math.min(2, maxWorkers);
+  return Math.max(0, Math.min(maxWorkers, Math.round(n)));
 }
 
 export function encodeSonicDnaAndZOrder(v: number[]): {
@@ -198,12 +197,12 @@ export function resolveSonicBinaryPath(): string | null {
   return null;
 }
 
-function readConfiguredCpuLimit(): number {
-  if (analysisRunning) return liveCpuLimitPct;
+function readConfiguredWorkerLimit(): number {
+  if (analysisRunning) return liveWorkerLimit;
   try {
-    return clampSonicCpuLimit(getSettings().sonicCpuLimitPct ?? 35);
+    return clampSonicWorkerCount(getSettings().sonicWorkerCount ?? 2);
   } catch {
-    return 35;
+    return clampSonicWorkerCount(2);
   }
 }
 
@@ -228,8 +227,8 @@ export function getSonicAnalysisStats(): SonicAnalysisStats {
     csls_tracks: number;
   };
 
-  const totalCpus = Math.max(1, os.cpus()?.length || 2);
-  const cpuLimitPct = readConfiguredCpuLimit();
+  const { totalCpus, maxWorkers } = getMaxSonicWorkers();
+  const workerLimit = readConfiguredWorkerLimit();
   const elapsedMin =
     analysisRunning && liveSessionStartedAt > 0
       ? Math.max(1 / 60, (Date.now() - liveSessionStartedAt) / 60000)
@@ -243,7 +242,8 @@ export function getSonicAnalysisStats(): SonicAnalysisStats {
     binaryPath,
     binaryAvailable: Boolean(binaryPath),
     running: analysisRunning,
-    cpuLimitPct,
+    workerLimit,
+    maxWorkers,
     totalCpus,
     activeWorkers: activeTracksMap.size,
     tracksPerMin,
@@ -270,9 +270,9 @@ function emitSonicProgress(force = false, pausedByLimit = false): void {
   emitRendererEvent('sonic:progress', payload);
 }
 
-export function updateSonicCpuLimit(cpuLimitPct: number): SonicAnalysisStats {
-  liveCpuLimitPct = clampSonicCpuLimit(cpuLimitPct);
-  if (analysisRunning && liveCpuLimitPct <= 0) {
+export function updateSonicWorkerCount(workerCount: number): SonicAnalysisStats {
+  liveWorkerLimit = clampSonicWorkerCount(workerCount);
+  if (analysisRunning && liveWorkerLimit <= 0) {
     cancelRequested = true;
     for (const proc of Array.from(liveWorkerProcs)) {
       try {
@@ -286,7 +286,7 @@ export function updateSonicCpuLimit(cpuLimitPct: number): SonicAnalysisStats {
     wakePoolController();
   }
   if (analysisRunning) {
-    emitSonicProgress(true, liveCpuLimitPct <= 0);
+    emitSonicProgress(true, liveWorkerLimit <= 0);
   }
   return getSonicAnalysisStats();
 }
@@ -490,13 +490,13 @@ export async function runBackgroundSonicAnalysis(
   options: {
     limit?: number;
     continuous?: boolean;
-    cpuLimitPct?: number;
+    workerCount?: number;
     recomputeCsls?: boolean;
   } = {}
 ): Promise<SonicAnalysisRunResult> {
   if (analysisRunning) {
-    if (typeof options.cpuLimitPct === 'number') {
-      updateSonicCpuLimit(options.cpuLimitPct);
+    if (typeof options.workerCount === 'number') {
+      updateSonicWorkerCount(options.workerCount);
     }
     const stats = getSonicAnalysisStats();
     return {
@@ -533,18 +533,18 @@ export async function runBackgroundSonicAnalysis(
     };
   }
 
-  let initialCpuLimit: number;
-  if (typeof options.cpuLimitPct === 'number') {
-    initialCpuLimit = clampSonicCpuLimit(options.cpuLimitPct);
+  let initialWorkers: number;
+  if (typeof options.workerCount === 'number') {
+    initialWorkers = clampSonicWorkerCount(options.workerCount);
   } else {
     try {
-      initialCpuLimit = clampSonicCpuLimit(getSettings().sonicCpuLimitPct ?? 35);
+      initialWorkers = clampSonicWorkerCount(getSettings().sonicWorkerCount ?? 2);
     } catch {
-      initialCpuLimit = 35;
+      initialWorkers = clampSonicWorkerCount(2);
     }
   }
 
-  if (initialCpuLimit <= 0 && !options.limit) {
+  if (initialWorkers <= 0 && !options.limit) {
     const stats = getSonicAnalysisStats();
     return {
       ok: true,
@@ -557,7 +557,8 @@ export async function runBackgroundSonicAnalysis(
     };
   }
 
-  liveCpuLimitPct = initialCpuLimit > 0 ? initialCpuLimit : 35;
+  const { maxWorkers } = getMaxSonicWorkers();
+  liveWorkerLimit = initialWorkers > 0 ? initialWorkers : clampSonicWorkerCount(2);
   cancelRequested = false;
   analysisRunning = true;
   liveSessionAnalyzed = 0;
@@ -565,7 +566,6 @@ export async function runBackgroundSonicAnalysis(
   liveSessionStartedAt = Date.now();
   activeTracksMap.clear();
 
-  const totalCpus = Math.max(1, os.cpus()?.length || 2);
   const continuous = Boolean(options.continuous || !options.limit);
   const hardLimit = options.limit && options.limit > 0 ? Math.max(1, Number(options.limit)) : Infinity;
 
@@ -661,14 +661,12 @@ export async function runBackgroundSonicAnalysis(
     emitSonicProgress(true);
 
     const activeWorkerPromises = new Map<number, Promise<void>>();
-    const maxWorkersCeiling = totalCpus;
 
     const runWorkerLoop = async (workerId: number) => {
       const worker = new PersistentSonicWorker(binaryPath);
       try {
         while (!cancelRequested) {
-          const { targetWorkers, duty } = computePoolPacing(liveCpuLimitPct, totalCpus);
-          if (targetWorkers <= 0 || workerId > targetWorkers) {
+          if (liveWorkerLimit <= 0 || workerId > liveWorkerLimit) {
             break;
           }
           const item = nextQueuedTrack();
@@ -686,9 +684,7 @@ export async function runBackgroundSonicAnalysis(
           });
           emitSonicProgress(false);
 
-          const itemStart = Date.now();
           const out = await worker.analyzeOne(item.filePath);
-          const itemElapsed = Math.max(5, Date.now() - itemStart);
           activeTracksMap.delete(workerId);
 
           if (out?.ok && out.sonic_dna && typeof out.sonic_zorder === 'number' && out.features) {
@@ -722,14 +718,6 @@ export async function runBackgroundSonicAnalysis(
           }
 
           emitSonicProgress(false);
-
-          // Adaptive per-worker duty-cycle cooldown matching CPU limiter slider (0%..80%)
-          if (!cancelRequested && duty < 0.98 && duty > 0) {
-            const sleepMs = Math.min(5000, Math.round(itemElapsed * (1 / duty - 1)));
-            if (sleepMs >= 15) {
-              await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
-            }
-          }
         }
       } finally {
         activeTracksMap.delete(workerId);
@@ -738,13 +726,12 @@ export async function runBackgroundSonicAnalysis(
       }
     };
 
-    // Orchestrator loop supports dynamically spawning extra workers when CPU slider increases mid-run
+    // Orchestrator loop supports dynamically spawning extra workers when worker count slider increases mid-run
     await new Promise<void>((resolveAll) => {
       let resolving = false;
 
       const reconcilePool = () => {
-        const { targetWorkers } = computePoolPacing(liveCpuLimitPct, totalCpus);
-        const cap = Math.min(maxWorkersCeiling, targetWorkers);
+        const cap = Math.min(maxWorkers, Math.max(0, liveWorkerLimit));
 
         if (!cancelRequested && !dbExhausted && dispatched < hardLimit) {
           for (let wid = 1; wid <= cap; wid++) {
@@ -786,7 +773,7 @@ export async function runBackgroundSonicAnalysis(
     logger.info(
       'INDEXER',
       `Sonic analysis ${cancelRequested ? 'paused/stopped' : 'pass complete'}: ${analyzed} analyzed, ${failed} failed, ${stats.pendingTracks} remaining (${continuous ? 'continuous' : `limit=${hardLimit}`}).`,
-      { analyzed, failed, remaining: stats.pendingTracks, cslsUpdated, cpuLimitPct: liveCpuLimitPct },
+      { analyzed, failed, remaining: stats.pendingTracks, cslsUpdated, workerLimit: liveWorkerLimit },
       Date.now() - liveSessionStartedAt
     );
 
@@ -802,6 +789,6 @@ export async function runBackgroundSonicAnalysis(
     analysisRunning = false;
     activeTracksMap.clear();
     wakePoolController = null;
-    emitSonicProgress(true, liveCpuLimitPct <= 0);
+    emitSonicProgress(true, liveWorkerLimit <= 0);
   }
 }

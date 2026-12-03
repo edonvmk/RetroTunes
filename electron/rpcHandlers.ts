@@ -65,7 +65,7 @@ import {
   getSonicAnalysisStats,
   runBackgroundSonicAnalysis,
   stopBackgroundSonicAnalysis,
-  updateSonicCpuLimit,
+  updateSonicWorkerCount,
 } from './sonicAnalyzer';
 import { invalidateUserTasteProfile } from './egenius/tasteProfile';
 import {
@@ -602,7 +602,7 @@ export function registerCoreRpcHandlers(
     'handbrakeBinaryPath',
     'serverTranscodeTempPath',
     'serverTranscodeMaxGb',
-    'sonicCpuLimitPct',
+    'sonicWorkerCount',
     'transcoderUpdateSchedule',
     'lastTranscoderUpdateCheckAt',
     'hardwareAccelMode',
@@ -685,8 +685,8 @@ export function registerCoreRpcHandlers(
     }
 
     const saved = saveSettings(sanitizedPartial);
-    if (sanitizedPartial.sonicCpuLimitPct !== undefined) {
-      updateSonicCpuLimit(saved.sonicCpuLimitPct ?? 35);
+    if (sanitizedPartial.sonicWorkerCount !== undefined) {
+      updateSonicWorkerCount(saved.sonicWorkerCount ?? 2);
     }
     reconcileBackgroundWatchers(saved.appMode);
     triggerBackgroundRemoteSync(saved);
@@ -956,11 +956,12 @@ export function registerCoreRpcHandlers(
   registerChannel('indexer:pruneOutOfScope', () => pruneOutOfScopeLibraryItems());
   registerChannel(
     'indexer:analyzeSonic',
-    (options?: { limit?: number; continuous?: boolean; cpuLimitPct?: number; recomputeCsls?: boolean }) => {
+    (options?: { limit?: number; continuous?: boolean; workerCount?: number; recomputeCsls?: boolean }) => {
       const opts = options || {};
       if (opts.continuous) {
         const stats = getSonicAnalysisStats();
-        if (!stats.binaryAvailable || (opts.cpuLimitPct ?? stats.cpuLimitPct) <= 0) {
+        const targetWorkers = opts.workerCount ?? stats.workerLimit;
+        if (!stats.binaryAvailable || targetWorkers <= 0) {
           return {
             ok: true,
             skipped: true,
@@ -977,8 +978,8 @@ export function registerCoreRpcHandlers(
               error: err instanceof Error ? err.message : String(err),
             });
           });
-        } else if (typeof opts.cpuLimitPct === 'number') {
-          updateSonicCpuLimit(opts.cpuLimitPct);
+        } else if (typeof opts.workerCount === 'number') {
+          updateSonicWorkerCount(opts.workerCount);
         }
         return {
           ok: true,

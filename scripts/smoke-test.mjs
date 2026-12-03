@@ -499,12 +499,17 @@ async function main() {
 
   const sonicStatsRes = await rpc(serverUrl, 'indexer:getSonicStats', [], labelToken);
   assert.strictEqual(sonicStatsRes.ok, true, 'indexer:getSonicStats failed');
-  assert.strictEqual(typeof sonicStatsRes.data?.cpuLimitPct, 'number', 'sonicStats must include cpuLimitPct');
+  assert.strictEqual(typeof sonicStatsRes.data?.workerLimit, 'number', 'sonicStats must include workerLimit');
+  assert.ok((sonicStatsRes.data?.maxWorkers || 0) >= 1, 'sonicStats must include maxWorkers');
   assert.ok((sonicStatsRes.data?.totalCpus || 0) >= 1, 'sonicStats must include totalCpus');
   assert.ok(Array.isArray(sonicStatsRes.data?.activeTracks), 'sonicStats must include activeTracks array');
-  const clampCpuRes = await rpc(serverUrl, 'settings:save', [{ sonicCpuLimitPct: 99 }], labelToken);
-  assert.strictEqual(clampCpuRes.ok, true, 'Label saving sonicCpuLimitPct failed');
-  assert.strictEqual(clampCpuRes.data?.sonicCpuLimitPct, 80, 'sonicCpuLimitPct must clamp to max 80');
+  const clampWorkersRes = await rpc(serverUrl, 'settings:save', [{ sonicWorkerCount: 999 }], labelToken);
+  assert.strictEqual(clampWorkersRes.ok, true, 'Label saving sonicWorkerCount failed');
+  assert.strictEqual(
+    clampWorkersRes.data?.sonicWorkerCount,
+    sonicStatsRes.data?.maxWorkers,
+    'sonicWorkerCount must clamp to maxWorkers (CPU cores - 1)'
+  );
   const bandStopDeny = await rpc(serverUrl, 'indexer:stopSonic', [], bandToken);
   assert.strictEqual(bandStopDeny.status, 403, 'Band must receive 403 on indexer:stopSonic');
   const labelStopRes = await rpc(serverUrl, 'indexer:stopSonic', [], labelToken);

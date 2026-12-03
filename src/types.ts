@@ -635,7 +635,7 @@ export interface AppSettings {
   enableClientLocalTranscoding: boolean;
   serverTranscodeTempPath?: string;
   serverTranscodeMaxGb?: number;
-  sonicCpuLimitPct?: number;
+  sonicWorkerCount?: number;
   transcoderUpdateSchedule: TranscoderUpdateSchedule;
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
@@ -986,7 +986,8 @@ export interface SonicAnalysisStats {
   binaryPath: string | null;
   binaryAvailable: boolean;
   running: boolean;
-  cpuLimitPct: number;
+  workerLimit: number;
+  maxWorkers: number;
   totalCpus: number;
   activeWorkers: number;
   tracksPerMin?: number;

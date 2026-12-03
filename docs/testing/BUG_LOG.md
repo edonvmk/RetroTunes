@@ -6,7 +6,7 @@
 
 
 ## [OPEN] Moderate Bugs & UX Friction (`[MED]`)
--**[LOW] [Search]** When searching, after a period of time or scrolling and DB reloads Filter is cleared but search box stays populated. (Expected: Filter should stay applied until box is cleared or more has been typed)
+
 
 ## [OPEN] Minor Aqua Polish & Cosmetic (`[LOW]`)
 
@@ -14,4 +14,4 @@
 ---
 
 ## [FIXED] Archive
-- *(Resolved items move here with commit hash)*
+-**[LOW] [Search]** When searching, after a period of time or scrolling and DB reloads Filter is cleared but search box stays populated. (Expected: Filter should stay applied until box is cleared or more has been typed) `[FIXED - 73994a9]`

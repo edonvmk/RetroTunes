@@ -202,8 +202,6 @@ function registerAllHandlers() {
   });
 
   // --- Authentik OIDC SSO & Desktop Remote Auth ---
-  registerChannel('auth:getState', () => getAuthentikAuthState(true));
-  ipcMain.removeHandler('auth:getState');
   ipcMain.handle('auth:getState', async () => {
     const state = await runWithCallerContext(createLocalOwnerCallerContext(), () =>
       getAuthentikAuthState(true)

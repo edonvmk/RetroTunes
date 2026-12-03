@@ -70,10 +70,6 @@ export function isServerProfile(mode: AppProfile): boolean {
   return mode === 'desktop-server' || mode === 'headless-server';
 }
 
-export function isHeadlessProfile(mode: AppProfile): boolean {
-  return mode === 'headless-client' || mode === 'headless-server';
-}
-
 function readCliFlagValue(argv: string[], flag: string): string | undefined {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];

@@ -108,33 +108,6 @@ export function clampSonicWorkerCount(raw: unknown): number {
   return Math.max(0, Math.min(maxWorkers, Math.round(n)));
 }
 
-export function encodeSonicDnaAndZOrder(v: number[]): {
-  sonicDna: string;
-  sonicZorder: number;
-} {
-  const nibbles: number[] = [];
-  let hex = '';
-  for (let i = 0; i < 8; i++) {
-    const val = Number.isFinite(v[i]) ? Math.max(0, Math.min(1, v[i])) : 0.5;
-    const q = Math.min(15, Math.max(0, Math.round(val * 15)));
-    nibbles.push(q);
-    hex += q.toString(16).toUpperCase();
-  }
-
-  let zorder = 0;
-  for (let b = 0; b < 4; b++) {
-    for (let d = 0; d < 8; d++) {
-      const bit = (nibbles[d] >> b) & 1;
-      const shift = b * 8 + (7 - d);
-      if (bit) {
-        zorder = (zorder | (1 << shift)) >>> 0;
-      }
-    }
-  }
-
-  return { sonicDna: hex, sonicZorder: zorder >>> 0 };
-}
-
 export function parseSonicFeatures(raw?: string | null): SonicFeaturesPayload | null {
   if (!raw || !raw.trim()) return null;
   try {

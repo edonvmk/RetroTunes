@@ -1461,33 +1461,6 @@ export function createSharedArtistScorer(options?: { useLastfm?: boolean; lastfm
   };
 }
 
-export function getArtistSceneScore(
-  artistNameOrKey: string,
-  targetGenreRaw: string,
-  _fallbackGenre?: string | null
-): ArtistSceneScoreResult {
-  const ctx = buildGenreComputationContext();
-  const targetGenre = normalizeGenreTag(targetGenreRaw) || targetGenreRaw.trim().toLowerCase();
-  const ak = normalizeArtistKey(artistNameOrKey);
-  const { score, topTags } = scoreArtistAgainstTargetInContext(ctx, ak, targetGenre);
-  return {
-    artistName: ctx.displayNames.get(ak) || artistNameOrKey,
-    artistKey: ak,
-    targetGenre,
-    score,
-    topTags: topTags.slice(0, 5),
-  };
-}
-
-export function computeArtistSceneSimilarity(artistA: string, artistB: string): number {
-  const ctx = buildGenreComputationContext();
-  return computeLocalArtistPairwiseScore(
-    ctx,
-    normalizeArtistKey(artistA),
-    normalizeArtistKey(artistB)
-  );
-}
-
 export function getGenreMatrixData(options: { search?: string; limit?: number } = {}): GenreMatrixPayload {
   ensureGenreMatrixReady();
   const db = getCoreDb();

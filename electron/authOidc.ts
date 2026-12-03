@@ -1,6 +1,5 @@
 import http from 'http';
 import crypto from 'crypto';
-import { execFileSync } from 'child_process';
 import { emitRendererEvent, openExternalUrl } from './runtimeBus';
 import { getSettings } from './settings';
 import { logger } from './logger';

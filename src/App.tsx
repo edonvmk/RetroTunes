@@ -11,8 +11,6 @@ import {
   Sparkles,
   Plus,
   Settings,
-  Terminal,
-  Heart,
   FolderSearch,
   RefreshCw,
   Activity,
@@ -21,7 +19,6 @@ import {
   Users,
   Clock,
   Disc,
-  CheckCircle2,
   X,
   Upload,
   BookOpen,
@@ -44,10 +41,8 @@ import {
   DeviceCatalogCategory,
   DeviceCatalogItem,
   DeviceInfo,
-  EGeniusProfileConfig,
   EGeniusProfileRecord,
   IndexProgress,
-  LogEntry,
   PendingApprovalsPayload,
   PhotoRow,
   PlaylistRow,
@@ -176,8 +171,6 @@ type NavSelection =
   | { kind: 'uac_all_users' }
   | { kind: 'uac_approvals' };
 
-const DEFAULT_TABLE_COLUMNS: TableColumnConfig[] = DEFAULT_LIBRARY_COLUMNS;
-
 export const App: React.FC = () => {
   // Core backend state
   const [mediaPort, setMediaPort] = useState<number>(0);
@@ -256,6 +249,7 @@ export const App: React.FC = () => {
   const [activeLyrics, setActiveLyrics] = useState<string | null>(null);
   const [showLyricsModal, setShowLyricsModal] = useState(false);
   const [activeVideo, setActiveVideo] = useState<VideoRow | null>(null);
+  const videoProgressSavedAtRef = useRef(0);
 
   // Background workers & progress
   const [indexProgress, setIndexProgress] = useState<IndexProgress>({
@@ -1646,6 +1640,7 @@ export const App: React.FC = () => {
       await audioRef.current.play();
       setIsPlaying(true);
       hasRecordedPlayRef.current = null;
+      void invokeRpc('tracks:nowPlaying', track.id).catch(() => {});
       if (!isRemoteClientMode) {
         const hydrated = await invokeRpc<TrackRow>('tracks:hydrate', track.id);
         if (hydrated) {
@@ -4399,8 +4394,38 @@ export const App: React.FC = () => {
                         <tr key={ab.id}>
                           <td style={{ fontWeight: 600 }}>{ab.title}</td>
                           <td>{ab.author}</td>
-                          <td style={{ fontFamily: 'var(--font-mono)' }}>
-                            {formatDuration(ab.current_time_sec || 0)}
+                          <td style={{ fontFamily: 'var(--font-mono)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span>{formatDuration(ab.current_time_sec || 0)}</span>
+                            <button
+                              type="button"
+                              className="aqua-btn"
+                              style={{ padding: '1px 5px', fontSize: 10 }}
+                              onClick={() => {
+                                const nextSec = Math.max(0, (ab.current_time_sec || 0) - 30);
+                                void invokeRpc('audiobooks:updateProgress', ab.id, nextSec, false).then(() => {
+                                  setAudiobooks((prev) =>
+                                    prev.map((row) => (row.id === ab.id ? { ...row, current_time_sec: nextSec } : row))
+                                  );
+                                });
+                              }}
+                            >
+                              -30s
+                            </button>
+                            <button
+                              type="button"
+                              className="aqua-btn"
+                              style={{ padding: '1px 5px', fontSize: 10 }}
+                              onClick={() => {
+                                const nextSec = (ab.current_time_sec || 0) + 30;
+                                void invokeRpc('audiobooks:updateProgress', ab.id, nextSec, false).then(() => {
+                                  setAudiobooks((prev) =>
+                                    prev.map((row) => (row.id === ab.id ? { ...row, current_time_sec: nextSec } : row))
+                                  );
+                                });
+                              }}
+                            >
+                              +30s
+                            </button>
                           </td>
                           <td>
                             <code>
@@ -5032,6 +5057,32 @@ export const App: React.FC = () => {
               autoPlay
               style={{ width: '100%', maxHeight: '74vh', background: '#000' }}
               src={appendAuthTokenParam(`${getMediaBaseUrl(mediaPort)}/video?id=${activeVideo.id}`)}
+              onLoadedMetadata={(e) => {
+                if (activeVideo.view_offset_ms && activeVideo.view_offset_ms > 1000) {
+                  e.currentTarget.currentTime = activeVideo.view_offset_ms / 1000;
+                }
+                videoProgressSavedAtRef.current = Date.now();
+              }}
+              onTimeUpdate={(e) => {
+                const now = Date.now();
+                if (now - videoProgressSavedAtRef.current < 15000) return;
+                videoProgressSavedAtRef.current = now;
+                const el = e.currentTarget;
+                const offsetMs = Math.round((el.currentTime || 0) * 1000);
+                const watched = Boolean(el.duration && el.currentTime / el.duration >= 0.92);
+                void invokeRpc('videos:updateProgress', activeVideo.id, offsetMs, watched).catch(() => {});
+              }}
+              onPause={(e) => {
+                const el = e.currentTarget;
+                const offsetMs = Math.round((el.currentTime || 0) * 1000);
+                const watched = Boolean(el.duration && el.currentTime / el.duration >= 0.92);
+                void invokeRpc('videos:updateProgress', activeVideo.id, offsetMs, watched).catch(() => {});
+              }}
+              onEnded={(e) => {
+                const el = e.currentTarget;
+                const offsetMs = Math.round((el.duration || el.currentTime || 0) * 1000);
+                void invokeRpc('videos:updateProgress', activeVideo.id, offsetMs, true).catch(() => {});
+              }}
             />
           </div>
         </div>

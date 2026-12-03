@@ -191,21 +191,6 @@ export class LocalLlamaProvider implements PlaylistProvider {
   }
 }
 
-/**
- * Future placeholder for remote Docker rTunes Companion Server (MCP).
- */
-export class RemoteMcpServerProvider implements PlaylistProvider {
-  readonly id = 'remote-mcp';
-
-  async runTurn(): Promise<AgentTurnResult> {
-    throw new Error('rTunes Companion Server (MCP) is disabled in Pre-Alpha.');
-  }
-
-  async dispose(): Promise<void> {
-    // No-op in Pre-Alpha stub
-  }
-}
-
 export class PlaylistAgent {
   private provider: PlaylistProvider;
   private history: AgentChatMessage[] = [];

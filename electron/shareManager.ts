@@ -1,16 +1,11 @@
 import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-import { getDb, NetworkShareRow, TrackRow, VideoRow } from './db';
+import { getDb, NetworkShareRow } from './db';
 import { getAppDataPath } from './runtimeBus';
-import { getSettings, saveSettings, getKeychainSecret, setKeychainSecret } from './settings';
-import { getAuthState } from './authOidc';
+import { saveSettings, getKeychainSecret, setKeychainSecret } from './settings';
 import { logger } from './logger';
 import { platformDriver } from './platform';
-
-const execFileAsync = promisify(execFile);
 
 export interface ShareFolderMap {
   music?: string;
@@ -432,58 +427,4 @@ export async function unmountAllManagedSharesOnQuit(): Promise<void> {
       await unmountNetworkShare(sh.id);
     }
   }
-}
-
-// ============================================================================
-// PRIORITY 3: DOCKER COMPANION SERVER ABSTRACTION & AUTHENTIK SSO
-// ============================================================================
-
-export interface MediaDatabaseProvider {
-  mode: 'standalone' | 'docker_server';
-  getTracks(): Promise<TrackRow[]>;
-  getVideos(): Promise<VideoRow[]>;
-}
-
-export interface FileTransportProvider {
-  mode: 'standalone' | 'docker_server';
-  resolveStreamOrFileUrl(localOrNfsPath: string): string;
-  getAuthHeaders(): Record<string, string>;
-}
-
-export function getActiveTransportProvider(): FileTransportProvider {
-  const settings = getSettings();
-  const auth = getAuthState();
-  const isRemoteClient =
-    (settings.appMode === 'client' || settings.appMode === 'headless-client') &&
-    settings.clientSource === 'remote';
-
-  if (isRemoteClient && settings.dockerServerUrl) {
-    const baseUrl = settings.dockerServerUrl.replace(/\/+$/, '');
-    const remoteToken = (process.env.RTUNES_SERVER_TOKEN || settings.remoteServerToken || '').trim();
-    return {
-      mode: 'docker_server',
-      resolveStreamOrFileUrl(localOrNfsPath: string) {
-        return `${baseUrl}/api/v1/stream?path=${encodeURIComponent(localOrNfsPath)}`;
-      },
-      getAuthHeaders() {
-        const headers: Record<string, string> = {};
-        if (auth.authenticated && auth.accessToken) {
-          headers.Authorization = `Bearer ${auth.accessToken}`;
-        } else if (remoteToken) {
-          headers.Authorization = `Bearer ${remoteToken}`;
-        }
-        return headers;
-      },
-    };
-  }
-
-  return {
-    mode: 'standalone',
-    resolveStreamOrFileUrl(localOrNfsPath: string) {
-      return `file://${encodeURI(localOrNfsPath)}`;
-    },
-    getAuthHeaders() {
-      return {};
-    },
-  };
 }

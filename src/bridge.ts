@@ -14,13 +14,6 @@ declare global {
   }
 }
 
-export function isDevMode(): boolean {
-  if (typeof window !== 'undefined' && typeof window.electronAPI?.isDev === 'boolean') {
-    return window.electronAPI.isDev;
-  }
-  return Boolean(import.meta.env?.DEV);
-}
-
 export function normalizeServerUrl(raw?: string | null): string {
   let cleaned = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
   if (!cleaned || cleaned === 'https://rtunes-server.local:8443') return '';
@@ -320,42 +313,6 @@ export async function logoutServerSession(serverUrl?: string): Promise<void> {
   }
   await setStoredAuthToken(null, explicit || undefined);
   resetSharedEventSource();
-}
-
-export async function fetchAuthMe(serverUrl?: string): Promise<{
-  ok: boolean;
-  user: UserRecord | null;
-  username: string;
-  displayName: string;
-  roles: string[];
-  isGuest: boolean;
-  isSuperAdmin: boolean;
-  permissions: RolePermissions;
-}> {
-  const base = (serverUrl || getConfiguredRemoteServerUrl() || getRpcBaseUrl()).trim().replace(/\/+$/, '');
-  const res = await fetch(`${base}/api/auth/me`, { headers: buildAuthHeaders() });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  return res.json();
-}
-
-export interface SyncDeltaResponse {
-  current_rev: number;
-  upserted: any[];
-  deleted_uids: string[];
-  has_more: boolean;
-}
-
-export async function fetchSyncDelta(sinceRev = 0, limit = 2000): Promise<SyncDeltaResponse> {
-  const base = getConfiguredRemoteServerUrl() || getRpcBaseUrl();
-  const res = await fetch(`${base}/api/sync/delta?since_rev=${sinceRev}&limit=${limit}`, {
-    headers: buildAuthHeaders(),
-  });
-  if (!res.ok) {
-    throw new Error(`Delta sync failed (HTTP ${res.status})`);
-  }
-  return (await res.json()) as SyncDeltaResponse;
 }
 
 export async function postPlaybackSync(

@@ -244,7 +244,3 @@ export function resolveReachableTrackPath(track: {
   }
   return track.remote_nfs_path;
 }
-
-export function inferFormatFromPath(filePath: string): string {
-  return path.extname(filePath).replace('.', '').toUpperCase();
-}

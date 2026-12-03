@@ -290,7 +290,6 @@ async function processNextCacheJob(): Promise<void> {
   workerRunning = true;
 
   try {
-    const settings = getSettings();
     videoDb.prepare("UPDATE cache_jobs SET status = 'running', updated_at = datetime('now') WHERE id = ?").run(
       nextJob.id
     );

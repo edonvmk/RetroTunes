@@ -2,8 +2,6 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { emitRendererEvent } from './runtimeBus';
 import {
   backfillTrackUids,
@@ -27,8 +25,6 @@ import {
   serializeAlternateSources,
   TrackAlternateSource,
 } from './trackSources';
-
-const execFileAsync = promisify(execFile);
 
 const AUDIO_EXTENSIONS = new Set([
   '.mp3',

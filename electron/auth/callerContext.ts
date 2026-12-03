@@ -204,19 +204,3 @@ export function runWithCallerContext<T>(ctx: CallerContext, fn: () => T): T {
 export function getCallerContext(): CallerContext {
   return callerAls.getStore() || createLocalOwnerCallerContext();
 }
-
-export function requirePermission(
-  key: keyof RolePermissions,
-  minLevel = 1,
-  message?: string
-): CallerContext {
-  const ctx = getCallerContext();
-  if (ctx.isSuperAdmin) return ctx;
-  const val = Number(ctx.permissions[key] ?? 0);
-  if (val < minLevel) {
-    throw new ForbiddenError(
-      message || `Insufficient permission (${key}: required ${minLevel}, have ${val}).`
-    );
-  }
-  return ctx;
-}

@@ -552,8 +552,7 @@ export function startUnifiedHttpServer(
         reqPath.startsWith('/api/sync/') ||
         reqPath === '/track' ||
         reqPath === '/video' ||
-        reqPath === '/artwork' ||
-        reqPath === '/api/v1/stream';
+        reqPath === '/artwork';
 
       let caller: CallerContext | null = null;
       if (isProtectedEndpoint) {
@@ -713,7 +712,7 @@ export function startUnifiedHttpServer(
             return;
           }
 
-          if ((reqPath === '/track' || reqPath === '/api/v1/stream') && !caller.isSuperAdmin && caller.permissions.libMusic < 1) {
+          if (reqPath === '/track' && !caller.isSuperAdmin && caller.permissions.libMusic < 1) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'Forbidden: Music streaming is disabled for your role.' }));
             return;

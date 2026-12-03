@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Disc,
   RefreshCw,
   LogOut,
   CheckCircle2,

@@ -2,7 +2,7 @@ import { getCoreDb, getUsersDb, TrackRow } from '../db';
 import { getCallerContext } from '../auth/callerContext';
 import { logger } from '../logger';
 import { getSettings, saveSettings } from '../settings';
-import { normalizeArtistKey, resolveArtistAffinity, resolveTrackAffinity } from './affinityCache';
+import { normalizeArtistKey } from './affinityCache';
 import {
   clampMixLimit,
   DEFAULT_ADVANCED_CONFIG,
@@ -23,10 +23,29 @@ import {
   TrackExplanation,
 } from './types';
 
-export * from './types';
+export type {
+  EGeniusEngine,
+  EGeniusPreviewResult,
+  EGeniusProfileConfig,
+  EGeniusProfileRecord,
+  EGeniusProfileTier,
+  MixDepthMode,
+  MixRequest,
+  MixResult,
+  TrackExplanation,
+} from './types';
 export { clampMixLimit } from './scorer';
 export { classifyVariant, isInterludeOrSkit } from './variantFilter';
-export * from './genreMatrix';
+export {
+  getGenreMatrixData,
+  rebuildGenreMatrix,
+  setGenreMatrixCell,
+  resetGenreMatrixCell,
+  testArtistsAgainstGenre,
+  computeGenreArtistSlice,
+  normalizeGenreTag,
+} from './genreMatrix';
+export type { RebuildGenreMatrixOptions } from './genreMatrix';
 export {
   compileExpression,
   compileScript,
@@ -652,17 +671,4 @@ export async function explainTrack(
     candidateTrack,
     breakdown: match.breakdown,
   };
-}
-
-export async function warmCache(seedTrackId: number): Promise<{ ok: boolean }> {
-  const db = getCoreDb();
-  const seedTrack = db.prepare('SELECT * FROM tracks WHERE id = ?').get(seedTrackId) as
-    | TrackRow
-    | undefined;
-  if (!seedTrack) return { ok: false };
-  await Promise.all([
-    resolveArtistAffinity(seedTrack.artist, { offlineOnly: false }),
-    resolveTrackAffinity(seedTrack, { offlineOnly: false }),
-  ]);
-  return { ok: true };
 }

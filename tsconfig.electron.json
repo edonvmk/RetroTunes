@@ -5,6 +5,7 @@
     "outDir": "dist-electron",
     "rootDir": "electron",
     "strict": true,
+    "noUnusedLocals": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,

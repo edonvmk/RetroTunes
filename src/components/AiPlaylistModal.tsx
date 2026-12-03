@@ -46,7 +46,7 @@ export const AiPlaylistModal: React.FC<AiPlaylistModalProps> = ({ onClose, onSav
 
   // Two-phase loading state (0-50% download, 50-100% load)
   const [loadPercent, setLoadPercent] = useState<number>(0);
-  const [loadPhase, setLoadPhase] = useState<string>('download');
+  const [, setLoadPhase] = useState<string>('download');
   const [loadMessage, setLoadMessage] = useState<string>('Initializing...');
   const [loadError, setLoadError] = useState<string | null>(null);
 

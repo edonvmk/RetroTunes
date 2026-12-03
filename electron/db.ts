@@ -391,13 +391,6 @@ function copyLegacyTable(targetDb: Database.Database, legacyPath: string, tableN
   }
 }
 
-export function getDbPath(): string {
-  if (dbFilePath) return dbFilePath;
-  const { corePath } = resolveWritableDataDir();
-  dbFilePath = corePath;
-  return dbFilePath;
-}
-
 export function computeTrackUid(track: {
   mbid_recording?: string | null;
   artist?: string | null;

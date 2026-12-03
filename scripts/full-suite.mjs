@@ -271,8 +271,10 @@ async function main() {
   const scannedTracks = [...(tracksRes.data || []), ...(tracksRes2.data || [])];
   assert.strictEqual(scannedTracks.length, 6, `Expected 6 scanned WAV tracks, got ${scannedTracks.length}`);
 
-  // HTTP /track byte-range streaming (206 Partial Content)
+  // HTTP /track byte-range streaming (206 Partial Content) + tracks:nowPlaying
   const firstTrack = scannedTracks[0];
+  const nowPlayingRes = await rpc(serverUrl, 'tracks:nowPlaying', [firstTrack.id], labelToken);
+  assert.strictEqual(nowPlayingRes.ok, true, 'tracks:nowPlaying RPC failed');
   const rangeRes = await fetch(`${serverUrl}/track?id=${firstTrack.id}`, {
     headers: { Authorization: `Bearer ${labelToken}`, Range: 'bytes=0-31' },
   });

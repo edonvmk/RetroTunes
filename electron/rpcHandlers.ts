@@ -53,7 +53,6 @@ import {
   deleteUser,
   generateResetCode,
   getUserById,
-  getUserPersonalSecrets,
   listRoles,
   listUsers,
   resolvePersonalListenBrainzCredentials,

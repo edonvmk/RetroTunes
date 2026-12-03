@@ -499,9 +499,19 @@ async function main() {
 
   const sonicStatsRes = await rpc(serverUrl, 'indexer:getSonicStats', [], labelToken);
   assert.strictEqual(sonicStatsRes.ok, true, 'indexer:getSonicStats failed');
+  assert.strictEqual(typeof sonicStatsRes.data?.cpuLimitPct, 'number', 'sonicStats must include cpuLimitPct');
+  assert.ok((sonicStatsRes.data?.totalCpus || 0) >= 1, 'sonicStats must include totalCpus');
+  assert.ok(Array.isArray(sonicStatsRes.data?.activeTracks), 'sonicStats must include activeTracks array');
+  const clampCpuRes = await rpc(serverUrl, 'settings:save', [{ sonicCpuLimitPct: 99 }], labelToken);
+  assert.strictEqual(clampCpuRes.ok, true, 'Label saving sonicCpuLimitPct failed');
+  assert.strictEqual(clampCpuRes.data?.sonicCpuLimitPct, 80, 'sonicCpuLimitPct must clamp to max 80');
+  const bandStopDeny = await rpc(serverUrl, 'indexer:stopSonic', [], bandToken);
+  assert.strictEqual(bandStopDeny.status, 403, 'Band must receive 403 on indexer:stopSonic');
+  const labelStopRes = await rpc(serverUrl, 'indexer:stopSonic', [], labelToken);
+  assert.strictEqual(labelStopRes.ok, true, 'Label indexer:stopSonic failed');
   const sonicRunRes = await rpc(serverUrl, 'indexer:analyzeSonic', [{ limit: 5 }], labelToken);
   assert.strictEqual(sonicRunRes.ok, true, 'indexer:analyzeSonic should degrade cleanly if binary missing');
-  logPass('7. Pass 6A tracks sonic/listener schema & graceful sonic analyzer fallback');
+  logPass('7. Pass 6A/Sonic tracks schema, CPU limiter clamp (0..80), & graceful analyzer fallback');
 
   // 8. Zero-eval Sandbox AST Evaluator (valid formula + script + security + step guards)
   const validFormula = await rpc(

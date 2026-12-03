@@ -459,6 +459,7 @@ const REMOTE_BRIDGE_SSE_CHANNELS = new Set([
   'uac:approvals-updated',
   'uac:permissions-updated',
   'library:updated',
+  'sonic:progress',
 ]);
 
 function ensureSharedEventSource(): void {

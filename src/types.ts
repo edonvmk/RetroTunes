@@ -635,6 +635,7 @@ export interface AppSettings {
   enableClientLocalTranscoding: boolean;
   serverTranscodeTempPath?: string;
   serverTranscodeMaxGb?: number;
+  sonicCpuLimitPct?: number;
   transcoderUpdateSchedule: TranscoderUpdateSchedule;
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
@@ -972,19 +973,41 @@ export interface TrackExplanation {
   breakdown: ScoreBreakdown;
 }
 
+export interface SonicActiveTrack {
+  workerId: number;
+  trackId: number;
+  title: string;
+  artist: string;
+  album: string;
+  startedAt: number;
+}
+
 export interface SonicAnalysisStats {
   binaryPath: string | null;
   binaryAvailable: boolean;
   running: boolean;
+  cpuLimitPct: number;
+  totalCpus: number;
+  activeWorkers: number;
+  tracksPerMin?: number;
+  activeTracks?: SonicActiveTrack[];
   totalTracks: number;
   analyzedTracks: number;
   pendingTracks: number;
+  failedTracks?: number;
   cslsComputedTracks: number;
+}
+
+export interface SonicProgressEvent extends SonicAnalysisStats {
+  sessionAnalyzed: number;
+  sessionFailed: number;
+  pausedByLimit?: boolean;
 }
 
 export interface SonicAnalysisRunResult {
   ok: boolean;
   skipped?: boolean;
+  started?: boolean;
   binaryAvailable: boolean;
   analyzed: number;
   failed: number;

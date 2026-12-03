@@ -32,6 +32,7 @@ import {
   ServerSidebarVisibility,
   SonicAnalysisRunResult,
   SonicAnalysisStats,
+  SonicProgressEvent,
 } from '../types';
 import {
   getConfiguredRemoteServerUrl,
@@ -44,6 +45,7 @@ import {
   probeRemoteServerAuth,
   resetSharedEventSource,
   setConfiguredRemoteServerUrl,
+  subscribeEvent,
 } from '../bridge';
 import {
   DevicesSubTabId,
@@ -132,6 +134,7 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'photosRootPath',
   'serverTranscodeTempPath',
   'serverTranscodeMaxGb',
+  'sonicCpuLimitPct',
   'ffmpegBinaryPath',
   'ffprobeBinaryPath',
   'handbrakeBinaryPath',
@@ -439,6 +442,30 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       .then((st) => setSonicStats(st))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const unsub = subscribeEvent<SonicProgressEvent>('sonic:progress', (ev) => {
+      if (!ev || typeof ev.totalTracks !== 'number') return;
+      setSonicStats(ev);
+      setRunningSonic(Boolean(ev.running));
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!sonicStats?.running) return;
+    const viaRemote = isRemoteDesktopServerMode && tab === 'serverSystem';
+    const timer = setInterval(() => {
+      const call = viaRemote ? invokeRemoteRpc : invokeRpc;
+      call<SonicAnalysisStats>('indexer:getSonicStats')
+        .then((st) => {
+          setSonicStats(st);
+          setRunningSonic(Boolean(st.running));
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [sonicStats?.running, isRemoteDesktopServerMode, tab]);
 
   const loadRemoteServerSettings = React.useCallback(async () => {
     if (!isRemoteDesktopApiMode && !isRemoteDesktopServerMode) return;
@@ -1252,98 +1279,233 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     </div>
   );
 
-  const renderSonicCard = (useRemoteRpc: boolean) => (
-    <div className="aqua-group-box">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span className={`status-dot ${sonicStats?.binaryAvailable ? 'green' : 'gray'}`} />
-          <strong>Background Sonic Analyzer (bliss-rs / Sonic DNA)</strong>
+  const renderSonicCard = (useRemoteRpc: boolean) => {
+    const activeCfg = useRemoteRpc ? serverHostForm : form;
+    const rawLimit = activeCfg.sonicCpuLimitPct ?? sonicStats?.cpuLimitPct ?? 35;
+    const cpuLimitPct = Math.max(0, Math.min(80, Math.round(rawLimit)));
+    const totalCpus = sonicStats?.totalCpus || 2;
+    const estWorkers =
+      cpuLimitPct <= 0 ? 0 : Math.max(1, Math.min(totalCpus, Math.ceil(totalCpus * (cpuLimitPct / 100))));
+    const isRunning = Boolean(sonicStats?.running || runningSonic);
+    const activeTracks = sonicStats?.activeTracks || [];
+    const progressPct =
+      sonicStats && sonicStats.totalTracks > 0
+        ? Math.min(
+            100,
+            Math.round(((sonicStats.analyzedTracks + (sonicStats.failedTracks || 0)) / sonicStats.totalTracks) * 100)
+          )
+        : 0;
+
+    return (
+      <div className="aqua-group-box">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span className={`status-dot ${sonicStats?.binaryAvailable ? 'green' : 'gray'}`} />
+            <strong>Background Sonic Analyzer (bliss-rs / Sonic DNA)</strong>
+          </div>
+          {!(isServerContext && perms.rescanLibrary === 0 && !canManageServerSettings) && (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              {isRunning ? (
+                <button
+                  type="button"
+                  className="aqua-btn"
+                  style={{ color: '#b91c1c', borderColor: '#fca5a5' }}
+                  onClick={async () => {
+                    await invokeForServerScope(useRemoteRpc, 'indexer:stopSonic');
+                    const refreshed = await invokeForServerScope<SonicAnalysisStats>(
+                      useRemoteRpc,
+                      'indexer:getSonicStats'
+                    );
+                    setSonicStats(refreshed);
+                    setRunningSonic(false);
+                    setStatusBanner('Paused background Sonic DNA analysis.');
+                  }}
+                >
+                  Pause Analysis
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="aqua-btn primary"
+                  disabled={!sonicStats?.binaryAvailable || cpuLimitPct <= 0}
+                  onClick={async () => {
+                    setRunningSonic(true);
+                    setStatusBanner(
+                      `Started continuous Sonic DNA analysis at ${cpuLimitPct}% CPU limit...`
+                    );
+                    try {
+                      const res = await invokeForServerScope<SonicAnalysisRunResult>(
+                        useRemoteRpc,
+                        'indexer:analyzeSonic',
+                        { continuous: true, cpuLimitPct }
+                      );
+                      const refreshed = await invokeForServerScope<SonicAnalysisStats>(
+                        useRemoteRpc,
+                        'indexer:getSonicStats'
+                      );
+                      setSonicStats(refreshed);
+                      setRunningSonic(Boolean(refreshed.running));
+                      if (res.skipped) {
+                        setStatusBanner(
+                          'Sonic analyzer binary unavailable or CPU limit set to 0%.'
+                        );
+                      }
+                    } catch (err) {
+                      setRunningSonic(false);
+                      setStatusBanner(
+                        `Sonic analysis error: ${err instanceof Error ? err.message : String(err)}`
+                      );
+                    }
+                  }}
+                >
+                  <Activity size={12} /> Run Sonic Analysis
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        {!(isServerContext && perms.rescanLibrary === 0 && !canManageServerSettings) && (
-          <button
-            type="button"
-            className="aqua-btn primary"
-            disabled={runningSonic || !sonicStats?.binaryAvailable}
-            onClick={async () => {
-              setRunningSonic(true);
-              setStatusBanner('Running background bliss-rs Sonic DNA analysis & CSLS hubness update...');
-              try {
-                const res = await invokeForServerScope<SonicAnalysisRunResult>(
-                  useRemoteRpc,
-                  'indexer:analyzeSonic',
-                  { limit: 250 }
-                );
-                const refreshed = await invokeForServerScope<SonicAnalysisStats>(
-                  useRemoteRpc,
-                  'indexer:getSonicStats'
-                );
-                setSonicStats(refreshed);
-                setStatusBanner(
-                  res.skipped
-                    ? 'Sonic analyzer binary (rtunes-sonic) unavailable or busy.'
-                    : `Sonic analysis finished: ${res.analyzed} analyzed, ${res.remaining} pending, ${res.cslsUpdated} CSLS hubs updated.`
-                );
-              } catch (err) {
-                setStatusBanner(
-                  `Sonic analysis error: ${err instanceof Error ? err.message : String(err)}`
-                );
-              } finally {
-                setRunningSonic(false);
-              }
+
+        {/* CPU Limiter Slider (0% - 80%) */}
+        <div
+          style={{
+            marginBottom: 10,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'rgba(255,255,255,0.6)',
+            border: '1px solid #c3ccd9',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>
+              Background CPU Limit:
+            </span>
+            <span className="aqua-dev-badge">
+              {cpuLimitPct === 0
+                ? '0% (Paused / Off)'
+                : `${cpuLimitPct}% CPU • ~${estWorkers} of ${totalCpus} cores`}
+            </span>
+          </div>
+          <input
+            type="range"
+            className="aqua-slider"
+            min={0}
+            max={80}
+            step={5}
+            value={cpuLimitPct}
+            onChange={(e) => {
+              const nextPct = Number(e.target.value);
+              if (useRemoteRpc) updateServerHostField('sonicCpuLimitPct', nextPct);
+              else updateField('sonicCpuLimitPct', nextPct);
+              setSonicStats((prev) => (prev ? { ...prev, cpuLimitPct: nextPct } : prev));
+              void invokeForServerScope(useRemoteRpc, 'settings:save', {
+                sonicCpuLimitPct: nextPct,
+              }).catch(() => {});
             }}
-          >
-            <Activity size={12} /> {runningSonic ? 'Analyzing...' : 'Run Sonic Analysis Now'}
-          </button>
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, color: '#64748b', marginTop: 3 }}>
+            <span>0% Off</span>
+            <span>20% Quiet</span>
+            <span>40% Balanced</span>
+            <span>60% Fast</span>
+            <span>80% Max</span>
+          </div>
+        </div>
+
+        {sonicStats ? (
+          <>
+            <div style={{ fontSize: 11, color: '#334155', marginBottom: 6 }}>
+              <strong>Binary:</strong>{' '}
+              {sonicStats.binaryAvailable ? (
+                <code style={{ fontSize: 10.5 }}>{sonicStats.binaryPath || 'rtunes-sonic'}</code>
+              ) : (
+                <span style={{ color: '#64748b' }}>
+                  rtunes-sonic not detected on host (library scans skip gracefully)
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#334155', marginBottom: 4, gap: 8, flexWrap: 'wrap' }}>
+              <span>
+                Analyzed: <strong>{sonicStats.analyzedTracks.toLocaleString()}</strong> /{' '}
+                {sonicStats.totalTracks.toLocaleString()} tracks ({sonicStats.pendingTracks.toLocaleString()} pending
+                {sonicStats.failedTracks ? `, ${sonicStats.failedTracks.toLocaleString()} skipped` : ''})
+              </span>
+              <span>
+                CSLS Indexed: <strong>{sonicStats.cslsComputedTracks.toLocaleString()}</strong>
+              </span>
+            </div>
+            <div className="aqua-progress-track">
+              <div className="aqua-progress-fill" style={{ width: `${progressPct}%` }} />
+            </div>
+
+            {/* iTunes 9 Recessed Live Activity Tray */}
+            <div className="aqua-activity-tray">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 10.5, fontWeight: 700, color: '#334155' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span className={`status-dot ${isRunning ? 'green' : 'gray'}`} />
+                  {isRunning
+                    ? `Currently Analyzing (${activeTracks.length || sonicStats.activeWorkers} active worker${(activeTracks.length || sonicStats.activeWorkers) === 1 ? '' : 's'})`
+                    : sonicStats.pendingTracks > 0
+                    ? 'Background Analyzer Idle'
+                    : 'All Reachable Library Tracks Analyzed'}
+                </span>
+                {isRunning && typeof sonicStats.tracksPerMin === 'number' && (
+                  <span style={{ fontFamily: 'var(--font-mono)', color: '#1d4ed8' }}>
+                    {sonicStats.tracksPerMin.toFixed(1)} tracks/min
+                  </span>
+                )}
+              </div>
+
+              {isRunning && activeTracks.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {activeTracks.map((tr) => (
+                    <div key={`${tr.workerId}-${tr.trackId}`} className="aqua-activity-row">
+                      <span className="aqua-worker-badge">W{tr.workerId}</span>
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          color: '#0f172a',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          maxWidth: '48%',
+                        }}
+                        title={`${tr.title} — ${tr.artist} (${tr.album})`}
+                      >
+                        {tr.title}
+                      </span>
+                      <span
+                        style={{
+                          color: '#475569',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          flex: 1,
+                        }}
+                      >
+                        — {tr.artist}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 10.5, color: '#64748b', fontStyle: 'italic' }}>
+                  {isRunning
+                    ? 'Preparing next audio tracks for bliss-rs analysis...'
+                    : sonicStats.pendingTracks > 0
+                    ? cpuLimitPct <= 0
+                      ? 'CPU limit is 0% (Off) — raise slider above 0% to enable background analysis.'
+                      : 'Click "Run Sonic Analysis" to stream through remaining pending tracks at your CPU limit.'
+                    : 'Sonic DNA & CSLS hubness vectors are up to date.'}
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <div style={{ fontSize: 11, color: '#64748b' }}>Loading Sonic analyzer status...</div>
         )}
       </div>
-      {sonicStats ? (
-        <>
-          <div style={{ fontSize: 11, color: '#334155', marginBottom: 6 }}>
-            <strong>Binary:</strong>{' '}
-            {sonicStats.binaryAvailable ? (
-              <code style={{ fontSize: 10.5 }}>{sonicStats.binaryPath || 'rtunes-sonic'}</code>
-            ) : (
-              <span style={{ color: '#64748b' }}>
-                rtunes-sonic not detected on host (library scans skip gracefully)
-              </span>
-            )}
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#334155', marginBottom: 4 }}>
-            <span>
-              Analyzed: <strong>{sonicStats.analyzedTracks.toLocaleString()}</strong> /{' '}
-              {sonicStats.totalTracks.toLocaleString()} tracks ({sonicStats.pendingTracks.toLocaleString()} pending)
-            </span>
-            <span>
-              CSLS Indexed: <strong>{sonicStats.cslsComputedTracks.toLocaleString()}</strong>
-            </span>
-          </div>
-          <div
-            style={{
-              height: 8,
-              borderRadius: 6,
-              background: '#dbe2ed',
-              border: '1px solid #94a3b8',
-              overflow: 'hidden',
-            }}
-          >
-            <div
-              style={{
-                width: `${
-                  sonicStats.totalTracks > 0
-                    ? Math.min(100, Math.round((sonicStats.analyzedTracks / sonicStats.totalTracks) * 100))
-                    : 0
-                }%`,
-                height: '100%',
-                background: 'linear-gradient(180deg, #63a4ff 0%, #2563eb 100%)',
-              }}
-            />
-          </div>
-        </>
-      ) : (
-        <div style={{ fontSize: 11, color: '#64748b' }}>Loading Sonic analyzer status...</div>
-      )}
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="aqua-modal-backdrop" onClick={onClose}>

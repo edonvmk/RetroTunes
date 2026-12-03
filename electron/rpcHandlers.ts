@@ -61,7 +61,12 @@ import {
   getScrobbleQueueStats,
   flushPendingScrobbles,
 } from './scrobbler';
-import { getSonicAnalysisStats, runBackgroundSonicAnalysis } from './sonicAnalyzer';
+import {
+  getSonicAnalysisStats,
+  runBackgroundSonicAnalysis,
+  stopBackgroundSonicAnalysis,
+  updateSonicCpuLimit,
+} from './sonicAnalyzer';
 import { invalidateUserTasteProfile } from './egenius/tasteProfile';
 import {
   runLibraryScan,
@@ -183,6 +188,7 @@ const CHANNEL_MIN_PERMISSION: Record<string, { key: keyof RolePermissions; min: 
   'logs:clear': { key: 'viewServerLogs', min: 1 },
   'logs:testEvent': { key: 'viewServerLogs', min: 1 },
   'indexer:analyzeSonic': { key: 'manageServerSettings', min: 1 },
+  'indexer:stopSonic': { key: 'manageServerSettings', min: 1 },
   'transcoder:checkUpdateBinaries': { key: 'manageServerSettings', min: 1 },
   'transcoder:checkUpdates': { key: 'manageServerSettings', min: 1 },
   'cache:clear': { key: 'localCacheTier', min: 1 },
@@ -596,6 +602,7 @@ export function registerCoreRpcHandlers(
     'handbrakeBinaryPath',
     'serverTranscodeTempPath',
     'serverTranscodeMaxGb',
+    'sonicCpuLimitPct',
     'transcoderUpdateSchedule',
     'lastTranscoderUpdateCheckAt',
     'hardwareAccelMode',
@@ -678,6 +685,9 @@ export function registerCoreRpcHandlers(
     }
 
     const saved = saveSettings(sanitizedPartial);
+    if (sanitizedPartial.sonicCpuLimitPct !== undefined) {
+      updateSonicCpuLimit(saved.sonicCpuLimitPct ?? 35);
+    }
     reconcileBackgroundWatchers(saved.appMode);
     triggerBackgroundRemoteSync(saved);
     return redactSettingsForCaller(saved, caller);
@@ -944,9 +954,46 @@ export function registerCoreRpcHandlers(
   );
   registerChannel('indexer:deduplicate', () => deduplicateLibraryTracks());
   registerChannel('indexer:pruneOutOfScope', () => pruneOutOfScopeLibraryItems());
-  registerChannel('indexer:analyzeSonic', (options?: { limit?: number }) =>
-    runBackgroundSonicAnalysis(options || {})
+  registerChannel(
+    'indexer:analyzeSonic',
+    (options?: { limit?: number; continuous?: boolean; cpuLimitPct?: number; recomputeCsls?: boolean }) => {
+      const opts = options || {};
+      if (opts.continuous) {
+        const stats = getSonicAnalysisStats();
+        if (!stats.binaryAvailable || (opts.cpuLimitPct ?? stats.cpuLimitPct) <= 0) {
+          return {
+            ok: true,
+            skipped: true,
+            binaryAvailable: stats.binaryAvailable,
+            analyzed: 0,
+            failed: 0,
+            remaining: stats.pendingTracks,
+            cslsUpdated: 0,
+          };
+        }
+        if (!stats.running) {
+          void runBackgroundSonicAnalysis(opts).catch((err) => {
+            logger.warn('INDEXER', 'Continuous sonic analysis run error', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        } else if (typeof opts.cpuLimitPct === 'number') {
+          updateSonicCpuLimit(opts.cpuLimitPct);
+        }
+        return {
+          ok: true,
+          started: true,
+          binaryAvailable: true,
+          analyzed: 0,
+          failed: 0,
+          remaining: stats.pendingTracks,
+          cslsUpdated: 0,
+        };
+      }
+      return runBackgroundSonicAnalysis(opts);
+    }
   );
+  registerChannel('indexer:stopSonic', () => stopBackgroundSonicAnalysis());
   registerChannel('indexer:getSonicStats', () => getSonicAnalysisStats());
 
   // --- Local Pre-Cache & 360p Video Transcoder ---

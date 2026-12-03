@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -6,6 +6,7 @@ import readline from 'readline';
 import { getCoreDb } from './db';
 import { logger } from './logger';
 import { emitRendererEvent, getAppPath } from './runtimeBus';
+import { getSettings } from './settings';
 
 export interface SonicFeaturesPayload {
   v: number[];
@@ -13,19 +14,41 @@ export interface SonicFeaturesPayload {
   lufs: number;
 }
 
+export interface SonicActiveTrack {
+  workerId: number;
+  trackId: number;
+  title: string;
+  artist: string;
+  album: string;
+  startedAt: number;
+}
+
 export interface SonicAnalysisStats {
   binaryPath: string | null;
   binaryAvailable: boolean;
   running: boolean;
+  cpuLimitPct: number;
+  totalCpus: number;
+  activeWorkers: number;
+  tracksPerMin?: number;
+  activeTracks?: SonicActiveTrack[];
   totalTracks: number;
   analyzedTracks: number;
   pendingTracks: number;
+  failedTracks?: number;
   cslsComputedTracks: number;
+}
+
+export interface SonicProgressEvent extends SonicAnalysisStats {
+  sessionAnalyzed: number;
+  sessionFailed: number;
+  pausedByLimit?: boolean;
 }
 
 export interface SonicAnalysisRunResult {
   ok: boolean;
   skipped?: boolean;
+  started?: boolean;
   binaryAvailable: boolean;
   analyzed: number;
   failed: number;
@@ -33,8 +56,58 @@ export interface SonicAnalysisRunResult {
   cslsUpdated: number;
 }
 
+interface WorkerLineResult {
+  path: string;
+  ok: boolean;
+  sonic_dna?: string;
+  sonic_zorder?: number;
+  features?: SonicFeaturesPayload;
+  error?: string;
+}
+
+interface PendingTrackRow {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  local_cache_path: string | null;
+  remote_nfs_path: string;
+}
+
+interface QueuedTrack {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  filePath: string;
+}
+
 let analysisRunning = false;
+let cancelRequested = false;
 let loggedMissingBinary = false;
+let liveCpuLimitPct = 35;
+let liveSessionAnalyzed = 0;
+let liveSessionFailed = 0;
+let liveSessionStartedAt = 0;
+let lastProgressEmitAt = 0;
+const activeTracksMap = new Map<number, SonicActiveTrack>();
+const liveWorkerProcs = new Set<ChildProcessWithoutNullStreams>();
+let wakePoolController: (() => void) | null = null;
+
+export function clampSonicCpuLimit(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 35;
+  return Math.max(0, Math.min(80, Math.round(n)));
+}
+
+function computePoolPacing(cpuLimitPct: number, totalCpus: number): { targetWorkers: number; duty: number } {
+  const clamped = clampSonicCpuLimit(cpuLimitPct);
+  if (clamped <= 0) return { targetWorkers: 0, duty: 0 };
+  const budget = Math.max(0.05, totalCpus * (clamped / 100));
+  const targetWorkers = Math.max(1, Math.min(totalCpus, Math.ceil(budget)));
+  const duty = Math.max(0.05, Math.min(1, budget / targetWorkers));
+  return { targetWorkers, duty };
+}
 
 export function encodeSonicDnaAndZOrder(v: number[]): {
   sonicDna: string;
@@ -68,7 +141,9 @@ export function parseSonicFeatures(raw?: string | null): SonicFeaturesPayload | 
   try {
     const parsed = JSON.parse(raw) as Partial<SonicFeaturesPayload>;
     if (!Array.isArray(parsed.v) || parsed.v.length < 8) return null;
-    const v = parsed.v.slice(0, 8).map((n) => (Number.isFinite(Number(n)) ? Math.max(0, Math.min(1, Number(n))) : 0.5));
+    const v = parsed.v
+      .slice(0, 8)
+      .map((n) => (Number.isFinite(Number(n)) ? Math.max(0, Math.min(1, Number(n))) : 0.5));
     const bpm = Number.isFinite(Number(parsed.bpm)) ? Number(parsed.bpm) : 120;
     const lufs = Number.isFinite(Number(parsed.lufs)) ? Number(parsed.lufs) : -14;
     return { v, bpm, lufs };
@@ -123,6 +198,15 @@ export function resolveSonicBinaryPath(): string | null {
   return null;
 }
 
+function readConfiguredCpuLimit(): number {
+  if (analysisRunning) return liveCpuLimitPct;
+  try {
+    return clampSonicCpuLimit(getSettings().sonicCpuLimitPct ?? 35);
+  } catch {
+    return 35;
+  }
+}
+
 export function getSonicAnalysisStats(): SonicAnalysisStats {
   const db = getCoreDb();
   const binaryPath = resolveSonicBinaryPath();
@@ -131,22 +215,97 @@ export function getSonicAnalysisStats(): SonicAnalysisStats {
       `SELECT
          COUNT(*) as total_tracks,
          SUM(CASE WHEN sonic_dna IS NOT NULL AND sonic_dna != '' THEN 1 ELSE 0 END) as analyzed_tracks,
+         SUM(CASE WHEN (sonic_dna IS NULL OR sonic_dna = '') AND sonic_analyzed_at IS NULL THEN 1 ELSE 0 END) as pending_tracks,
+         SUM(CASE WHEN (sonic_dna IS NULL OR sonic_dna = '') AND sonic_analyzed_at IS NOT NULL THEN 1 ELSE 0 END) as failed_tracks,
          SUM(CASE WHEN csls_r_k IS NOT NULL AND csls_r_k > 0 THEN 1 ELSE 0 END) as csls_tracks
        FROM tracks`
     )
-    .get() as { total_tracks: number; analyzed_tracks: number; csls_tracks: number };
+    .get() as {
+    total_tracks: number;
+    analyzed_tracks: number;
+    pending_tracks: number;
+    failed_tracks: number;
+    csls_tracks: number;
+  };
 
-  const totalTracks = Number(row?.total_tracks || 0);
-  const analyzedTracks = Number(row?.analyzed_tracks || 0);
+  const totalCpus = Math.max(1, os.cpus()?.length || 2);
+  const cpuLimitPct = readConfiguredCpuLimit();
+  const elapsedMin =
+    analysisRunning && liveSessionStartedAt > 0
+      ? Math.max(1 / 60, (Date.now() - liveSessionStartedAt) / 60000)
+      : 0;
+  const tracksPerMin =
+    analysisRunning && liveSessionAnalyzed > 0 && elapsedMin > 0
+      ? Math.round((liveSessionAnalyzed / elapsedMin) * 10) / 10
+      : undefined;
+
   return {
     binaryPath,
     binaryAvailable: Boolean(binaryPath),
     running: analysisRunning,
-    totalTracks,
-    analyzedTracks,
-    pendingTracks: Math.max(0, totalTracks - analyzedTracks),
+    cpuLimitPct,
+    totalCpus,
+    activeWorkers: activeTracksMap.size,
+    tracksPerMin,
+    activeTracks: Array.from(activeTracksMap.values()).sort((a, b) => a.workerId - b.workerId),
+    totalTracks: Number(row?.total_tracks || 0),
+    analyzedTracks: Number(row?.analyzed_tracks || 0),
+    pendingTracks: Number(row?.pending_tracks || 0),
+    failedTracks: Number(row?.failed_tracks || 0),
     cslsComputedTracks: Number(row?.csls_tracks || 0),
   };
+}
+
+function emitSonicProgress(force = false, pausedByLimit = false): void {
+  const now = Date.now();
+  if (!force && now - lastProgressEmitAt < 150) return;
+  lastProgressEmitAt = now;
+  const stats = getSonicAnalysisStats();
+  const payload: SonicProgressEvent = {
+    ...stats,
+    sessionAnalyzed: liveSessionAnalyzed,
+    sessionFailed: liveSessionFailed,
+    pausedByLimit,
+  };
+  emitRendererEvent('sonic:progress', payload);
+}
+
+export function updateSonicCpuLimit(cpuLimitPct: number): SonicAnalysisStats {
+  liveCpuLimitPct = clampSonicCpuLimit(cpuLimitPct);
+  if (analysisRunning && liveCpuLimitPct <= 0) {
+    cancelRequested = true;
+    for (const proc of Array.from(liveWorkerProcs)) {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (wakePoolController) {
+    wakePoolController();
+  }
+  if (analysisRunning) {
+    emitSonicProgress(true, liveCpuLimitPct <= 0);
+  }
+  return getSonicAnalysisStats();
+}
+
+export function stopBackgroundSonicAnalysis(): { ok: boolean; wasRunning: boolean } {
+  const wasRunning = analysisRunning;
+  cancelRequested = true;
+  for (const proc of Array.from(liveWorkerProcs)) {
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }
+  if (wakePoolController) {
+    wakePoolController();
+  }
+  emitSonicProgress(true, false);
+  return { ok: true, wasRunning };
 }
 
 export async function recomputeCslsHubness(k = 10): Promise<{ updated: number }> {
@@ -229,74 +388,116 @@ export async function recomputeCslsHubness(k = 10): Promise<{ updated: number }>
   return { updated: results.length };
 }
 
-interface WorkerLineResult {
-  path: string;
-  ok: boolean;
-  sonic_dna?: string;
-  sonic_zorder?: number;
-  features?: SonicFeaturesPayload;
-  error?: string;
-}
+class PersistentSonicWorker {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private pendingResolve: ((res: WorkerLineResult) => void) | null = null;
+  private pendingPath = '';
+  private stderrBuf = '';
 
-async function analyzeBatchWithBinary(
-  binaryPath: string,
-  items: { id: number; filePath: string }[]
-): Promise<Map<string, WorkerLineResult>> {
-  const results = new Map<string, WorkerLineResult>();
-  if (items.length === 0) return results;
+  constructor(private readonly binaryPath: string) {}
 
-  await new Promise<void>((resolve) => {
-    const child = spawn(binaryPath, ['--batch-stdin'], {
+  private ensureSpawned(): void {
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      return;
+    }
+    this.stderrBuf = '';
+    const proc = spawn(this.binaryPath, ['--batch-stdin'], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    this.child = proc;
+    liveWorkerProcs.add(proc);
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
+      let parsed: WorkerLineResult | null = null;
       try {
-        const parsed = JSON.parse(trimmed) as WorkerLineResult;
-        if (parsed?.path) {
-          results.set(parsed.path, parsed);
-        }
+        parsed = JSON.parse(trimmed) as WorkerLineResult;
       } catch {
-        // ignore non-json noise
+        return;
+      }
+      if (this.pendingResolve) {
+        const resFn = this.pendingResolve;
+        this.pendingResolve = null;
+        this.pendingPath = '';
+        resFn(parsed);
       }
     });
 
-    let stderr = '';
-    child.stderr.on('data', (chunk) => {
-      stderr += String(chunk);
+    proc.stderr.on('data', (chunk) => {
+      this.stderrBuf = (this.stderrBuf + String(chunk)).slice(-500);
     });
 
-    child.once('error', (err) => {
-      logger.warn('INDEXER', 'Failed to run rtunes-sonic worker', { error: err.message });
-      resolve();
-    });
+    const handleExit = (errMsg: string) => {
+      liveWorkerProcs.delete(proc);
+      if (this.child === proc) {
+        this.child = null;
+      }
+      if (this.pendingResolve) {
+        const resFn = this.pendingResolve;
+        const fpath = this.pendingPath;
+        this.pendingResolve = null;
+        this.pendingPath = '';
+        resFn({ path: fpath, ok: false, error: this.stderrBuf.trim() || errMsg });
+      }
+    };
 
-    child.once('close', (code) => {
-      if ((code && code !== 0) || (results.size === 0 && items.length > 0)) {
-        logger.warn('INDEXER', `rtunes-sonic batch exited with code ${code ?? 'null'} (${results.size}/${items.length} results)`, {
-          binaryPath,
-          stderr: stderr.trim().slice(0, 500) || '(empty)',
+    proc.once('error', (err) => handleExit(err.message));
+    proc.once('close', (code) => handleExit(`rtunes-sonic exited (${code ?? 'null'})`));
+  }
+
+  analyzeOne(filePath: string): Promise<WorkerLineResult> {
+    this.ensureSpawned();
+    const proc = this.child!;
+    return new Promise<WorkerLineResult>((resolve) => {
+      this.pendingResolve = resolve;
+      this.pendingPath = filePath;
+      try {
+        proc.stdin.write(`${filePath}\n`);
+      } catch (err) {
+        this.pendingResolve = null;
+        this.pendingPath = '';
+        resolve({
+          path: filePath,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
         });
       }
-      resolve();
     });
+  }
 
-    for (const item of items) {
-      child.stdin.write(`${item.filePath}\n`);
+  dispose(): void {
+    const proc = this.child;
+    this.child = null;
+    if (proc) {
+      liveWorkerProcs.delete(proc);
+      try {
+        proc.stdin.end();
+      } catch {
+        // ignore
+      }
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
     }
-    child.stdin.end();
-  });
-
-  return results;
+  }
 }
 
 export async function runBackgroundSonicAnalysis(
-  options: { limit?: number; batchSize?: number; concurrency?: number; recomputeCsls?: boolean } = {}
+  options: {
+    limit?: number;
+    continuous?: boolean;
+    cpuLimitPct?: number;
+    recomputeCsls?: boolean;
+  } = {}
 ): Promise<SonicAnalysisRunResult> {
   if (analysisRunning) {
+    if (typeof options.cpuLimitPct === 'number') {
+      updateSonicCpuLimit(options.cpuLimitPct);
+    }
     const stats = getSonicAnalysisStats();
     return {
       ok: true,
@@ -332,42 +533,118 @@ export async function runBackgroundSonicAnalysis(
     };
   }
 
+  let initialCpuLimit: number;
+  if (typeof options.cpuLimitPct === 'number') {
+    initialCpuLimit = clampSonicCpuLimit(options.cpuLimitPct);
+  } else {
+    try {
+      initialCpuLimit = clampSonicCpuLimit(getSettings().sonicCpuLimitPct ?? 35);
+    } catch {
+      initialCpuLimit = 35;
+    }
+  }
+
+  if (initialCpuLimit <= 0 && !options.limit) {
+    const stats = getSonicAnalysisStats();
+    return {
+      ok: true,
+      skipped: true,
+      binaryAvailable: true,
+      analyzed: 0,
+      failed: 0,
+      remaining: stats.pendingTracks,
+      cslsUpdated: 0,
+    };
+  }
+
+  liveCpuLimitPct = initialCpuLimit > 0 ? initialCpuLimit : 35;
+  cancelRequested = false;
   analysisRunning = true;
-  const start = Date.now();
-  const limit = Math.max(1, Math.min(5000, Number(options.limit) || 250));
-  const batchSize = Math.max(4, Math.min(256, Number(options.batchSize) || 64));
-  const concurrency = Math.max(
-    1,
-    Math.min(4, Number(options.concurrency) || Math.max(1, (os.cpus()?.length || 2) - 1))
-  );
+  liveSessionAnalyzed = 0;
+  liveSessionFailed = 0;
+  liveSessionStartedAt = Date.now();
+  activeTracksMap.clear();
+
+  const totalCpus = Math.max(1, os.cpus()?.length || 2);
+  const continuous = Boolean(options.continuous || !options.limit);
+  const hardLimit = options.limit && options.limit > 0 ? Math.max(1, Number(options.limit)) : Infinity;
+
   let analyzed = 0;
   let failed = 0;
+  let cslsUpdated = 0;
+  let cslsSinceLast = 0;
+  let dispatched = 0;
   const sampleErrors: { id: number; filePath: string; error: string }[] = [];
 
   try {
-    const candidates = db
-      .prepare(
-        `SELECT id, local_cache_path, remote_nfs_path
-         FROM tracks
-         WHERE sonic_dna IS NULL OR sonic_dna = ''
-         ORDER BY is_loved DESC, artist_relative_popularity_score DESC, id ASC
-         LIMIT ?`
-      )
-      .all(limit) as { id: number; local_cache_path: string | null; remote_nfs_path: string }[];
+    const attemptedUnreachable = new Set<number>();
+    const pendingQueue: QueuedTrack[] = [];
+    let dbExhausted = false;
 
-    const runnable: { id: number; filePath: string }[] = [];
-    for (const row of candidates) {
-      const localPath = row.local_cache_path && fs.existsSync(row.local_cache_path)
-        ? row.local_cache_path
-        : row.remote_nfs_path && fs.existsSync(row.remote_nfs_path)
-        ? row.remote_nfs_path
-        : null;
-      if (localPath) {
-        runnable.push({ id: row.id, filePath: localPath });
+    const refillQueue = () => {
+      if (dbExhausted || cancelRequested) return;
+      const remainingBudget = hardLimit === Infinity ? 128 : Math.min(128, hardLimit - dispatched);
+      if (remainingBudget <= 0) {
+        dbExhausted = true;
+        return;
       }
-    }
+      const rows = db
+        .prepare(
+          `SELECT id, title, artist, album, local_cache_path, remote_nfs_path
+           FROM tracks
+           WHERE (sonic_dna IS NULL OR sonic_dna = '')
+             AND sonic_analyzed_at IS NULL
+           ORDER BY is_loved DESC, artist_relative_popularity_score DESC, id ASC
+           LIMIT ?`
+        )
+        .all(Math.max(128, remainingBudget)) as PendingTrackRow[];
 
-    const upd = db.prepare(
+      if (rows.length === 0) {
+        dbExhausted = true;
+        return;
+      }
+
+      let added = 0;
+      for (const row of rows) {
+        if (attemptedUnreachable.has(row.id)) continue;
+        const resolvedPath =
+          row.local_cache_path && fs.existsSync(row.local_cache_path)
+            ? row.local_cache_path
+            : row.remote_nfs_path && fs.existsSync(row.remote_nfs_path)
+            ? row.remote_nfs_path
+            : null;
+        if (!resolvedPath) {
+          attemptedUnreachable.add(row.id);
+          continue;
+        }
+        pendingQueue.push({
+          id: row.id,
+          title: row.title || path.basename(resolvedPath),
+          artist: row.artist || 'Unknown Artist',
+          album: row.album || 'Unknown Album',
+          filePath: resolvedPath,
+        });
+        added++;
+      }
+
+      if (added === 0 && rows.length < 128) {
+        dbExhausted = true;
+      } else if (added === 0 && attemptedUnreachable.size >= 5000) {
+        dbExhausted = true;
+      }
+    };
+
+    const nextQueuedTrack = (): QueuedTrack | null => {
+      if (cancelRequested || dispatched >= hardLimit) return null;
+      while (pendingQueue.length === 0 && !dbExhausted && !cancelRequested) {
+        refillQueue();
+      }
+      const item = pendingQueue.shift() || null;
+      if (item) dispatched++;
+      return item;
+    };
+
+    const updOk = db.prepare(
       `UPDATE tracks
        SET sonic_dna = ?,
            sonic_zorder = ?,
@@ -375,38 +652,59 @@ export async function runBackgroundSonicAnalysis(
            sonic_analyzed_at = datetime('now')
        WHERE id = ?`
     );
+    const updFail = db.prepare(
+      `UPDATE tracks
+       SET sonic_analyzed_at = datetime('now')
+       WHERE id = ?`
+    );
 
-    for (let i = 0; i < runnable.length; i += batchSize) {
-      const slice = runnable.slice(i, i + batchSize);
-      const chunks: { id: number; filePath: string }[][] = [];
-      const chunkLen = Math.max(1, Math.ceil(slice.length / concurrency));
-      for (let c = 0; c < slice.length; c += chunkLen) {
-        chunks.push(slice.slice(c, c + chunkLen));
-      }
+    emitSonicProgress(true);
 
-      const chunkMaps = await Promise.all(
-        chunks.map((chunk) => analyzeBatchWithBinary(binaryPath, chunk))
-      );
-      const batchRes = new Map<string, WorkerLineResult>();
-      for (const m of chunkMaps) {
-        for (const [k, v] of m.entries()) {
-          batchRes.set(k, v);
-        }
-      }
+    const activeWorkerPromises = new Map<number, Promise<void>>();
+    const maxWorkersCeiling = totalCpus;
 
-      const tx = db.transaction(() => {
-        for (const item of slice) {
-          const out = batchRes.get(item.filePath);
+    const runWorkerLoop = async (workerId: number) => {
+      const worker = new PersistentSonicWorker(binaryPath);
+      try {
+        while (!cancelRequested) {
+          const { targetWorkers, duty } = computePoolPacing(liveCpuLimitPct, totalCpus);
+          if (targetWorkers <= 0 || workerId > targetWorkers) {
+            break;
+          }
+          const item = nextQueuedTrack();
+          if (!item) {
+            break;
+          }
+
+          activeTracksMap.set(workerId, {
+            workerId,
+            trackId: item.id,
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            startedAt: Date.now(),
+          });
+          emitSonicProgress(false);
+
+          const itemStart = Date.now();
+          const out = await worker.analyzeOne(item.filePath);
+          const itemElapsed = Math.max(5, Date.now() - itemStart);
+          activeTracksMap.delete(workerId);
+
           if (out?.ok && out.sonic_dna && typeof out.sonic_zorder === 'number' && out.features) {
-            upd.run(
+            updOk.run(
               out.sonic_dna.toUpperCase().slice(0, 8),
               out.sonic_zorder >>> 0,
               JSON.stringify(out.features),
               item.id
             );
             analyzed++;
-          } else {
+            liveSessionAnalyzed++;
+            cslsSinceLast++;
+          } else if (!cancelRequested) {
+            updFail.run(item.id);
             failed++;
+            liveSessionFailed++;
             if (sampleErrors.length < 5) {
               sampleErrors.push({
                 id: item.id,
@@ -415,13 +713,63 @@ export async function runBackgroundSonicAnalysis(
               });
             }
           }
-        }
-      });
-      tx();
-    }
 
-    let cslsUpdated = 0;
-    if (analyzed > 0 && options.recomputeCsls !== false) {
+          if (cslsSinceLast >= 500 && options.recomputeCsls !== false && !cancelRequested) {
+            cslsSinceLast = 0;
+            const csls = await recomputeCslsHubness(10);
+            cslsUpdated = csls.updated;
+            emitRendererEvent('library:updated', { source: 'sonic-analysis' });
+          }
+
+          emitSonicProgress(false);
+
+          // Adaptive per-worker duty-cycle cooldown matching CPU limiter slider (0%..80%)
+          if (!cancelRequested && duty < 0.98 && duty > 0) {
+            const sleepMs = Math.min(5000, Math.round(itemElapsed * (1 / duty - 1)));
+            if (sleepMs >= 15) {
+              await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+            }
+          }
+        }
+      } finally {
+        activeTracksMap.delete(workerId);
+        worker.dispose();
+        emitSonicProgress(false);
+      }
+    };
+
+    // Orchestrator loop supports dynamically spawning extra workers when CPU slider increases mid-run
+    await new Promise<void>((resolveAll) => {
+      let resolving = false;
+
+      const reconcilePool = () => {
+        const { targetWorkers } = computePoolPacing(liveCpuLimitPct, totalCpus);
+        const cap = Math.min(maxWorkersCeiling, targetWorkers);
+
+        if (!cancelRequested && !dbExhausted && dispatched < hardLimit) {
+          for (let wid = 1; wid <= cap; wid++) {
+            if (!activeWorkerPromises.has(wid)) {
+              const p = runWorkerLoop(wid).finally(() => {
+                activeWorkerPromises.delete(wid);
+                reconcilePool();
+              });
+              activeWorkerPromises.set(wid, p);
+            }
+          }
+        }
+
+        if (activeWorkerPromises.size === 0 && !resolving) {
+          resolving = true;
+          wakePoolController = null;
+          resolveAll();
+        }
+      };
+
+      wakePoolController = reconcilePool;
+      reconcilePool();
+    });
+
+    if ((analyzed > 0 || cslsSinceLast > 0) && options.recomputeCsls !== false) {
       const csls = await recomputeCslsHubness(10);
       cslsUpdated = csls.updated;
       emitRendererEvent('library:updated', { source: 'sonic-analysis' });
@@ -431,15 +779,15 @@ export async function runBackgroundSonicAnalysis(
     if (failed > 0 && sampleErrors.length > 0) {
       logger.warn(
         'INDEXER',
-        `Sonic analysis had ${failed} failures (showing first ${sampleErrors.length}).`,
+        `Sonic analysis had ${failed} decode failures (marked analyzed to prevent retries; showing first ${sampleErrors.length}).`,
         { binaryPath, sampleErrors }
       );
     }
     logger.info(
       'INDEXER',
-      `Sonic analysis pass complete: ${analyzed} analyzed, ${failed} skipped/failed, ${stats.pendingTracks} remaining.`,
-      { analyzed, failed, remaining: stats.pendingTracks, cslsUpdated },
-      Date.now() - start
+      `Sonic analysis ${cancelRequested ? 'paused/stopped' : 'pass complete'}: ${analyzed} analyzed, ${failed} failed, ${stats.pendingTracks} remaining (${continuous ? 'continuous' : `limit=${hardLimit}`}).`,
+      { analyzed, failed, remaining: stats.pendingTracks, cslsUpdated, cpuLimitPct: liveCpuLimitPct },
+      Date.now() - liveSessionStartedAt
     );
 
     return {
@@ -452,5 +800,8 @@ export async function runBackgroundSonicAnalysis(
     };
   } finally {
     analysisRunning = false;
+    activeTracksMap.clear();
+    wakePoolController = null;
+    emitSonicProgress(true, liveCpuLimitPct <= 0);
   }
 }

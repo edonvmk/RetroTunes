@@ -1108,3 +1108,55 @@ html,
   background: linear-gradient(180deg, #fef2f2 0%, #fee2e2 100%);
   color: #991b1b;
 }
+
+.aqua-progress-track {
+  height: 9px;
+  border-radius: 5px;
+  background: linear-gradient(180deg, #cfd6e2 0%, #e6ecf4 100%);
+  border: 1px solid #8a96a8;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+}
+
+.aqua-progress-fill {
+  height: 100%;
+  background: linear-gradient(180deg, #7db8ff 0%, #3b82f6 52%, #1d5bd6 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  transition: width 0.25s ease;
+}
+
+.aqua-activity-tray {
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid #96a2b4;
+  background: linear-gradient(180deg, #e7edf5 0%, #f5f8fc 100%);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.16), 0 1px 0 rgba(255, 255, 255, 0.78);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aqua-activity-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  font-size: 11px;
+}
+
+.aqua-worker-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #eff6ff 0%, #dbeafe 100%);
+  border: 1px solid #93c5fd;
+  color: #1e40af;
+  flex-shrink: 0;
+}

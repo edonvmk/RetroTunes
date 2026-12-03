@@ -242,6 +242,7 @@ export interface AppSettings {
   enableClientLocalTranscoding: boolean;
   serverTranscodeTempPath: string;
   serverTranscodeMaxGb: number;
+  sonicCpuLimitPct: number;
   transcoderUpdateSchedule: TranscoderUpdateSchedule;
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
@@ -430,6 +431,7 @@ export function getDefaultSettings(): AppSettings {
     enableClientLocalTranscoding: false,
     serverTranscodeTempPath: '',
     serverTranscodeMaxGb: 20,
+    sonicCpuLimitPct: 35,
     transcoderUpdateSchedule: 'weekly',
     lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',
@@ -726,6 +728,13 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
     ) {
       sanitized.appMode = 'client';
     }
+  }
+
+  if (sanitized.sonicCpuLimitPct !== undefined) {
+    const rawPct = Number(sanitized.sonicCpuLimitPct);
+    sanitized.sonicCpuLimitPct = Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(80, Math.round(rawPct)))
+      : 35;
   }
 
   if (typeof sanitized.localPinPlaintext === 'string' && sanitized.localPinPlaintext.trim().length > 0) {

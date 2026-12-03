@@ -25,8 +25,8 @@ All schema evolution uses idempotent `ALTER TABLE` / `CREATE INDEX IF NOT EXISTS
 ---
 
 ## 3. Pure-Rust `bliss-rs` Sonic DNA Pipeline (`native/bliss-analyzer/`, `electron/sonicAnalyzer.ts`)
-- **`rtunes-sonic`** runs in `--batch-stdin` parallel mode (`symphonia` 0.6 all-codecs + `ffmpeg` WAV fallback) outputting an 8-float acoustic vector `[0..1]`, 8-character uppercase hex `sonic_dna`, and 32-bit interleaved Morton `sonic_zorder`.
-- `recomputeCslsHubness(k=10)` populates `csls_r_k` in `core.sqlite -> tracks` for hubness-debiased similarity.
+- **`rtunes-sonic`** runs via persistent `--batch-stdin` work-stealing workers (`symphonia` 0.6 all-codecs + `ffmpeg` WAV fallback) outputting an 8-float acoustic vector `[0..1]`, 8-character uppercase hex `sonic_dna`, and 32-bit interleaved Morton `sonic_zorder`.
+- **CPU Limiter (`sonicCpuLimitPct` `0%–80%`) & Live Progress (`sonic:progress`):** Scales active worker slots + per-track duty-cycle cooldowns dynamically from `AppSettings.sonicCpuLimitPct` (`0` = paused/off, default `35%`). Unreadable/corrupt audio decode attempts stamp `sonic_analyzed_at` so they do not stall future runs indefinitely; CSLS hubness (`recomputeCslsHubness(k=10)`) updates every `500` tracks and at completion.
 - Missing `rtunes-sonic` binary on local Windows/macOS dev environments must degrade gracefully without failing library scans.
 
 ---

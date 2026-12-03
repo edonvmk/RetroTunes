@@ -22,6 +22,7 @@ import {
 } from './runtimeBus';
 import { registerCoreRpcHandlers, assertChannelPermission, RpcHandlerFn } from './rpcHandlers';
 import { handleMediaHttpRequest } from './mediaServer';
+import { handleOpenSubsonicRequest } from './api/openSubsonicRouter';
 import {
   AppProfile,
   AppSettings,
@@ -535,6 +536,11 @@ export function startUnifiedHttpServer(
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
         }
+        return;
+      }
+
+      if (reqPath.startsWith('/rest/')) {
+        await handleOpenSubsonicRequest(req, res, reqUrl, isServerRole);
         return;
       }
 

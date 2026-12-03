@@ -659,6 +659,7 @@ export interface AppSettings {
   authGateEnabled: boolean;
   authMode: AuthMode;
   allowGuestRoadie?: boolean;
+  openSubsonicEnabled?: boolean;
   hasCompletedOnboarding?: boolean;
   authentikIssuerUrl: string;
   authentikClientId: string;
@@ -1024,4 +1025,15 @@ export interface EGeniusPreviewResult {
   scored: { track: TrackRow; breakdown: ScoreBreakdown }[];
   validationError?: string;
   elapsedMs: number;
+}
+
+export interface UserApiKeyRecord {
+  id: string;
+  userId: number;
+  label: string;
+  keyPrefix: string;
+  scopes: string[];
+  createdAt: number;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
 }

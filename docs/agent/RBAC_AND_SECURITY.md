@@ -35,3 +35,10 @@ Defined in `electron/auth/callerContext.ts` and persisted in `users.sqlite` (`el
   2. Personal user key (`users.listenbrainz_token` / `settings.personalListenbrainzToken`) is used **exclusively** for personal listens & two-way love/dislike sync (`uac:updateMyProfile`, `uac:testMyListenBrainzToken`).
 - **Deferred Local Scrobble Queue:** `tracks:recordPlay` always logs plays locally to `users.sqlite -> user_play_history` (`scrobbled_to_lb = 0` when no personal token exists) — **never** falling back to the server hydration key. Clicking `Sync Queued Plays` (`uac:syncPendingScrobbles`) flushes queued plays chronologically once a personal token is saved.
 - **Auth Propagation:** Local `CallerContext` (`AsyncLocalStorage` in `callerContext.ts`) propagates identity across `ipcMain`, HTTP `/rpc`, `/events` SSE, media range endpoints, and `/api/sync/*`.
+
+---
+
+## 4. Scoped App API Keys (`electron/auth/apiKeys.ts`) & OpenSubsonic `/rest/*` (`electron/api/openSubsonicRouter.ts`)
+- **Hashed App Keys (`users.sqlite -> user_api_keys`):** Users mint scoped `rtk_live_<64-hex>` keys (`apikeys:createMine`, `apikeys:listMine`, `apikeys:revokeMine`). Only `key_hash` (`SHA-256`) and a 10-char `key_prefix` are persisted; plaintext is returned once at creation.
+- **Live RBAC Intersection:** `authenticateApiKey()` resolves the owning user's live `RolePermissions`, strips server/UAC/admin privileges, and intersects key scopes (`music:read`, `music:stream`, `music:scrobble`, `opensubsonic`, `playlists:write`; `Roadie` is capped to read/stream/scrobble/opensubsonic).
+- **OpenSubsonic `/rest/*` Adapter:** Controlled by `AppSettings.openSubsonicEnabled` (default `true` on server profiles, `manageServerSettings >= 1`). Supports `apiKeyAuthentication` (`?apiKey=` / `Authorization: Bearer`) and `u+p` fallback, `f=json` / `f=xml`, `formPost`, `ping`, `getLicense`, `getOpenSubsonicExtensions`, browsing/search, playlists, per-user `star`/`setRating`/`scrobble`, HTTP `Range` streaming/transcoding, `getCoverArt`, and `sonicSimilarity` (`getSimilarSongs`/`getSimilarSongs2`).

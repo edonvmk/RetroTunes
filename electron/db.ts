@@ -1382,6 +1382,20 @@ export function initDatabase(customPath?: string): Database.Database {
       updated_at TEXT DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_user_egenius_profiles_uid ON user_egenius_profiles(user_id);
+
+    CREATE TABLE IF NOT EXISTS user_api_keys (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      label TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT NOT NULL UNIQUE,
+      scopes_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_used_at INTEGER,
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_api_keys_uid ON user_api_keys(user_id, revoked_at);
+    CREATE INDEX IF NOT EXISTS idx_user_api_keys_hash ON user_api_keys(key_hash);
   `);
 
   const uCols = usersDb.prepare("PRAGMA table_info('users')").all() as { name: string }[];

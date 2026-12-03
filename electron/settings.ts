@@ -268,6 +268,7 @@ export interface AppSettings {
   authGateEnabled: boolean;
   authMode: AuthMode;
   allowGuestRoadie: boolean;
+  openSubsonicEnabled: boolean;
   hasCompletedOnboarding: boolean;
   authentikIssuerUrl: string;
   authentikClientId: string;
@@ -456,6 +457,7 @@ export function getDefaultSettings(): AppSettings {
     authGateEnabled: false,
     authMode: 'standalone',
     allowGuestRoadie: false,
+    openSubsonicEnabled: isServerProfile(runtime.appMode),
     hasCompletedOnboarding: false,
     authentikIssuerUrl: '',
     authentikClientId: 'retrotunes-desktop',

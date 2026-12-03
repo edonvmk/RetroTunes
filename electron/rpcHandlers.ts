@@ -36,7 +36,14 @@ import {
   ForbiddenError,
   getCallerContext,
   RolePermissions,
+  UnauthorizedError,
 } from './auth/callerContext';
+import {
+  listUserApiKeys,
+  mintUserApiKey,
+  revokeUserApiKey,
+  sanitizeRequestedScopes,
+} from './auth/apiKeys';
 import {
   changeUserPassword,
   computeEffectivePermissions,
@@ -616,6 +623,7 @@ export function registerCoreRpcHandlers(
     'authGateEnabled',
     'authMode',
     'allowGuestRoadie',
+    'openSubsonicEnabled',
     'authentikIssuerUrl',
     'authentikClientId',
     'authentikRedirectUri',
@@ -1983,5 +1991,37 @@ export function registerCoreRpcHandlers(
       throw new ForbiddenError('Permission denied: requires approveStore permission.');
     }
     return rejectPendingStoreRequest(id, { userId: caller.userId, username: caller.username }, reason);
+  });
+
+  registerChannel('apikeys:listMine', () => {
+    const caller = getCallerContext();
+    if (caller.isGuest) {
+      throw new UnauthorizedError('Sign in to a server user account to manage API keys.');
+    }
+    if (caller.userId === null) {
+      return [];
+    }
+    return listUserApiKeys(caller.userId);
+  });
+
+  registerChannel(
+    'apikeys:createMine',
+    (input: { label: string; scopes?: string[] }) => {
+      const caller = getCallerContext();
+      if (caller.isGuest || caller.userId === null) {
+        throw new UnauthorizedError('Sign in to a server user account to mint an API key.');
+      }
+      const scopes = sanitizeRequestedScopes(input?.scopes, caller);
+      return mintUserApiKey({
+        userId: caller.userId,
+        label: input?.label || 'App Client',
+        scopes,
+      });
+    }
+  );
+
+  registerChannel('apikeys:revokeMine', (keyId: string) => {
+    const caller = getCallerContext();
+    return revokeUserApiKey(keyId, caller);
   });
 }

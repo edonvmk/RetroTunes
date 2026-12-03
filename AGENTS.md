@@ -37,4 +37,4 @@
 
 | Spec Document | Purpose |
 |---|---|
-| [`docs/specs/EPOD_SYNC_PROTOCOL.md`](docs/specs/EPOD_SYNC_PROTOCOL.md) | Unified `rtunes-sync-manifest/v1`, `rtunes-device-feedback/v1`, Zero-Login Desktop-Bridged USB Pairing (3-Mode Companion App), & Portable `.rtunes-device.json` Hardware Presets (`Y2 Reborn`, `Rockbox`, etc.) |
+| [`docs/specs/future/EPOD_SYNC_PROTOCOL.md`](docs/specs/future/EPOD_SYNC_PROTOCOL.md) | Unified `rtunes-sync-manifest/v1`, `rtunes-device-feedback/v1`, Zero-Login Desktop-Bridged USB Pairing (3-Mode Companion App), & Portable `.rtunes-device.json` Hardware Presets (`Y2 Reborn`, `Rockbox`, etc.) |

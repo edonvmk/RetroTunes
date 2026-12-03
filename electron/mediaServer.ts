@@ -31,7 +31,7 @@ const MIME_MAP: Record<string, string> = {
   '.png': 'image/png',
 };
 
-function serveByteRangeFile(filePath: string, req: http.IncomingMessage, res: http.ServerResponse) {
+export function serveByteRangeFile(filePath: string, req: http.IncomingMessage, res: http.ServerResponse) {
   if (!filePath || !fs.existsSync(filePath)) {
     res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
     res.end('File not found');

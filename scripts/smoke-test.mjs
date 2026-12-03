@@ -1037,6 +1037,85 @@ async function main() {
   );
   logPass('12. Pass 6D manageServerSettings RBAC 403s & server transcode scratch decoupling');
 
+  // 13. Pass 7A Scoped App API Keys & OpenSubsonic /rest/* Adapter
+  const mintedKeyRes = await rpc(
+    serverUrl,
+    'apikeys:createMine',
+    [{ label: 'Symfonium Smoke', scopes: ['music:read', 'music:stream', 'music:scrobble', 'opensubsonic'] }],
+    labelToken
+  );
+  assert.strictEqual(mintedKeyRes.ok, true, 'apikeys:createMine failed');
+  const rawApiKey = mintedKeyRes.data?.plaintextToken;
+  const mintedKeyId = mintedKeyRes.data?.key?.id;
+  assert.ok(typeof rawApiKey === 'string' && rawApiKey.startsWith('rtk_live_'), 'Expected rtk_live_ plaintext token');
+  const myKeysList = await rpc(serverUrl, 'apikeys:listMine', [], labelToken);
+  assert.strictEqual(myKeysList.ok, true, 'apikeys:listMine failed');
+  const foundKey = (myKeysList.data || []).find((k) => k.id === mintedKeyId);
+  assert.ok(foundKey, 'Minted key must appear in apikeys:listMine');
+  assert.strictEqual(foundKey.keyHash, undefined, 'apikeys:listMine must never expose keyHash');
+
+  const osGet = async (endpoint, qs = '') => {
+    const res = await fetch(`${serverUrl}/rest/${endpoint}?f=json&apiKey=${encodeURIComponent(rawApiKey)}${qs}`);
+    const body = await res.json();
+    return { status: res.status, sub: body['subsonic-response'] };
+  };
+
+  const pingRes = await osGet('ping.view');
+  assert.strictEqual(pingRes.sub?.status, 'ok', 'OpenSubsonic ping failed');
+  assert.strictEqual(pingRes.sub?.openSubsonic, true, 'Expected openSubsonic: true');
+
+  const extRes = await osGet('getOpenSubsonicExtensions');
+  assert.strictEqual(extRes.sub?.status, 'ok');
+  const extNames = (extRes.sub?.openSubsonicExtensions || []).map((e) => e.name);
+  assert.ok(extNames.includes('apiKeyAuthentication'), 'Missing apiKeyAuthentication extension');
+  assert.ok(extNames.includes('formPost'), 'Missing formPost extension');
+  assert.ok(extNames.includes('sonicSimilarity'), 'Missing sonicSimilarity extension');
+
+  const artistsRes = await osGet('getArtists');
+  assert.strictEqual(artistsRes.sub?.status, 'ok');
+  assert.ok(Array.isArray(artistsRes.sub?.artists?.index), 'Expected artists.index array');
+
+  const searchRes = await osGet('search3', '&query=Iron');
+  assert.strictEqual(searchRes.sub?.status, 'ok');
+  assert.ok((searchRes.sub?.searchResult3?.song || []).length >= 1, 'Expected search3 song match');
+
+  const starRes = await osGet('star', `&id=${idSeed}`);
+  assert.strictEqual(starRes.sub?.status, 'ok', 'OpenSubsonic star failed');
+  const scrobbleRes = await osGet('scrobble', `&id=${idSeed}&submission=true`);
+  assert.strictEqual(scrobbleRes.sub?.status, 'ok', 'OpenSubsonic scrobble failed');
+
+  const dummyAudioPath = path.join(tmpRoot, 'smoke_stream.mp3');
+  fs.writeFileSync(dummyAudioPath, Buffer.alloc(64, 0xaa));
+  const coreDbStream = new Database(path.join(serverDataDir, 'core.sqlite'));
+  coreDbStream.prepare('UPDATE tracks SET local_cache_path = ? WHERE id = ?').run(dummyAudioPath, idSeed);
+  coreDbStream.close();
+
+  const streamRes = await fetch(
+    `${serverUrl}/rest/stream?id=${idSeed}&apiKey=${encodeURIComponent(rawApiKey)}`,
+    { headers: { Range: 'bytes=0-15' } }
+  );
+  assert.strictEqual(streamRes.status, 206, `Expected HTTP 206 Range response on /rest/stream, got ${streamRes.status}`);
+
+  const simRes = await osGet('getSimilarSongs2', `&id=${idSeed}&count=5`);
+  assert.strictEqual(simRes.sub?.status, 'ok', 'OpenSubsonic getSimilarSongs2 failed');
+  assert.ok(Array.isArray(simRes.sub?.similarSongs2?.song), 'Expected similarSongs2.song array');
+
+  // Revoke key -> immediate Subsonic error 40
+  const revokeRes = await rpc(serverUrl, 'apikeys:revokeMine', [mintedKeyId], labelToken);
+  assert.strictEqual(revokeRes.ok, true, 'apikeys:revokeMine failed');
+  const revokedPing = await osGet('ping');
+  assert.strictEqual(revokedPing.sub?.status, 'failed');
+  assert.strictEqual(revokedPing.sub?.error?.code, 40, 'Revoked API key must return Subsonic error 40');
+
+  // Disable openSubsonicEnabled -> blocked (404 + Subsonic error 0)
+  const disableOs = await rpc(serverUrl, 'settings:save', [{ openSubsonicEnabled: false }], labelToken);
+  assert.strictEqual(disableOs.ok, true);
+  const disabledPing = await osGet('ping');
+  assert.strictEqual(disabledPing.status, 404, 'Disabled OpenSubsonic must return 404');
+  assert.strictEqual(disabledPing.sub?.error?.code, 0, 'Disabled OpenSubsonic must return Subsonic error 0');
+  await rpc(serverUrl, 'settings:save', [{ openSubsonicEnabled: true }], labelToken);
+  logPass('13. Pass 7A Scoped API Keys & OpenSubsonic /rest/* (ping, extensions, browse, star, scrobble, 206 stream, sonicSimilarity, revoke)');
+
   // Verify uac:deleteUser cleans up user_egenius_profiles
   const usersListNow = (await rpc(serverUrl, 'uac:listUsers', [], labelToken)).data;
   const bandUserObj = usersListNow.find((u) => u.username === 'band1');

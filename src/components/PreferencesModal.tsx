@@ -33,6 +33,7 @@ import {
   SonicAnalysisRunResult,
   SonicAnalysisStats,
   SonicProgressEvent,
+  UserApiKeyRecord,
 } from '../types';
 import {
   getConfiguredRemoteServerUrl,
@@ -145,6 +146,7 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'authGateEnabled',
   'authMode',
   'allowGuestRoadie',
+  'openSubsonicEnabled',
   'authentikIssuerUrl',
   'authentikClientId',
   'authentikRedirectUri',
@@ -294,6 +296,16 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [profileBusy, setProfileBusy] = useState(false);
+  const [apiKeys, setApiKeys] = useState<UserApiKeyRecord[]>([]);
+  const [apiKeyLabel, setApiKeyLabel] = useState('');
+  const [apiKeyScopes, setApiKeyScopes] = useState<string[]>([
+    'music:read',
+    'music:stream',
+    'music:scrobble',
+    'opensubsonic',
+  ]);
+  const [mintedApiKeyToken, setMintedApiKeyToken] = useState<string | null>(null);
+  const [apiKeyBusy, setApiKeyBusy] = useState(false);
   const [columnEditorProfile, setColumnEditorProfile] = useState<'library' | 'playlist' | 'egenius'>(
     'library'
   );
@@ -377,6 +389,19 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     }
   };
 
+  const invokeForAccountScope = <T = any>(channel: string, ...args: any[]): Promise<T> =>
+    isRemoteClient && hasElectronBridge ? invokeRemoteRpc<T>(channel, ...args) : invokeRpc<T>(channel, ...args);
+
+  const loadMyApiKeys = async () => {
+    if (!isServerContext && !isRemoteClient) return;
+    try {
+      const rows = await invokeForAccountScope<UserApiKeyRecord[]>('apikeys:listMine');
+      setApiKeys(Array.isArray(rows) ? rows : []);
+    } catch {
+      // Ignore for guest/standalone sessions
+    }
+  };
+
   useEffect(() => {
     if (callerMe?.user) {
       setProfileDisplayName(callerMe.user.displayName || '');
@@ -411,6 +436,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
   useEffect(() => {
     void loadScrobbleQueueStats();
+    void loadMyApiKeys();
     invokeRpc<CallerMeResponse>('uac:getMe')
       .then((me) => {
         if (!me) return;
@@ -2329,6 +2355,171 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {(isServerContext || isRemoteClient) && !callerMe?.isGuest && (
+                <div className="aqua-group-box">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <KeyRound size={13} />
+                      <strong>Connected App API Keys (OpenSubsonic / Mobile Clients)</strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      style={{ fontSize: 10.5, padding: '2px 8px' }}
+                      onClick={() => void loadMyApiKeys()}
+                    >
+                      <RefreshCw size={11} /> Refresh
+                    </button>
+                  </div>
+                  <p style={{ fontSize: 11, color: '#475569', margin: '0 0 8px' }}>
+                    Mint scoped <code>rtk_live_...</code> keys for Symfonium, Feishin, Tempo, or custom scripts. Keys inherit your live RBAC permissions and are shown only once at creation.
+                  </p>
+
+                  {mintedApiKeyToken && (
+                    <div className="aqua-banner info" style={{ marginBottom: 10, flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                      <div style={{ fontSize: 11, fontWeight: 700 }}>
+                        Copy your new API key now — it will not be shown again:
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <code style={{ flex: 1, fontSize: 11, padding: '4px 8px', background: '#fff', border: '1px solid #94a3b8', borderRadius: 4, userSelect: 'all', overflowX: 'auto' }}>
+                          {mintedApiKeyToken}
+                        </code>
+                        <button
+                          type="button"
+                          className="aqua-btn primary"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(mintedApiKeyToken);
+                            setStatusBanner('Copied new App API key to clipboard.');
+                          }}
+                        >
+                          Copy
+                        </button>
+                        <button
+                          type="button"
+                          className="aqua-btn"
+                          onClick={() => setMintedApiKeyToken(null)}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
+                    <input
+                      className="aqua-input"
+                      style={{ flex: '1 1 180px' }}
+                      placeholder="Client name (e.g., Symfonium Phone, Feishin)"
+                      value={apiKeyLabel}
+                      onChange={(e) => setApiKeyLabel(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="aqua-btn primary"
+                      disabled={apiKeyBusy || !apiKeyLabel.trim()}
+                      onClick={async () => {
+                        setApiKeyBusy(true);
+                        try {
+                          const res = await invokeForAccountScope<{ key: UserApiKeyRecord; plaintextToken: string }>(
+                            'apikeys:createMine',
+                            { label: apiKeyLabel.trim(), scopes: apiKeyScopes }
+                          );
+                          setMintedApiKeyToken(res.plaintextToken);
+                          setApiKeyLabel('');
+                          await loadMyApiKeys();
+                          setStatusBanner(`Created API key "${res.key.label}".`);
+                        } catch (err) {
+                          setStatusBanner(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setApiKeyBusy(false);
+                        }
+                      }}
+                    >
+                      Mint API Key
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 10, fontSize: 10.5 }}>
+                    {(['music:read', 'music:stream', 'music:scrobble', 'opensubsonic', 'playlists:write'] as const).map((scope) => {
+                      const checked = apiKeyScopes.includes(scope);
+                      const disabled = scope === 'playlists:write' && perms.playlists < 1;
+                      return (
+                        <label key={scope} style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1 }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={disabled}
+                            onChange={(e) => {
+                              setApiKeyScopes((prev) =>
+                                e.target.checked ? Array.from(new Set([...prev, scope])) : prev.filter((s) => s !== scope)
+                              );
+                            }}
+                          />
+                          <code>{scope}</code>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {apiKeys.length === 0 ? (
+                    <div style={{ fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>
+                      No App API keys minted yet.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {apiKeys.map((k) => (
+                        <div
+                          key={k.id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '5px 8px',
+                            borderRadius: 4,
+                            background: k.revokedAt ? '#f1f5f9' : 'rgba(255,255,255,0.75)',
+                            border: '1px solid #cbd5e1',
+                            fontSize: 11,
+                            opacity: k.revokedAt ? 0.65 : 1,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <strong>{k.label}</strong>{' '}
+                            <code style={{ fontSize: 10, color: '#475569' }}>{k.keyPrefix}…</code>{' '}
+                            <span style={{ fontSize: 10, color: '#64748b' }}>
+                              [{k.scopes.join(', ')}] •{' '}
+                              {k.revokedAt
+                                ? 'Revoked'
+                                : k.lastUsedAt
+                                ? `Last used ${new Date(k.lastUsedAt).toLocaleString()}`
+                                : 'Never used'}
+                            </span>
+                          </div>
+                          {!k.revokedAt && (
+                            <button
+                              type="button"
+                              className="aqua-btn"
+                              style={{ padding: '2px 8px', fontSize: 10, color: '#b91c1c', borderColor: '#fca5a5' }}
+                              onClick={async () => {
+                                try {
+                                  await invokeForAccountScope('apikeys:revokeMine', k.id);
+                                  await loadMyApiKeys();
+                                  setStatusBanner(`Revoked API key "${k.label}".`);
+                                } catch (err) {
+                                  setStatusBanner(err instanceof Error ? err.message : String(err));
+                                }
+                              }}
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 
@@ -3386,7 +3577,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     </select>
                   </div>
 
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginBottom: 12 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginBottom: 8 }}>
                     <input
                       type="checkbox"
                       checked={Boolean(serverHostForm.allowGuestRoadie)}
@@ -3394,6 +3585,43 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     />
                     <span>Allow unauthenticated Guest LAN playback with Roadie (read-only) permissions</span>
                   </label>
+
+                  <div style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 6, background: 'rgba(255,255,255,0.6)', border: '1px solid #c3ccd9' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginBottom: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={serverHostForm.openSubsonicEnabled !== false}
+                        onChange={(e) => updateServerHostField('openSubsonicEnabled', e.target.checked)}
+                      />
+                      <span>Enable OpenSubsonic <code>/rest/*</code> API (Symfonium, Feishin, Tempo)</span>
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 10.5, color: '#475569' }}>Endpoint URL:</span>
+                      <code style={{ fontSize: 10.5, padding: '2px 6px', borderRadius: 4, background: '#e2e8f0', color: '#0f172a' }}>
+                        {isRemoteClient
+                          ? `${normalizeServerUrl(getConfiguredRemoteServerUrl() || form.dockerServerUrl || '') || 'http://server'}/rest`
+                          : !hasElectronBridge && typeof window !== 'undefined'
+                          ? `${window.location.origin}/rest`
+                          : `http://127.0.0.1:${serverHostForm.lanServerPort || 3000}/rest`}
+                      </code>
+                      <button
+                        type="button"
+                        className="aqua-btn"
+                        style={{ padding: '2px 8px', fontSize: 10 }}
+                        onClick={() => {
+                          const endpoint = isRemoteClient
+                            ? `${normalizeServerUrl(getConfiguredRemoteServerUrl() || form.dockerServerUrl || '') || 'http://server'}/rest`
+                            : !hasElectronBridge && typeof window !== 'undefined'
+                            ? `${window.location.origin}/rest`
+                            : `http://127.0.0.1:${serverHostForm.lanServerPort || 3000}/rest`;
+                          void navigator.clipboard?.writeText(endpoint);
+                          setStatusBanner(`Copied OpenSubsonic endpoint: ${endpoint}`);
+                        }}
+                      >
+                        Copy URL
+                      </button>
+                    </div>
+                  </div>
 
                   {serverHostForm.authMode === 'local-accounts' && (
                     <div className="aqua-banner info">

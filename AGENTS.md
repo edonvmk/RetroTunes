@@ -38,3 +38,11 @@
 | Spec Document | Purpose |
 |---|---|
 | [`docs/specs/future/EPOD_SYNC_PROTOCOL.md`](docs/specs/future/EPOD_SYNC_PROTOCOL.md) | Unified `rtunes-sync-manifest/v1`, `rtunes-device-feedback/v1`, Zero-Login Desktop-Bridged USB Pairing (3-Mode Companion App), & Portable `.rtunes-device.json` Hardware Presets (`Y2 Reborn`, `Rockbox`, etc.) |
+| [`docs/specs/future/UNIFIED_API_V1_AND_SSO.md`](docs/specs/future/UNIFIED_API_V1_AND_SSO.md) | `v1.1+` convergence of Android Companion App & Desktop Remote Client onto `/api/v1/*` + SSO + scoped `rtk_live_...` keys |
+
+---
+
+## 4. Testing & Debug Docs (`docs/testing/`)
+- **Automated Suites:** `npm run test:smoke` ([`scripts/smoke-test.mjs`](scripts/smoke-test.mjs)) & `npm run test:full` ([`scripts/full-suite.mjs`](scripts/full-suite.mjs))
+- **Test-Sync Prompt & QA:** [`docs/testing/AI_TEST_SYNC_PROMPT.md`](docs/testing/AI_TEST_SYNC_PROMPT.md), [`docs/testing/HUMAN_QA_CHECKLIST.md`](docs/testing/HUMAN_QA_CHECKLIST.md), [`docs/testing/BUG_LOG.md`](docs/testing/BUG_LOG.md)
+- **Spec Lifecycle:** Active future specs live in `docs/specs/future/`; implemented specs move to `docs/specs/completed/`.

@@ -195,6 +195,8 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavSelection>({ kind: 'music' });
   const [viewMode, setViewMode] = useState<'coverflow' | 'list' | 'grid'>('coverflow');
   const [searchQuery, setSearchQuery] = useState('');
+  const searchQueryRef = useRef('');
+  searchQueryRef.current = searchQuery;
   const [tracks, setTracks] = useState<TrackRow[]>([]);
   const [videos, setVideos] = useState<VideoRow[]>([]);
   const [books, setBooks] = useState<BookRow[]>([]);
@@ -749,15 +751,28 @@ export const App: React.FC = () => {
       setDevices(Array.isArray(devs) ? devs : []);
       setCacheStats(cStats);
 
+      const activeQ = q ?? searchQueryRef.current;
       const [trks, vids, bks, abs, phs] = await Promise.all([
-        invokeRpc<TrackRow[]>('tracks:search', q, 200000),
-        invokeRpc<VideoRow[]>('videos:search', q),
+        invokeRpc<TrackRow[]>('tracks:search', activeQ, 200000),
+        invokeRpc<VideoRow[]>('videos:search', activeQ),
         invokeRpc<BookRow[]>('books:list').catch(() => [] as BookRow[]),
         invokeRpc<AudiobookRow[]>('audiobooks:list').catch(() => [] as AudiobookRow[]),
         invokeRpc<PhotoRow[]>('photos:list').catch(() => [] as PhotoRow[]),
       ]);
-      setTracks(trks);
-      setVideos(vids);
+      if (searchQueryRef.current === activeQ) {
+        setTracks(trks);
+        setVideos(vids);
+      } else {
+        const latestQ = searchQueryRef.current;
+        const [latestTrks, latestVids] = await Promise.all([
+          invokeRpc<TrackRow[]>('tracks:search', latestQ, 200000),
+          invokeRpc<VideoRow[]>('videos:search', latestQ),
+        ]);
+        if (searchQueryRef.current === latestQ) {
+          setTracks(latestTrks);
+          setVideos(latestVids);
+        }
+      }
       setBooks(bks);
       setAudiobooks(abs);
       setPhotos(phs);
@@ -766,14 +781,15 @@ export const App: React.FC = () => {
     }
   };
 
-  const refreshAllData = (q = searchQuery): Promise<void> => {
+  const refreshAllData = (q?: string): Promise<void> => {
+    const resolvedQ = q !== undefined ? q : searchQueryRef.current;
     if (refreshInFlightRef.current) {
-      refreshQueuedQueryRef.current = q;
+      refreshQueuedQueryRef.current = resolvedQ;
       return refreshInFlightRef.current;
     }
     const p = (async () => {
       try {
-        await runRefreshAllData(q);
+        await runRefreshAllData(resolvedQ);
         while (refreshQueuedQueryRef.current !== null) {
           const nextQ = refreshQueuedQueryRef.current;
           refreshQueuedQueryRef.current = null;
@@ -900,9 +916,14 @@ export const App: React.FC = () => {
       if (batchRefreshInFlight || now - lastBatchRefreshAt < 8000) return;
       lastBatchRefreshAt = now;
       batchRefreshInFlight = true;
+      const activeQ = searchQueryRef.current;
       void Promise.all([
-        invokeRpc<TrackRow[]>('tracks:search', searchQuery, 200000).then(setTracks),
-        invokeRpc<VideoRow[]>('videos:search', searchQuery).then(setVideos),
+        invokeRpc<TrackRow[]>('tracks:search', activeQ, 200000).then((trks) => {
+          if (searchQueryRef.current === activeQ) setTracks(trks);
+        }),
+        invokeRpc<VideoRow[]>('videos:search', activeQ).then((vids) => {
+          if (searchQueryRef.current === activeQ) setVideos(vids);
+        }),
       ]).finally(() => {
         batchRefreshInFlight = false;
       });
@@ -1110,13 +1131,16 @@ export const App: React.FC = () => {
       isInitialSearchMountRef.current = false;
       return;
     }
+    const targetQ = searchQuery;
     const timer = setTimeout(async () => {
       const [trks, vids] = await Promise.all([
-        invokeRpc<TrackRow[]>('tracks:search', searchQuery, 200000),
-        invokeRpc<VideoRow[]>('videos:search', searchQuery),
+        invokeRpc<TrackRow[]>('tracks:search', targetQ, 200000),
+        invokeRpc<VideoRow[]>('videos:search', targetQ),
       ]);
-      setTracks(trks);
-      setVideos(vids);
+      if (searchQueryRef.current === targetQ) {
+        setTracks(trks);
+        setVideos(vids);
+      }
     }, 120);
     return () => clearTimeout(timer);
   }, [searchQuery]);

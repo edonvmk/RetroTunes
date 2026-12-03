@@ -31,4 +31,5 @@
   - `npm run build:server` (`tsc -p tsconfig.electron.json`)
   - `npx vite build`
   - `npm run test:smoke` (runs `scripts/smoke-test.mjs` against isolated temp dirs and ephemeral ports with `ELECTRON_RUN_AS_NODE=1` and Electron imports blocked — must exit `0` across all suites).
-- **Smoke Extension Rule:** Every new backend RBAC permission, SQLite schema migration, vault/crypto rule, or settings isolation rule **must** add assertions to `scripts/smoke-test.mjs`.
+  - `npm run test:full` (runs `scripts/full-suite.mjs` — head-to-toe multi-mode CLI boot matrix, synthetic media indexing, `/track` byte-range streaming, Sonic pool & 3-engine + Tier 4 AST `eGenius`, 4-tier RBAC & vault isolation audit, and OpenSubsonic `/rest/*` compliance).
+- **Smoke & Testing Sync Rule:** Every new backend RBAC permission, SQLite schema migration, vault/crypto rule, or settings isolation rule **must** add assertions to `scripts/smoke-test.mjs` and `scripts/full-suite.mjs`. See [`docs/testing/AI_TEST_SYNC_PROMPT.md`](../testing/AI_TEST_SYNC_PROMPT.md), [`docs/testing/BUG_LOG.md`](../testing/BUG_LOG.md), and [`docs/testing/HUMAN_QA_CHECKLIST.md`](../testing/HUMAN_QA_CHECKLIST.md).

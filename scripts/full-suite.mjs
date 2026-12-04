@@ -509,8 +509,8 @@ async function main() {
     'Smart Playlist last_played in_last 1 day must include Symfonium-scrobbled track'
   );
   assert.ok(
-    srvLogs.stdout.includes('OPENSUBSONIC') && !srvLogs.stdout.includes(rawApiKey),
-    'OPENSUBSONIC logs must be emitted and redact rawApiKey'
+    srvLogs.stdout.includes('[opensubsonic]') && !srvLogs.stdout.includes(rawApiKey),
+    'API [opensubsonic] logs must be emitted and redact rawApiKey'
   );
 
   const osStream = await fetch(`${serverUrl}/rest/stream?id=${firstTrack.id}&apiKey=${encodeURIComponent(rawApiKey)}`, {

@@ -8,20 +8,49 @@ export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
 export type LogSubsystem =
   | 'SYSTEM'
   | 'DB'
-  | 'INDEXER'
-  | 'IMPORT'
+  | 'LIBRARY'
+  | 'PLAYBACK'
   | 'CACHE'
   | 'TRANSCODE'
   | 'DEVICE_SYNC'
+  | 'AUTH_OIDC'
+  | 'API'
+  | 'IPC'
+  | 'INTEGRATIONS';
+
+export type LegacyLogSubsystem =
+  | LogSubsystem
+  | 'INDEXER'
+  | 'IMPORT'
   | 'SMART_PLAYLIST'
+  | 'OPENSUBSONIC'
   | 'LISTENBRAINZ'
   | 'LRCLIB'
-  | 'ARR_STORE'
-  | 'AUTH_OIDC'
-  | 'PLAYBACK'
-  | 'IPC'
-  | 'API'
-  | 'OPENSUBSONIC';
+  | 'ARR_STORE';
+
+const SUBSYSTEM_ALIAS_MAP: Record<string, { subsystem: LogSubsystem; defaultComponent?: string }> = {
+  INDEXER: { subsystem: 'LIBRARY', defaultComponent: 'scanner' },
+  IMPORT: { subsystem: 'LIBRARY', defaultComponent: 'import' },
+  SMART_PLAYLIST: { subsystem: 'PLAYBACK', defaultComponent: 'smart_playlist' },
+  OPENSUBSONIC: { subsystem: 'API', defaultComponent: 'opensubsonic' },
+  LISTENBRAINZ: { subsystem: 'INTEGRATIONS', defaultComponent: 'listenbrainz' },
+  LRCLIB: { subsystem: 'INTEGRATIONS', defaultComponent: 'lrclib' },
+  ARR_STORE: { subsystem: 'INTEGRATIONS', defaultComponent: 'store_arr' },
+};
+
+function normalizeSubsystem(
+  raw: LegacyLogSubsystem,
+  component?: string
+): { subsystem: LogSubsystem; component?: string } {
+  const mapped = SUBSYSTEM_ALIAS_MAP[raw];
+  if (mapped) {
+    return {
+      subsystem: mapped.subsystem,
+      component: component || mapped.defaultComponent,
+    };
+  }
+  return { subsystem: raw as LogSubsystem, component };
+}
 
 export interface LogEntry {
   id: number;
@@ -30,6 +59,7 @@ export interface LogEntry {
   sessionId?: string;
   level: LogLevel;
   subsystem: LogSubsystem;
+  component?: string;
   message: string;
   details?: unknown;
   durationMs?: number;
@@ -115,13 +145,15 @@ class DiagnosticLogger {
 
   public log(
     level: LogLevel,
-    subsystem: LogSubsystem,
+    rawSubsystem: LegacyLogSubsystem,
     message: string,
     details?: unknown,
-    durationMs?: number
+    durationMs?: number,
+    rawComponent?: string
   ): LogEntry {
     const now = new Date();
     const formattedTime = formatLocalDateTime(now);
+    const { subsystem, component } = normalizeSubsystem(rawSubsystem, rawComponent);
     const sanitized = this.sanitizeDetails(details);
     const entry: LogEntry = {
       id: this.nextId++,
@@ -130,6 +162,7 @@ class DiagnosticLogger {
       sessionId: this.sessionId,
       level,
       subsystem,
+      ...(component ? { component } : {}),
       message,
       ...(sanitized !== undefined ? { details: sanitized } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
@@ -143,7 +176,8 @@ class DiagnosticLogger {
     const durationStr = durationMs !== undefined ? ` (${durationMs}ms)` : '';
     const detailStr =
       sanitized !== undefined ? ` | ${JSON.stringify(sanitized)}` : '';
-    const formattedLine = `[${formattedTime}] [${level.padEnd(5)}] [${subsystem.padEnd(14)}] ${message}${durationStr}${detailStr}\n`;
+    const compStr = component ? ` [${component}]` : '';
+    const formattedLine = `[${formattedTime}] [${level.padEnd(5)}] ${subsystem}${compStr} ${message}${durationStr}${detailStr}\n`;
 
     // Console output (keep stdout pure JSON when CLI --json is requested)
     if (level === 'ERROR' || process.argv.includes('--json')) {
@@ -181,20 +215,20 @@ class DiagnosticLogger {
     }
   }
 
-  public debug(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number) {
-    return this.log('DEBUG', subsystem, message, details, durationMs);
+  public debug(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+    return this.log('DEBUG', subsystem, message, details, durationMs, component);
   }
 
-  public info(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number) {
-    return this.log('INFO', subsystem, message, details, durationMs);
+  public info(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+    return this.log('INFO', subsystem, message, details, durationMs, component);
   }
 
-  public warn(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number) {
-    return this.log('WARN', subsystem, message, details, durationMs);
+  public warn(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+    return this.log('WARN', subsystem, message, details, durationMs, component);
   }
 
-  public error(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number) {
-    return this.log('ERROR', subsystem, message, details, durationMs);
+  public error(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+    return this.log('ERROR', subsystem, message, details, durationMs, component);
   }
 
   public getEntries(filter?: {

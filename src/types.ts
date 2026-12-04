@@ -747,20 +747,15 @@ export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
 export type LogSubsystem =
   | 'SYSTEM'
   | 'DB'
-  | 'INDEXER'
-  | 'IMPORT'
+  | 'LIBRARY'
+  | 'PLAYBACK'
   | 'CACHE'
   | 'TRANSCODE'
   | 'DEVICE_SYNC'
-  | 'SMART_PLAYLIST'
-  | 'LISTENBRAINZ'
-  | 'LRCLIB'
-  | 'ARR_STORE'
   | 'AUTH_OIDC'
-  | 'PLAYBACK'
-  | 'IPC'
   | 'API'
-  | 'OPENSUBSONIC';
+  | 'IPC'
+  | 'INTEGRATIONS';
 
 export interface LogEntry {
   id: number;
@@ -769,6 +764,7 @@ export interface LogEntry {
   sessionId?: string;
   level: LogLevel;
   subsystem: LogSubsystem;
+  component?: string;
   message: string;
   details?: unknown;
   durationMs?: number;

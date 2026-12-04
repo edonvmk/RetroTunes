@@ -14,6 +14,12 @@
 5. **Late-2000s Snow Leopard Aqua UI & Brand Purity:** Follow 2009 Mac OS X Aqua & Brushed Metal styling (`src/styles/rtunes.css`). Strictly forbid flat Tailwind dark cards, inline row pill clutter, or legacy trademarked names anywhere in code/UI — always use **RetroTunes**, **rTunes**, **rTunes Store**, and **ePod**.
 6. **Mandatory FOSS Credits Rule:** Any commit adding an `npm` package, external CLI sidecar, protocol library, or external API integration must update [`CREDITS.md`](CREDITS.md) and `src/components/AboutCreditsModal.tsx`.
 7. **Verification Gate:** Before committing/pushing, verify `npm run typecheck`, `npm run build:server`, `npx vite build`, and `npm run test:smoke` all exit `0`.
+8. **Mandatory Structured Logging Rule:** Every new background process, RPC handler, API route, or engine **must** emit structured logs via `electron/logger.ts` with redacted credentials and actionable state transitions, mapped to the 11 consolidated `LogSubsystem` categories (`SYSTEM`, `DB`, `LIBRARY`, `PLAYBACK`, `CACHE`, `TRANSCODE`, `DEVICE_SYNC`, `AUTH_OIDC`, `API`, `IPC`, `INTEGRATIONS`) plus a lowercase `component` sub-tag (e.g., `API` + `opensubsonic`, `LIBRARY` + `sonic`).
+9. **Versioning & Release Governance (`main`-Only Version Bumps):**
+   - `X.0.0` (Major): Major program changes, full UI overhauls, massive engine overhauls/rewrites, or major new features.
+   - `0.X.0` (Minor): New features, major bug fixes, UI/UX changes, smaller engines, or smaller engine rewrites.
+   - `0.0.X` (Patch): Hotfixes, patches, and targeted repairs.
+   - **Strict Rule:** Version numbers (`package.json`, server version strings, and Git tags) are **NEVER** bumped on `dev` or feature branches — **only** when merging/pushing a verified milestone to `origin main`.
 
 ---
 

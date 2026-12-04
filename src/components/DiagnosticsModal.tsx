@@ -19,20 +19,15 @@ interface DiagnosticsModalProps {
 const SUBSYSTEMS: LogSubsystem[] = [
   'SYSTEM',
   'DB',
-  'INDEXER',
-  'IMPORT',
+  'LIBRARY',
+  'PLAYBACK',
   'CACHE',
   'TRANSCODE',
   'DEVICE_SYNC',
-  'SMART_PLAYLIST',
-  'LISTENBRAINZ',
-  'LRCLIB',
-  'ARR_STORE',
   'AUTH_OIDC',
-  'PLAYBACK',
-  'IPC',
   'API',
-  'OPENSUBSONIC',
+  'IPC',
+  'INTEGRATIONS',
 ];
 
 type LogCopyFormat = 'formatted' | 'json';
@@ -87,6 +82,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [levelFilter, setLevelFilter] = useState<string>('');
   const [subsystemFilter, setSubsystemFilter] = useState<string>('');
+  const [componentFilter, setComponentFilter] = useState<string>('');
   const [search, setSearch] = useState<string>('');
   const [copyFormat, setCopyFormat] = useState<LogCopyFormat>(() => {
     try {
@@ -319,7 +315,10 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
             <select
               className="aqua-input"
               value={subsystemFilter}
-              onChange={(e) => setSubsystemFilter(e.target.value)}
+              onChange={(e) => {
+                setSubsystemFilter(e.target.value);
+                setComponentFilter('');
+              }}
             >
               <option value="">All Subsystems</option>
               {SUBSYSTEMS.map((s) => (
@@ -328,6 +327,32 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                 </option>
               ))}
             </select>
+
+            {(() => {
+              const comps = Array.from(
+                new Set(
+                  entries
+                    .filter((e) => !subsystemFilter || e.subsystem === subsystemFilter)
+                    .map((e) => e.component)
+                    .filter((c): c is string => Boolean(c))
+                )
+              ).sort();
+              if (comps.length === 0) return null;
+              return (
+                <select
+                  className="aqua-input"
+                  value={componentFilter}
+                  onChange={(e) => setComponentFilter(e.target.value)}
+                >
+                  <option value="">All Components</option>
+                  {comps.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              );
+            })()}
 
             <select
               className="aqua-input"

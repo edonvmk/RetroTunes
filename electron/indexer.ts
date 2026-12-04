@@ -13,7 +13,7 @@ import {
   TrackRow,
 } from './db';
 import { AppProfile, getSettings, isServerProfile } from './settings';
-import { logger, LogSubsystem } from './logger';
+import { logger } from './logger';
 import { rebuildGenreMatrix } from './egenius/genreMatrix';
 import { runBackgroundSonicAnalysis } from './sonicAnalyzer';
 import {
@@ -535,7 +535,7 @@ export async function runLibraryScan(
   totalVideoScanned: number;
 }> {
   const isCustomImport = Boolean(customPaths && customPaths.length > 0);
-  const scanLogSubsystem: LogSubsystem = isCustomImport ? 'IMPORT' : 'INDEXER';
+  const scanLogSubsystem = isCustomImport ? 'IMPORT' : 'INDEXER';
 
   if (currentProgress.running) {
     logger.warn(scanLogSubsystem, 'Library scan requested while another scan is already running.');

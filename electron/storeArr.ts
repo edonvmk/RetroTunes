@@ -1151,6 +1151,34 @@ async function dispatchStoreRequestExternal(
 
     if (!postRes.ok) {
       const errText = await postRes.text();
+      const fAlbumId = (postBody as Record<string, unknown>).foreignAlbumId;
+      if (postRes.status === 400 && /already been added|ForeignAlbumId/i.test(errText) && fAlbumId) {
+        const lookupExisting = await fetch(
+          `${base}/api/v1/album?foreignAlbumId=${encodeURIComponent(String(fAlbumId))}`,
+          { headers: { 'X-Api-Key': apiKey, Accept: 'application/json' } }
+        );
+        if (lookupExisting.ok) {
+          const existingList = (await lookupExisting.json()) as Array<{ id?: number }>;
+          const existingId = Array.isArray(existingList) ? existingList.find((a) => Number(a.id) > 0)?.id : undefined;
+          if (existingId) {
+            await fetch(`${base}/api/v1/album/monitor`, {
+              method: 'PUT',
+              headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ albumIds: [existingId], monitored: true }),
+            });
+            await fetch(`${base}/api/v1/command`, {
+              method: 'POST',
+              headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: 'AlbumSearch', albumIds: [existingId] }),
+            });
+            return {
+              service: 'lidarr',
+              payloadJson: JSON.stringify({ promotedAlbumId: existingId, monitored: true }),
+              message: `"${item.title}" by ${item.subtitle} promoted to Monitored & search triggered.`,
+            };
+          }
+        }
+      }
       throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
     }
 
@@ -1209,6 +1237,34 @@ async function dispatchStoreRequestExternal(
 
     if (!postRes.ok) {
       const errText = await postRes.text();
+      const fAlbumId = (postBody as Record<string, unknown>).foreignAlbumId;
+      if (postRes.status === 400 && /already been added|ForeignAlbumId/i.test(errText) && fAlbumId) {
+        const lookupExisting = await fetch(
+          `${base}/api/v1/album?foreignAlbumId=${encodeURIComponent(String(fAlbumId))}`,
+          { headers: { 'X-Api-Key': apiKey, Accept: 'application/json' } }
+        );
+        if (lookupExisting.ok) {
+          const existingList = (await lookupExisting.json()) as Array<{ id?: number }>;
+          const existingId = Array.isArray(existingList) ? existingList.find((a) => Number(a.id) > 0)?.id : undefined;
+          if (existingId) {
+            await fetch(`${base}/api/v1/album/monitor`, {
+              method: 'PUT',
+              headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ albumIds: [existingId], monitored: true }),
+            });
+            await fetch(`${base}/api/v1/command`, {
+              method: 'POST',
+              headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: 'AlbumSearch', albumIds: [existingId] }),
+            });
+            return {
+              service: 'lidarr',
+              payloadJson: JSON.stringify({ promotedAlbumId: existingId, monitored: true }),
+              message: `"${item.title}" by ${item.subtitle} promoted to Monitored & search triggered.`,
+            };
+          }
+        }
+      }
       throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
     }
 
@@ -1270,6 +1326,34 @@ async function dispatchStoreRequestExternal(
 
     if (!postRes.ok) {
       const errText = await postRes.text();
+      const fAlbumId = (postBody as Record<string, unknown>).foreignAlbumId;
+      if (postRes.status === 400 && /already been added|ForeignAlbumId/i.test(errText) && fAlbumId) {
+        const lookupExisting = await fetch(
+          `${base}/api/v1/album?foreignAlbumId=${encodeURIComponent(String(fAlbumId))}`,
+          { headers: { 'X-Api-Key': apiKey, Accept: 'application/json' } }
+        );
+        if (lookupExisting.ok) {
+          const existingList = (await lookupExisting.json()) as Array<{ id?: number }>;
+          const existingId = Array.isArray(existingList) ? existingList.find((a) => Number(a.id) > 0)?.id : undefined;
+          if (existingId) {
+            await fetch(`${base}/api/v1/album/monitor`, {
+              method: 'PUT',
+              headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ albumIds: [existingId], monitored: true }),
+            });
+            await fetch(`${base}/api/v1/command`, {
+              method: 'POST',
+              headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: 'AlbumSearch', albumIds: [existingId] }),
+            });
+            return {
+              service: 'lidarr',
+              payloadJson: JSON.stringify({ promotedAlbumId: existingId, monitored: true }),
+              message: `"${item.title}" by ${item.subtitle} promoted to Monitored & search triggered.`,
+            };
+          }
+        }
+      }
       throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
     }
 

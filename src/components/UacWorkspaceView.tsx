@@ -362,6 +362,18 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
   const [statusBanner, setStatusBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [addMemberUserId, setAddMemberUserId] = useState<string>('');
+  const [guestRoadieEnabled, setGuestRoadieEnabled] = useState<boolean>(false);
+  const [wanGuestRoadieEnabled, setWanGuestRoadieEnabled] = useState<boolean>(false);
+
+  useEffect(() => {
+    void invokeRpc<{ allowGuestRoadie?: boolean; allowWanGuestRoadie?: boolean }>('settings:get')
+      .then((cfg) => {
+        if (!cfg) return;
+        setGuestRoadieEnabled(Boolean(cfg.allowGuestRoadie));
+        setWanGuestRoadieEnabled(Boolean(cfg.allowWanGuestRoadie));
+      })
+      .catch(() => {});
+  }, []);
 
   // All Users state
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null);
@@ -993,6 +1005,77 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
       {/* VIEW 1: ROLE POLICY + MEMBERS */}
       {selection.kind === 'uac_role' && activeRole && (
         <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          {/* Passwordless Guest Access (Roadie) Control Card */}
+          <div
+            style={{
+              padding: '8px 12px',
+              background: '#eef2f7',
+              borderBottom: '1px solid #c3cbd7',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 700, cursor: canManageUac ? 'pointer' : 'not-allowed' }}>
+                <input
+                  type="checkbox"
+                  disabled={!canManageUac}
+                  checked={guestRoadieEnabled}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setGuestRoadieEnabled(next);
+                    try {
+                      await invokeRpc('settings:save', { allowGuestRoadie: next });
+                      setStatusBanner({
+                        ok: true,
+                        text: next
+                          ? 'Enabled Passwordless Guest Access (Roadie) for LAN clients.'
+                          : 'Disabled Passwordless Guest Access (Roadie).',
+                      });
+                    } catch (err) {
+                      setGuestRoadieEnabled(!next);
+                      setStatusBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                    }
+                  }}
+                />
+                <span>Enable Passwordless Guest Access (<code>Roadie</code>)</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 600, cursor: canManageUac && guestRoadieEnabled ? 'pointer' : 'not-allowed', opacity: guestRoadieEnabled ? 1 : 0.55 }}>
+                <input
+                  type="checkbox"
+                  disabled={!canManageUac || !guestRoadieEnabled}
+                  checked={wanGuestRoadieEnabled}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setWanGuestRoadieEnabled(next);
+                    try {
+                      await invokeRpc('settings:save', { allowWanGuestRoadie: next });
+                      setStatusBanner({
+                        ok: true,
+                        text: next
+                          ? 'WAN Passwordless Guest Access enabled (unauthenticated external IPs map to Roadie).'
+                          : 'Restricted Passwordless Guest Access to LAN / Private / Tailscale IPs only.',
+                      });
+                    } catch (err) {
+                      setWanGuestRoadieEnabled(!next);
+                      setStatusBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                    }
+                  }}
+                />
+                <span>Allow WAN Guest Access (outside LAN/Tailscale)</span>
+              </label>
+            </div>
+            <div style={{ fontSize: 10.5, color: '#475569' }}>
+              Maps unauthenticated LAN clients directly to the <strong>Roadie</strong> role matrix below (zero password or host OS account). Every permission in the <code>Roadie</code> role controls what passwordless guests can see and do.
+            </div>
+            {guestRoadieEnabled && wanGuestRoadieEnabled && (
+              <div className="aqua-banner warn" style={{ padding: '4px 8px', fontSize: 10.5 }}>
+                Warning: WAN Guest Access is enabled — unauthenticated external IPs can browse/stream using Roadie permissions.
+              </div>
+            )}
+          </div>
+
           {/* Role strip */}
           <div
             style={{
@@ -1457,6 +1540,26 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
                       onClick={() => void handleGenerateResetCode(selectedUser)}
                     >
                       <KeyRound size={11} /> Generate Reset Code
+                    </button>
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      onClick={async () => {
+                        try {
+                          const res = await invokeRpc<{ sessionsRevoked: number; keysRevoked: number }>(
+                            'uac:revokeUserSessions',
+                            selectedUser.id
+                          );
+                          setStatusBanner({
+                            ok: true,
+                            text: `Revoked ${res.sessionsRevoked} session(s) and ${res.keysRevoked} API key(s) for @${selectedUser.username}.`,
+                          });
+                        } catch (err) {
+                          setStatusBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
+                        }
+                      }}
+                    >
+                      Revoke Sessions
                     </button>
                     {selectedUser.id !== callerMe.user?.id && (
                       <button

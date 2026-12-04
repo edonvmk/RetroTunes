@@ -19,7 +19,9 @@ export type LogSubsystem =
   | 'ARR_STORE'
   | 'AUTH_OIDC'
   | 'PLAYBACK'
-  | 'IPC';
+  | 'IPC'
+  | 'API'
+  | 'OPENSUBSONIC';
 
 export interface LogEntry {
   id: number;

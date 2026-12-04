@@ -1,5 +1,6 @@
 import path from 'path';
 import { getCoreDb, getLibraryRevision, getVideoDb, PlaylistRow, TrackRow, VideoRow } from './db';
+import { getCallerContext } from './auth/callerContext';
 import { logger } from './logger';
 import { getMatchingArtistsForSceneFilter, listAllMatrixGenres } from './egenius/genreMatrix';
 
@@ -180,6 +181,13 @@ function getColumnExpr(field: SmartField): string {
       return '(CASE WHEN COALESCE(play_count, 0) = 0 THEN 1 ELSE 0 END)';
     case 'is_hd_audio':
       return "(CASE WHEN LOWER(COALESCE(format, '')) IN ('flac','alac','wav','aiff','dsf') OR COALESCE(bitrate, 0) >= 900 THEN 1 ELSE 0 END)";
+    case 'last_played': {
+      const uid = getCallerContext().userId;
+      if (uid !== null) {
+        return `COALESCE((SELECT uts.last_played_at FROM user_track_state uts WHERE uts.track_uid = tracks.track_uid AND uts.user_id = ${Number(uid)}), tracks.last_played)`;
+      }
+      return 'tracks.last_played';
+    }
     default:
       return field;
   }

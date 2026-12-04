@@ -479,7 +479,39 @@ async function main() {
   assert.strictEqual((await osGet('star', `&id=${firstTrack.id}`)).sub?.status, 'ok');
   assert.strictEqual((await osGet('unstar', `&id=${firstTrack.id}`)).sub?.status, 'ok');
   assert.strictEqual((await osGet('setRating', `&id=${firstTrack.id}&rating=5`)).sub?.status, 'ok');
-  assert.strictEqual((await osGet('scrobble', `&id=${firstTrack.id}&submission=true`)).sub?.status, 'ok');
+  const secNow = Math.floor(Date.now() / 1000);
+  assert.strictEqual((await osGet('scrobble.view', `&id=${firstTrack.id}&time=${secNow}`)).sub?.status, 'ok');
+
+  // Verify Smart Playlist "last_played in_last 1 day" includes the scrobbled track
+  const recentPlRes = await rpc(
+    serverUrl,
+    'playlists:save',
+    [
+      {
+        name: 'Recent Plays Smoke',
+        isSmart: true,
+        mediaType: 'music',
+        smartRules: {
+          id: 'root',
+          logic: 'AND',
+          conditions: [{ id: 'c1', field: 'last_played', operator: 'in_last', value: 1 }],
+        },
+      },
+    ],
+    bandToken
+  );
+  assert.strictEqual(recentPlRes.ok, true, 'Creating recent-plays smart playlist failed');
+  const recentPlId = Number(recentPlRes.data);
+  await rpc(serverUrl, 'playlists:regenerate', [recentPlId], bandToken);
+  const recentTracksRes = await rpc(serverUrl, 'playlists:getTracks', [recentPlId], bandToken);
+  assert.ok(
+    (recentTracksRes.data || []).some((t) => t.id === firstTrack.id),
+    'Smart Playlist last_played in_last 1 day must include Symfonium-scrobbled track'
+  );
+  assert.ok(
+    srvLogs.stdout.includes('OPENSUBSONIC') && !srvLogs.stdout.includes(rawApiKey),
+    'OPENSUBSONIC logs must be emitted and redact rawApiKey'
+  );
 
   const osStream = await fetch(`${serverUrl}/rest/stream?id=${firstTrack.id}&apiKey=${encodeURIComponent(rawApiKey)}`, {
     headers: { Range: 'bytes=0-31' },
@@ -553,6 +585,35 @@ async function main() {
     headers: { 'X-Forwarded-For': '8.8.8.8' },
   });
   assert.strictEqual(wanUiRes.status, 403, 'restrictUiToLan=true must return 403 for WAN X-Forwarded-For on /');
+
+  // Guest Roadie LAN-only enforcement & login rate limiting
+  await rpc(
+    `http://127.0.0.1:${splitUiPort}`,
+    'settings:save',
+    [{ allowGuestRoadie: true, allowWanGuestRoadie: false }],
+    splitToken
+  );
+  const lanGuestMe = await fetch(`http://127.0.0.1:${splitUiPort}/api/auth/me`);
+  assert.strictEqual(lanGuestMe.status, 200, 'LAN unauthenticated request must succeed as Guest Roadie');
+  const wanGuestMe = await fetch(`http://127.0.0.1:${splitUiPort}/api/auth/me`, {
+    headers: { 'X-Forwarded-For': '8.8.8.8' },
+  });
+  assert.strictEqual(wanGuestMe.status, 401, 'WAN unauthenticated request must be denied (401) when allowWanGuestRoadie=false');
+
+  let got429 = false;
+  for (let i = 0; i < 12; i++) {
+    const lr = await fetch(`http://127.0.0.1:${splitUiPort}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.77' },
+      body: JSON.stringify({ username: 'splitadmin', password: 'wrong-password' }),
+    });
+    if (lr.status === 429) {
+      got429 = true;
+      break;
+    }
+  }
+  assert.strictEqual(got429, true, 'Expected 429 rate-limit response after repeated failed /api/auth/login attempts');
+
   await stopChild(splitChild);
   assertCleanLogs('split-port-server', splitLogs);
   logPass('5. Pass 8A Split-Port Mode (apiPort !== httpPort) & LAN-Only Web UI Gate (403 on WAN)');

@@ -939,3 +939,20 @@ export async function bootstrapEnvAdminIfNeeded(): Promise<boolean> {
   logger.info('SYSTEM', `Bootstrapped master Label account "${adminUser}" from RTUNES_ADMIN_USER.`);
   return true;
 }
+
+export function revokeAllUserSessionsAndKeys(userId: number): {
+  ok: true;
+  sessionsRevoked: number;
+  keysRevoked: number;
+} {
+  const db = getUsersDb();
+  const sessRes = db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  const keyRes = db
+    .prepare('UPDATE user_api_keys SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+    .run(Date.now(), userId);
+  return {
+    ok: true,
+    sessionsRevoked: sessRes.changes,
+    keysRevoked: keyRes.changes,
+  };
+}

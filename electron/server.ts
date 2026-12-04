@@ -109,6 +109,30 @@ function isPrivateOrLanIp(req: http.IncomingMessage): boolean {
 const activePinTokens = new Map<string, number>();
 const authentikTokenCache = new Map<string, { caller: CallerContext; expiresAt: number }>();
 const oidcUserinfoEndpointCache = new Map<string, string>();
+const authFailureWindow = new Map<string, number[]>();
+const AUTH_RATE_LIMIT_MAX = 10;
+const AUTH_RATE_LIMIT_WINDOW_MS = 60_000;
+
+function getClientIp(req: http.IncomingMessage): string {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (xff || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/i, '');
+}
+
+function isAuthRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const recent = (authFailureWindow.get(ip) || []).filter((t) => now - t < AUTH_RATE_LIMIT_WINDOW_MS);
+  if (recent.length === 0) authFailureWindow.delete(ip);
+  else authFailureWindow.set(ip, recent);
+  return recent.length >= AUTH_RATE_LIMIT_MAX;
+}
+
+function recordAuthFailure(ip: string): boolean {
+  const now = Date.now();
+  const recent = (authFailureWindow.get(ip) || []).filter((t) => now - t < AUTH_RATE_LIMIT_WINDOW_MS);
+  recent.push(now);
+  authFailureWindow.set(ip, recent);
+  return recent.length >= AUTH_RATE_LIMIT_MAX;
+}
 
 function extractBearerToken(req: http.IncomingMessage, reqUrl: URL): string {
   const authHeader = String(req.headers.authorization || '').trim();
@@ -229,7 +253,10 @@ async function resolveRequestCaller(
   }
 
   if (settings.allowGuestRoadie && getUserCount() > 0) {
-    return createGuestCallerContext();
+    if (settings.allowWanGuestRoadie || isPrivateOrLanIp(req)) {
+      return createGuestCallerContext();
+    }
+    return null;
   }
 
   if (!settings.authGateEnabled && (settings.authMode === 'standalone' || getUserCount() === 0)) {
@@ -241,7 +268,10 @@ async function resolveRequestCaller(
   }
 
   if (settings.authGateEnabled && settings.allowGuestRoadie) {
-    return createGuestCallerContext();
+    if (settings.allowWanGuestRoadie || isPrivateOrLanIp(req)) {
+      return createGuestCallerContext();
+    }
+    return null;
   }
 
   return null;
@@ -369,6 +399,30 @@ export function startUnifiedHttpServer(
       const reqUrl = new URL(req.url || '/', `http://${host || '127.0.0.1'}:${port}`);
       const reqPath = reqUrl.pathname;
 
+      if (reqPath.startsWith('/api/') && reqPath !== '/api/health') {
+        const startedAt = Date.now();
+        res.once('finish', () => {
+          const safeParams: Record<string, string> = {};
+          reqUrl.searchParams.forEach((v, k) => {
+            const lk = k.toLowerCase();
+            safeParams[k] =
+              lk === 'apikey' || lk === 'p' || lk === 't' || lk === 's' || lk === 'password' || lk === 'token'
+                ? '***REDACTED***'
+                : v;
+          });
+          logger.info(
+            'API',
+            `${req.method || 'GET'} ${reqPath} -> ${res.statusCode}`,
+            {
+              ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
+              userAgent: String(req.headers['user-agent'] || '').slice(0, 120),
+              params: safeParams,
+            },
+            Date.now() - startedAt
+          );
+        });
+      }
+
       const isUiOrAdminPath =
         reqPath === '/' ||
         reqPath === '/index.html' ||
@@ -493,6 +547,13 @@ export function startUnifiedHttpServer(
       }
 
       if (req.method === 'POST' && reqPath === '/api/auth/login') {
+        const clientIp = getClientIp(req);
+        if (isAuthRateLimited(clientIp)) {
+          logger.warn('AUTH_OIDC', 'Rate-limited repeated /api/auth/login attempts', { ip: clientIp });
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Too many failed login attempts. Try again in 60 seconds.' }));
+          return;
+        }
         try {
           const parsed = JSON.parse((await readJsonBody(req)) || '{}') as {
             username?: string;
@@ -503,6 +564,10 @@ export function startUnifiedHttpServer(
             String(parsed.password || '')
           );
           if (!result) {
+            const tripped = recordAuthFailure(clientIp);
+            if (tripped) {
+              logger.warn('AUTH_OIDC', 'Auth failure rate limit threshold reached', { ip: clientIp });
+            }
             res.writeHead(401, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'Invalid credentials or suspended account.' }));
             return;

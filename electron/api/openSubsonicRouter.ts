@@ -337,9 +337,37 @@ export async function handleOpenSubsonicRequest(
     return false;
   }
 
+  const startedAt = Date.now();
   const params = await parseSubsonicParams(req, reqUrl);
   const format: ResponseFormat =
     (params.get('f') || 'xml').toLowerCase() === 'json' ? 'json' : 'xml';
+
+  const safeParams: Record<string, string> = {};
+  params.forEach((v, k) => {
+    const lk = k.toLowerCase();
+    safeParams[k] =
+      lk === 'apikey' || lk === 'p' || lk === 't' || lk === 's' || lk === 'password' || lk === 'token'
+        ? '***REDACTED***'
+        : v;
+  });
+  let logUserId: number | null = null;
+  let logUsername = 'anonymous';
+  let logRoles: string[] = [];
+  res.once('finish', () => {
+    logger.info(
+      'OPENSUBSONIC',
+      `${req.method || 'GET'} ${reqPath} -> ${res.statusCode}`,
+      {
+        ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
+        client: params.get('c') || String(req.headers['user-agent'] || '').slice(0, 80),
+        userId: logUserId,
+        username: logUsername,
+        roles: logRoles,
+        params: safeParams,
+      },
+      Date.now() - startedAt
+    );
+  });
 
   const settings = getSettings();
   if (!isServerRole || settings.openSubsonicEnabled === false) {
@@ -363,6 +391,9 @@ export async function handleOpenSubsonicRequest(
   }
 
   const { caller, scopes } = auth;
+  logUserId = caller.userId;
+  logUsername = caller.username;
+  logRoles = caller.roles;
   const userId = caller.userId;
   const db = getCoreDb();
 
@@ -959,48 +990,72 @@ export async function handleOpenSubsonicRequest(
   }
 
   if (endpoint === 'scrobble') {
-    const tid = parseNumericTrackId(params.get('id') || '');
-    if (!tid) {
+    const rawIds = params.getAll('id');
+    const rawTimes = params.getAll('time');
+    const trackIds = rawIds
+      .map(parseNumericTrackId)
+      .filter((n): n is number => n !== null);
+    if (trackIds.length === 0) {
       sendSubsonicError(res, format, 10, 'Missing song id.');
-      return true;
-    }
-    const row = db
-      .prepare(
-        'SELECT id, track_uid, artist, title, album, mbid_recording, duration FROM tracks WHERE id = ?'
-      )
-      .get(tid) as TrackRow | undefined;
-    if (!row) {
-      sendSubsonicError(res, format, 70, 'Song not found.');
       return true;
     }
 
     const isSubmission = (params.get('submission') || 'true').toLowerCase() !== 'false';
-    if (!isSubmission) {
-      void submitNowPlaying(caller, row);
-      sendSubsonicResponse(res, format, {});
-      return true;
-    }
-
-    if (scopes && !scopes.includes('music:scrobble')) {
+    if (isSubmission && scopes && !scopes.includes('music:scrobble')) {
       sendSubsonicError(res, format, 50, 'API key lacks music:scrobble scope.');
       return true;
     }
 
-    if (userId !== null && row.track_uid) {
-      db.prepare(
-        `INSERT INTO user_track_state (user_id, track_uid, play_count, last_played_at)
-         VALUES (?, ?, 1, datetime('now'))
-         ON CONFLICT(user_id, track_uid) DO UPDATE SET
-           play_count = user_track_state.play_count + 1,
-           last_played_at = datetime('now')`
-      ).run(userId, row.track_uid);
-    } else {
-      db.prepare(
-        "UPDATE tracks SET play_count = play_count + 1, last_played = datetime('now') WHERE id = ?"
-      ).run(tid);
+    let updatedRows = 0;
+    for (let i = 0; i < trackIds.length; i++) {
+      const tid = trackIds[i];
+      const row = db
+        .prepare(
+          'SELECT id, track_uid, artist, title, album, mbid_recording, duration FROM tracks WHERE id = ?'
+        )
+        .get(tid) as TrackRow | undefined;
+      if (!row) continue;
+
+      if (!isSubmission) {
+        void submitNowPlaying(caller, row);
+        continue;
+      }
+
+      const rawTimeNum = Number(rawTimes[i] ?? rawTimes[0]);
+      const playedMs =
+        Number.isFinite(rawTimeNum) && rawTimeNum > 0
+          ? rawTimeNum > 1e12
+            ? rawTimeNum
+            : rawTimeNum * 1000
+          : Date.now();
+      const sqliteUtc = new Date(playedMs).toISOString().replace('T', ' ').slice(0, 19);
+
+      if (userId !== null && row.track_uid) {
+        const resUts = db
+          .prepare(
+            `INSERT INTO user_track_state (user_id, track_uid, play_count, last_played_at)
+             VALUES (?, ?, 1, ?)
+             ON CONFLICT(user_id, track_uid) DO UPDATE SET
+               play_count = user_track_state.play_count + 1,
+               last_played_at = excluded.last_played_at`
+          )
+          .run(userId, row.track_uid, sqliteUtc);
+        updatedRows += resUts.changes;
+      }
+      const resTrack = db
+        .prepare('UPDATE tracks SET play_count = play_count + 1, last_played = ? WHERE id = ?')
+        .run(sqliteUtc, tid);
+      updatedRows += resTrack.changes;
+
+      void recordUserPlay(caller, row);
     }
 
-    void recordUserPlay(caller, row);
+    logger.info('OPENSUBSONIC', `scrobble processed (submission=${isSubmission})`, {
+      userId,
+      trackIds,
+      submission: isSubmission,
+      updatedRows,
+    });
     sendSubsonicResponse(res, format, {});
     return true;
   }

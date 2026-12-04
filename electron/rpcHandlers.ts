@@ -56,6 +56,7 @@ import {
   listRoles,
   listUsers,
   resolvePersonalListenBrainzCredentials,
+  revokeAllUserSessionsAndKeys,
   setUserOverrides,
   setUserRoles,
   updateRole,
@@ -626,6 +627,7 @@ export function registerCoreRpcHandlers(
     'authGateEnabled',
     'authMode',
     'allowGuestRoadie',
+    'allowWanGuestRoadie',
     'openSubsonicEnabled',
     'authentikIssuerUrl',
     'authentikClientId',
@@ -1996,6 +1998,14 @@ export function registerCoreRpcHandlers(
       throw new ForbiddenError('Permission denied: requires approveStore permission.');
     }
     return rejectPendingStoreRequest(id, { userId: caller.userId, username: caller.username }, reason);
+  });
+
+  registerChannel('uac:revokeUserSessions', (userId: number) => {
+    const caller = getCallerContext();
+    if (!caller.isSuperAdmin && caller.permissions.manageUac < 1) {
+      throw new ForbiddenError('Permission denied: requires manageUac permission.');
+    }
+    return revokeAllUserSessionsAndKeys(Number(userId));
   });
 
   registerChannel('apikeys:listMine', () => {

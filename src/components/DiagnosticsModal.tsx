@@ -31,6 +31,8 @@ const SUBSYSTEMS: LogSubsystem[] = [
   'AUTH_OIDC',
   'PLAYBACK',
   'IPC',
+  'API',
+  'OPENSUBSONIC',
 ];
 
 type LogCopyFormat = 'formatted' | 'json';

@@ -79,12 +79,31 @@ const STATIC_MIME: Record<string, string> = {
 
 export interface UnifiedHttpServerOptions {
   port: number;
+  apiPort?: number;
   host: string;
   registry: Map<string, RpcHandlerFn>;
   serveStaticDist?: boolean;
   mountMedia?: boolean;
   appMode?: AppProfile;
   enforceAuthGate?: boolean;
+}
+
+function isPrivateOrLanIp(req: http.IncomingMessage): boolean {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const raw = xff || req.socket.remoteAddress || '';
+  const ip = raw.replace(/^::ffff:/i, '').toLowerCase();
+  if (!ip || ip === '::1' || ip === 'localhost') return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 127 || a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT 100.64.0.0/10
+  return false;
 }
 
 const activePinTokens = new Map<string, number>();
@@ -318,7 +337,7 @@ function resolveStaticDistDir(): string {
 
 export function startUnifiedHttpServer(
   options: UnifiedHttpServerOptions
-): Promise<{ server: http.Server; port: number }> {
+): Promise<{ server: http.Server; port: number; apiServer?: http.Server; apiPort?: number }> {
   const {
     port,
     host,
@@ -329,8 +348,11 @@ export function startUnifiedHttpServer(
   } = options;
   const distDir = resolveStaticDistDir();
 
-  return new Promise((resolve, reject) => {
-    const srv = http.createServer(async (req, res) => {
+  const handleRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    apiOnly = false
+  ): Promise<void> => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, Authorization');
@@ -346,6 +368,24 @@ export function startUnifiedHttpServer(
       const isServerRole = isServerProfile(effectiveAppMode);
       const reqUrl = new URL(req.url || '/', `http://${host || '127.0.0.1'}:${port}`);
       const reqPath = reqUrl.pathname;
+
+      const isUiOrAdminPath =
+        reqPath === '/' ||
+        reqPath === '/index.html' ||
+        reqPath.startsWith('/assets/') ||
+        reqPath === '/rpc';
+
+      if (apiOnly && isUiOrAdminPath) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Not found on API port' }));
+        return;
+      }
+
+      if (!apiOnly && settings.restrictUiToLan && isUiOrAdminPath && !isPrivateOrLanIp(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: Web UI & Admin RPC restricted to LAN / Private Network IPs.' }));
+        return;
+      }
 
       if (req.method === 'GET' && reqPath === '/api/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -744,6 +784,11 @@ export function startUnifiedHttpServer(
 
       res.writeHead(404);
       res.end('Not found');
+  };
+
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer((req, res) => {
+      void handleRequest(req, res, false);
     });
 
     srv.on('error', (err) => {
@@ -755,7 +800,24 @@ export function startUnifiedHttpServer(
       const addr = srv.address();
       const boundPort = addr && typeof addr === 'object' ? addr.port : port;
       logger.info('SYSTEM', `rTunes-Server listening on http://${host}:${boundPort}`);
-      resolve({ server: srv, port: boundPort });
+
+      const requestedApiPort = Number(options.apiPort) || 0;
+      if (requestedApiPort > 0 && requestedApiPort !== boundPort) {
+        const apiSrv = http.createServer((req, res) => {
+          void handleRequest(req, res, true);
+        });
+        apiSrv.on('error', (err) => {
+          logger.warn('SYSTEM', `API port listen error on ${host}:${requestedApiPort}`, { error: String(err) });
+        });
+        apiSrv.listen(requestedApiPort, host, () => {
+          const apiAddr = apiSrv.address();
+          const boundApiPort = apiAddr && typeof apiAddr === 'object' ? apiAddr.port : requestedApiPort;
+          logger.info('SYSTEM', `rTunes-Server API/Media listener on http://${host}:${boundApiPort}`);
+          resolve({ server: srv, port: boundPort, apiServer: apiSrv, apiPort: boundApiPort });
+        });
+      } else {
+        resolve({ server: srv, port: boundPort });
+      }
     });
   });
 }
@@ -818,6 +880,7 @@ export async function bootHeadlessServer(): Promise<void> {
 
   const started = await startUnifiedHttpServer({
     port,
+    apiPort: isServerRole ? Number(process.env.RTUNES_API_PORT || initialSettings.apiPort) || port : undefined,
     host,
     registry,
     serveStaticDist: runtime.webUiEnabled,

@@ -467,6 +467,18 @@ export async function runBackgroundSonicAnalysis(
     recomputeCsls?: boolean;
   } = {}
 ): Promise<SonicAnalysisRunResult> {
+  if (getSettings().sonicEnabled === false) {
+    const stats = getSonicAnalysisStats();
+    return {
+      ok: true,
+      skipped: true,
+      binaryAvailable: stats.binaryAvailable,
+      analyzed: 0,
+      failed: 0,
+      remaining: stats.pendingTracks,
+      cslsUpdated: 0,
+    };
+  }
   if (analysisRunning) {
     if (typeof options.workerCount === 'number') {
       updateSonicWorkerCount(options.workerCount);

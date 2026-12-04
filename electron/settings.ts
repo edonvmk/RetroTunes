@@ -253,6 +253,10 @@ export interface AppSettings {
   genreMapUseLastfm?: boolean;
   genreMapLastfmWeight?: number;
   lanServerPort?: number;
+  apiPort?: number;
+  restrictUiToLan?: boolean;
+  transcoderEnabled?: boolean;
+  sonicEnabled?: boolean;
   desktopServerWebUiEnabled?: boolean;
   desktopServerAutoOpenWebUi?: boolean;
   headlessAutoOpenBrowser?: boolean;
@@ -443,6 +447,10 @@ export function getDefaultSettings(): AppSettings {
     genreMapUseLastfm: false,
     genreMapLastfmWeight: 20,
     lanServerPort: 3000,
+    apiPort: 3000,
+    restrictUiToLan: false,
+    transcoderEnabled: true,
+    sonicEnabled: true,
     desktopServerWebUiEnabled: true,
     desktopServerAutoOpenWebUi: false,
     headlessAutoOpenBrowser: false,

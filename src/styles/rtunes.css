@@ -1139,3 +1139,49 @@ html,
   color: #1e40af;
   flex-shrink: 0;
 }
+
+/* Snow Leopard Aqua Pill Switch & Section Dimming */
+.aqua-pill-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid #8a95a6;
+  background: linear-gradient(180deg, #c2cad6 0%, #e4e8ef 55%, #f3f5f8 100%);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22), 0 1px 0 rgba(255, 255, 255, 0.85);
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.aqua-pill-switch.on {
+  border-color: #1b5ec7;
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 52%, #1d4ed8 100%);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.25), 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.aqua-pill-switch-thumb {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #ffffff 0%, #e2e8f0 100%);
+  border: 1px solid rgba(71, 85, 105, 0.45);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  transition: transform 150ms ease;
+}
+
+.aqua-pill-switch.on .aqua-pill-switch-thumb {
+  transform: translateX(16px);
+}
+
+.aqua-section-dimmed {
+  opacity: 0.52;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}

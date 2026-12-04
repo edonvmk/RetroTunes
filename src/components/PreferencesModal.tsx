@@ -28,7 +28,6 @@ import {
   RuntimeModeInfo,
   ScrobbleQueueStats,
   ServerSidebarVisibility,
-  SonicAnalysisRunResult,
   SonicAnalysisStats,
   SonicProgressEvent,
   UserApiKeyRecord,
@@ -118,6 +117,10 @@ const API_SETTINGS_KEYS: (keyof AppSettings)[] = [
 const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'appMode',
   'lanServerPort',
+  'apiPort',
+  'restrictUiToLan',
+  'transcoderEnabled',
+  'sonicEnabled',
   'desktopServerWebUiEnabled',
   'desktopServerAutoOpenWebUi',
   'headlessAutoOpenBrowser',
@@ -1179,10 +1182,39 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     onChangeField: <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => void,
     scope: 'local' | 'serverHost',
     useRemoteRpc: boolean
-  ) => (
+  ) => {
+    const transcoderOn = cfg.transcoderEnabled !== false;
+    const showHandbrake = Boolean(binaryStatus?.handbrake?.present);
+    const binaryRows = [
+      { key: 'ffmpegBinaryPath' as const, label: 'FFmpeg Binary Path:' },
+      { key: 'ffprobeBinaryPath' as const, label: 'FFprobe Binary Path:' },
+      ...(showHandbrake
+        ? [{ key: 'handbrakeBinaryPath' as const, label: 'HandBrakeCLI Binary Path (Optional):' }]
+        : []),
+    ];
+
+    return (
     <div className="aqua-group-box">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
-        <strong>Transcoder Binaries (FFmpeg, FFprobe &amp; HandBrakeCLI)</strong>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={transcoderOn}
+            aria-label="Toggle Transcoder"
+            className={`aqua-pill-switch ${transcoderOn ? 'on' : ''}`}
+            onClick={() => {
+              const next = !transcoderOn;
+              onChangeField('transcoderEnabled', next);
+              void invokeForServerScope(useRemoteRpc, 'settings:save', {
+                transcoderEnabled: next,
+              }).catch(() => {});
+            }}
+          >
+            <span className="aqua-pill-switch-thumb" />
+          </button>
+          <strong>Transcoder Binaries (FFmpeg &amp; FFprobe{showHandbrake ? ' & HandBrakeCLI' : ''})</strong>
+        </div>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <select
             className="aqua-input"
@@ -1246,65 +1278,75 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         </div>
       </div>
 
-      {[
-        { key: 'ffmpegBinaryPath' as const, label: 'FFmpeg Binary Path:' },
-        { key: 'ffprobeBinaryPath' as const, label: 'FFprobe Binary Path:' },
-        { key: 'handbrakeBinaryPath' as const, label: 'HandBrakeCLI Binary Path (Optional):' },
-      ].map((row) => (
-        <div key={row.key} style={{ marginBottom: 8 }}>
-          <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
-            {row.label}
-          </label>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <input
-              className="aqua-input"
-              style={{ flex: 1 }}
-              value={cfg[row.key] || ''}
-              onChange={(e) => onChangeField(row.key, e.target.value)}
-            />
-            {!useRemoteRpc && (
-              <button
-                type="button"
-                className="aqua-btn"
-                onClick={() => void browseFile(row.key, `Select ${row.label}`, scope)}
-              >
-                Browse...
-              </button>
-            )}
+      {!transcoderOn && (
+        <div className="aqua-banner warn" style={{ marginBottom: 10 }}>
+          {scope === 'serverHost'
+            ? 'Disabling the Transcoder turns off on-the-fly bitrate transcoding, server-side audio transcode caching, and server-side video conversion for devices. Direct lossless/MP3 streaming continues normally.'
+            : 'Disabling the Transcoder turns off local audio transcoding for SSD pre-caching and on-the-fly audio/video conversion when syncing to ePod/MP3 devices. Direct local playback and copy-only device sync continue normally.'}
+        </div>
+      )}
+
+      <div className={transcoderOn ? '' : 'aqua-section-dimmed'}>
+        {binaryRows.map((row) => (
+          <div key={row.key} style={{ marginBottom: 8 }}>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
+              {row.label}
+            </label>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <input
+                className="aqua-input"
+                style={{ flex: 1 }}
+                value={cfg[row.key] || ''}
+                onChange={(e) => onChangeField(row.key, e.target.value)}
+              />
+              {!useRemoteRpc && (
+                <button
+                  type="button"
+                  className="aqua-btn"
+                  onClick={() => void browseFile(row.key, `Select ${row.label}`, scope)}
+                >
+                  Browse...
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+
+        <div style={{ fontSize: 11, color: '#334155', display: 'flex', flexDirection: 'column', gap: 3, marginTop: 8 }}>
+          <div>
+            <strong>FFmpeg:</strong>{' '}
+            {binaryStatus?.ffmpeg?.present
+              ? `${binaryStatus.ffmpeg.version || 'Installed'} (${binaryStatus.ffmpeg.path})`
+              : 'Not found — click Check Now to auto-install'}
+          </div>
+          <div>
+            <strong>FFprobe:</strong>{' '}
+            {binaryStatus?.ffprobe?.present
+              ? `${binaryStatus.ffprobe.version || 'Installed'} (${binaryStatus.ffprobe.path})`
+              : 'Not found — click Check Now to auto-install'}
+          </div>
+          {showHandbrake && (
+            <div>
+              <strong>HandBrakeCLI:</strong>{' '}
+              {binaryStatus?.handbrake?.present
+                ? `${binaryStatus.handbrake.version || 'Installed'} (${binaryStatus.handbrake.path})`
+                : 'Not found — optional fallback'}
+            </div>
+          )}
+          <div style={{ color: '#64748b' }}>
+            <strong>Last Check:</strong>{' '}
+            {cfg.lastTranscoderUpdateCheckAt ? new Date(cfg.lastTranscoderUpdateCheckAt).toLocaleString() : 'Never'}
           </div>
         </div>
-      ))}
-
-      <div style={{ fontSize: 11, color: '#334155', display: 'flex', flexDirection: 'column', gap: 3, marginTop: 8 }}>
-        <div>
-          <strong>FFmpeg:</strong>{' '}
-          {binaryStatus?.ffmpeg?.present
-            ? `${binaryStatus.ffmpeg.version || 'Installed'} (${binaryStatus.ffmpeg.path})`
-            : 'Not found — click Check Now to auto-install'}
-        </div>
-        <div>
-          <strong>FFprobe:</strong>{' '}
-          {binaryStatus?.ffprobe?.present
-            ? `${binaryStatus.ffprobe.version || 'Installed'} (${binaryStatus.ffprobe.path})`
-            : 'Not found — click Check Now to auto-install'}
-        </div>
-        <div>
-          <strong>HandBrakeCLI:</strong>{' '}
-          {binaryStatus?.handbrake?.present
-            ? `${binaryStatus.handbrake.version || 'Installed'} (${binaryStatus.handbrake.path})`
-            : 'Not found — optional fallback'}
-        </div>
-        <div style={{ color: '#64748b' }}>
-          <strong>Last Check:</strong>{' '}
-          {cfg.lastTranscoderUpdateCheckAt ? new Date(cfg.lastTranscoderUpdateCheckAt).toLocaleString() : 'Never'}
-        </div>
+        {renderTestBadge('binaries')}
       </div>
-      {renderTestBadge('binaries')}
     </div>
-  );
+    );
+  };
 
   const renderSonicCard = (useRemoteRpc: boolean) => {
     const activeCfg = useRemoteRpc ? serverHostForm : form;
+    const sonicOn = activeCfg.sonicEnabled !== false;
     const totalCpus = sonicStats?.totalCpus || 2;
     const maxWorkers = sonicStats?.maxWorkers || Math.max(1, totalCpus - 1);
     const rawWorkers = activeCfg.sonicWorkerCount ?? sonicStats?.workerLimit ?? Math.min(2, maxWorkers);
@@ -1322,71 +1364,53 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     return (
       <div className="aqua-group-box">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span className={`status-dot ${sonicStats?.binaryAvailable ? 'green' : 'gray'}`} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={sonicOn}
+              aria-label="Toggle Sonic DNA"
+              className={`aqua-pill-switch ${sonicOn ? 'on' : ''}`}
+              onClick={() => {
+                const next = !sonicOn;
+                if (useRemoteRpc) updateServerHostField('sonicEnabled', next);
+                else updateField('sonicEnabled', next);
+                void invokeForServerScope(useRemoteRpc, 'settings:save', {
+                  sonicEnabled: next,
+                }).catch(() => {});
+                if (next && workerLimit >= 1) {
+                  void invokeForServerScope(useRemoteRpc, 'indexer:analyzeSonic', {
+                    continuous: true,
+                    workerCount: workerLimit,
+                  }).catch(() => {});
+                }
+              }}
+            >
+              <span className="aqua-pill-switch-thumb" />
+            </button>
+            <span className={`status-dot ${sonicOn && sonicStats?.binaryAvailable ? 'green' : 'gray'}`} />
             <strong>Background Sonic Analyzer (bliss-rs / Sonic DNA)</strong>
           </div>
-          {!(isServerContext && perms.rescanLibrary === 0 && !canManageServerSettings) && (
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              {isRunning ? (
-                <button
-                  type="button"
-                  className="aqua-btn"
-                  style={{ color: '#b91c1c', borderColor: '#fca5a5' }}
-                  onClick={async () => {
-                    await invokeForServerScope(useRemoteRpc, 'indexer:stopSonic');
-                    const refreshed = await invokeForServerScope<SonicAnalysisStats>(
-                      useRemoteRpc,
-                      'indexer:getSonicStats'
-                    );
-                    setSonicStats(refreshed);
-                    setRunningSonic(false);
-                    setStatusBanner('Paused background Sonic DNA analysis.');
-                  }}
-                >
-                  Pause Analysis
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="aqua-btn primary"
-                  disabled={!sonicStats?.binaryAvailable || workerLimit <= 0}
-                  onClick={async () => {
-                    setRunningSonic(true);
-                    setStatusBanner(
-                      `Started continuous Sonic DNA analysis with ${workerLimit} worker${workerLimit === 1 ? '' : 's'}...`
-                    );
-                    try {
-                      const res = await invokeForServerScope<SonicAnalysisRunResult>(
-                        useRemoteRpc,
-                        'indexer:analyzeSonic',
-                        { continuous: true, workerCount: workerLimit }
-                      );
-                      const refreshed = await invokeForServerScope<SonicAnalysisStats>(
-                        useRemoteRpc,
-                        'indexer:getSonicStats'
-                      );
-                      setSonicStats(refreshed);
-                      setRunningSonic(Boolean(refreshed.running));
-                      if (res.skipped) {
-                        setStatusBanner(
-                          'Sonic analyzer binary unavailable or worker count set to 0.'
-                        );
-                      }
-                    } catch (err) {
-                      setRunningSonic(false);
-                      setStatusBanner(
-                        `Sonic analysis error: ${err instanceof Error ? err.message : String(err)}`
-                      );
-                    }
-                  }}
-                >
-                  <Activity size={12} /> Run Sonic Analysis
-                </button>
-              )}
-            </div>
-          )}
+          <span style={{ fontSize: 10.5, color: '#64748b' }}>
+            {!sonicOn
+              ? 'Disabled'
+              : workerLimit <= 0
+              ? 'Paused (0 workers)'
+              : isRunning
+              ? 'Running automatically'
+              : 'Auto-runs on boot & scan'}
+          </span>
         </div>
+
+        {!sonicOn && (
+          <div className="aqua-banner warn" style={{ marginBottom: 10 }}>
+            {useRemoteRpc || isServerContext
+              ? 'Disabling Sonic DNA pauses server-side acoustic vector indexing and disables acoustic similarity matching across eGenius and OpenSubsonic clients.'
+              : 'Disabling Sonic DNA pauses local acoustic vector indexing and disables acoustic similarity matching in eGenius.'}
+          </div>
+        )}
+
+        <div className={sonicOn ? '' : 'aqua-section-dimmed'}>
 
         {/* Worker Concurrency Slider (0 to CPU Cores - 1) */}
         <div
@@ -1524,6 +1548,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         ) : (
           <div style={{ fontSize: 11, color: '#64748b' }}>Loading Sonic analyzer status...</div>
         )}
+        </div>
       </div>
     );
   };
@@ -3385,21 +3410,49 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                         />
                         <span>Enable background filesystem watchers &amp; hourly scan</span>
                       </label>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <label style={{ fontSize: 11, fontWeight: 600 }}>HTTP Port:</label>
-                        <input
-                          type="number"
-                          min={1024}
-                          max={65535}
-                          className="aqua-input"
-                          style={{ width: 84 }}
-                          disabled={isDockerMode}
-                          value={serverHostForm.lanServerPort ?? 3000}
-                          onChange={(e) =>
-                            updateServerHostField('lanServerPort', Number(e.target.value) || 3000)
-                          }
-                        />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600 }}>Web UI &amp; Primary Port:</label>
+                          <input
+                            type="number"
+                            min={1024}
+                            max={65535}
+                            className="aqua-input"
+                            style={{ width: 80 }}
+                            disabled={isDockerMode}
+                            value={serverHostForm.lanServerPort ?? 3000}
+                            onChange={(e) =>
+                              updateServerHostField('lanServerPort', Number(e.target.value) || 3000)
+                            }
+                          />
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <label style={{ fontSize: 11, fontWeight: 600 }}>Media &amp; OpenSubsonic API Port:</label>
+                          <input
+                            type="number"
+                            min={1024}
+                            max={65535}
+                            className="aqua-input"
+                            style={{ width: 80 }}
+                            disabled={isDockerMode}
+                            value={serverHostForm.apiPort ?? serverHostForm.lanServerPort ?? 3000}
+                            onChange={(e) =>
+                              updateServerHostField('apiPort', Number(e.target.value) || 3000)
+                            }
+                          />
+                        </div>
                       </div>
+                      <div style={{ fontSize: 10.5, color: '#475569', marginTop: 4 }}>
+                        Set to the same port for single-port mode, or use a separate API port to expose OpenSubsonic/media streaming externally without exposing the Web UI.
+                      </div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginTop: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(serverHostForm.restrictUiToLan)}
+                          onChange={(e) => updateServerHostField('restrictUiToLan', e.target.checked)}
+                        />
+                        <span>Restrict Web UI &amp; Admin RPC to Local / Private Network IPs Only</span>
+                      </label>
                     </div>
 
                     {!isDockerMode && (serverHostForm.appMode === 'desktop-server' || isHeadlessServer) && (

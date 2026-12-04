@@ -506,6 +506,57 @@ async function main() {
   await stopChild(srvChild);
   assertCleanLogs('main-headless-server', srvLogs);
 
+  // =========================================================================
+  // 5. Pass 8A: Split-Port Mode (apiPort !== httpPort) & LAN-Only Web UI Gate
+  // =========================================================================
+  const splitUiPort = basePort + 20;
+  const splitApiPort = basePort + 21;
+  const splitDataDir = path.join(tmpRoot, 'split-server-data');
+  const splitMediaDir = path.join(tmpRoot, 'split-server-media');
+  fs.mkdirSync(splitDataDir, { recursive: true });
+  fs.mkdirSync(splitMediaDir, { recursive: true });
+  const splitLogs = { stdout: '', stderr: '' };
+  const splitChild = spawn(
+    ELECTRON_BIN,
+    [CLI_PATH, '--headless-server', '--port', String(splitUiPort), '--host', '127.0.0.1', '--no-open-browser'],
+    {
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        RTUNES_DATA_DIR: splitDataDir,
+        RTUNES_MEDIA_DIR: splitMediaDir,
+        RTUNES_API_PORT: String(splitApiPort),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  splitChild.stdout.on('data', (c) => (splitLogs.stdout += c.toString()));
+  splitChild.stderr.on('data', (c) => (splitLogs.stderr += c.toString()));
+  activeChildren.add(splitChild);
+  splitChild.once('exit', () => activeChildren.delete(splitChild));
+
+  await waitForHealth(`http://127.0.0.1:${splitUiPort}`);
+  const splitSetup = await fetch(`http://127.0.0.1:${splitUiPort}/api/auth/setup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'splitadmin', password: 'Password123!', accessMode: 'local-accounts' }),
+  });
+  const splitToken = (await splitSetup.json()).token;
+  await rpc(`http://127.0.0.1:${splitUiPort}`, 'settings:save', [{ restrictUiToLan: true }], splitToken);
+  const apiHealth = await fetch(`http://127.0.0.1:${splitApiPort}/api/health`);
+  assert.strictEqual(apiHealth.status, 200, 'apiPort must serve /api/health');
+  const apiRoot = await fetch(`http://127.0.0.1:${splitApiPort}/`);
+  assert.strictEqual(apiRoot.status, 404, 'apiPort must return 404 for /');
+  const apiRpc = await fetch(`http://127.0.0.1:${splitApiPort}/rpc`, { method: 'POST' });
+  assert.strictEqual(apiRpc.status, 404, 'apiPort must return 404 for /rpc');
+  const wanUiRes = await fetch(`http://127.0.0.1:${splitUiPort}/`, {
+    headers: { 'X-Forwarded-For': '8.8.8.8' },
+  });
+  assert.strictEqual(wanUiRes.status, 403, 'restrictUiToLan=true must return 403 for WAN X-Forwarded-For on /');
+  await stopChild(splitChild);
+  assertCleanLogs('split-port-server', splitLogs);
+  logPass('5. Pass 8A Split-Port Mode (apiPort !== httpPort) & LAN-Only Web UI Gate (403 on WAN)');
+
   console.log('\nFULL HEADLESS SUITE PASSED.');
 }
 

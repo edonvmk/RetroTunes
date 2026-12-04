@@ -1042,6 +1042,7 @@ export async function handleOpenSubsonicRequest(
     const reqFormat = (params.get('format') || 'raw').toLowerCase();
     const ffmpegBin = settings.ffmpegBinaryPath || 'ffmpeg';
     const shouldTranscode =
+      settings.transcoderEnabled !== false &&
       reqFormat !== 'raw' &&
       maxBitRate > 0 &&
       (track.bitrate <= 0 || maxBitRate < track.bitrate) &&
@@ -1132,6 +1133,10 @@ export async function handleOpenSubsonicRequest(
 
   // Sonic Similarity (bliss-rs + CSLS hubness-debiased cosine similarity)
   if (endpoint === 'getSimilarSongs' || endpoint === 'getSimilarSongs2') {
+    if (settings.sonicEnabled === false) {
+      sendSubsonicError(res, format, 0, 'Sonic DNA similarity is disabled on this server.');
+      return true;
+    }
     const tid = parseNumericTrackId(params.get('id') || '');
     const count = Math.min(200, Math.max(1, Number(params.get('count')) || 50));
     if (!tid) {

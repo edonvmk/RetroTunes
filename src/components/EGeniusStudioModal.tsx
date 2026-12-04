@@ -322,6 +322,14 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
   }, [playlist?.egenius_profile_id, profiles]);
 
   const [selectedProfileId, setSelectedProfileId] = useState<number>(initialProfile?.id ?? -1);
+  const [sonicEnabled, setSonicEnabled] = useState<boolean>(true);
+  useEffect(() => {
+    void invokeRpc<{ sonicEnabled?: boolean }>('settings:get')
+      .then((cfg) => {
+        if (cfg && cfg.sonicEnabled === false) setSonicEnabled(false);
+      })
+      .catch(() => {});
+  }, []);
   const [tier, setTier] = useState<EGeniusProfileTier>(initialProfile?.config?.tier || 'basic');
   const [engine, setEngine] = useState<EGeniusEngine>(initialProfile?.config?.engine || 'rtunes_hybrid');
   const [blissMode, setBlissMode] = useState<BlissPathMode>(
@@ -1019,7 +1027,13 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                     onChange={(e) => setEngine(e.target.value as EGeniusEngine)}
                   >
                     <option value="rtunes_hybrid">rTunes Hybrid (Default)</option>
-                    <option value="bliss_acoustic">bliss-rs Pure Acoustic</option>
+                    <option
+                      value="bliss_acoustic"
+                      disabled={!sonicEnabled}
+                      title={sonicEnabled ? undefined : 'Sonic DNA is disabled in Preferences'}
+                    >
+                      bliss-rs Pure Acoustic{!sonicEnabled ? ' (Sonic DNA Disabled)' : ''}
+                    </option>
                     <option value="listenbrainz_radio">ListenBrainz Radio</option>
                   </select>
                 </div>

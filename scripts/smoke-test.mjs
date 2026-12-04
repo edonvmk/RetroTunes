@@ -1035,7 +1035,16 @@ async function main() {
     baselineCacheGb,
     'Server transcode scratch save must not mutate client cacheMaxSizeGb'
   );
-  logPass('12. Pass 6D manageServerSettings RBAC 403s & server transcode scratch decoupling');
+
+  // Pass 8A: transcoderEnabled & sonicEnabled toggles + manageServerSettings enforcement
+  const toggleOffBand = await rpc(serverUrl, 'settings:save', [{ transcoderEnabled: false, sonicEnabled: false }], bandToken);
+  assert.strictEqual(toggleOffBand.status, 403, 'Band must get 403 saving transcoderEnabled/sonicEnabled');
+  const toggleOffLabel = await rpc(serverUrl, 'settings:save', [{ transcoderEnabled: false, sonicEnabled: false }], labelToken);
+  assert.strictEqual(toggleOffLabel.ok, true, 'Label saving transcoderEnabled/sonicEnabled failed');
+  const sonicDisabledRun = await rpc(serverUrl, 'indexer:analyzeSonic', [{ continuous: true, workerCount: 1 }], labelToken);
+  assert.strictEqual(sonicDisabledRun.data?.skipped, true, 'indexer:analyzeSonic must skip when sonicEnabled=false');
+  await rpc(serverUrl, 'settings:save', [{ transcoderEnabled: true, sonicEnabled: true }], labelToken);
+  logPass('12. Pass 6D/8A manageServerSettings RBAC 403s, scratch decoupling, & transcoder/sonic toggles');
 
   // 13. Pass 7A Scoped App API Keys & OpenSubsonic /rest/* Adapter
   const mintedKeyRes = await rpc(

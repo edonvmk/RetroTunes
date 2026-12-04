@@ -649,6 +649,10 @@ export interface AppSettings {
   genreMapUseLastfm?: boolean;
   genreMapLastfmWeight?: number;
   lanServerPort?: number;
+  apiPort?: number;
+  restrictUiToLan?: boolean;
+  transcoderEnabled?: boolean;
+  sonicEnabled?: boolean;
   desktopServerWebUiEnabled?: boolean;
   desktopServerAutoOpenWebUi?: boolean;
   headlessAutoOpenBrowser?: boolean;

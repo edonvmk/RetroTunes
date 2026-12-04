@@ -614,6 +614,10 @@ export function registerCoreRpcHandlers(
     'hardwareAccelMode',
     'metadataHydrationMode',
     'lanServerPort',
+    'apiPort',
+    'restrictUiToLan',
+    'transcoderEnabled',
+    'sonicEnabled',
     'desktopServerWebUiEnabled',
     'desktopServerAutoOpenWebUi',
     'headlessAutoOpenBrowser',
@@ -692,7 +696,9 @@ export function registerCoreRpcHandlers(
     }
 
     const saved = saveSettings(sanitizedPartial);
-    if (sanitizedPartial.sonicWorkerCount !== undefined) {
+    if (sanitizedPartial.sonicEnabled === false) {
+      stopBackgroundSonicAnalysis();
+    } else if (sanitizedPartial.sonicWorkerCount !== undefined) {
       updateSonicWorkerCount(saved.sonicWorkerCount ?? 2);
     }
     reconcileBackgroundWatchers(saved.appMode);

@@ -1,9 +1,13 @@
+import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { getDb } from './db';
 import { logger } from './logger';
 import { platformDriver } from './platform';
+import type { CallerContext } from './auth/callerContext';
+import { encryptSecret, decryptSecret, isEncryptedSecret } from './auth/secretVault';
 
 // Resolve bundled ffmpeg / ffprobe sidecar paths
 let bundledFfmpegPath = '';
@@ -22,9 +26,197 @@ try {
   bundledFfprobePath = '';
 }
 
+export type AppProfile = 'client' | 'headless-client' | 'desktop-server' | 'headless-server';
+export type ClientSource = 'local' | 'remote';
+export type AuthMode = 'standalone' | 'local-accounts' | 'authentik' | 'proxy-headers' | 'local-pin';
+export type TranscoderUpdateSchedule = 'off' | 'daily' | 'weekly';
+
+export interface ServerSidebarVisibility {
+  music: boolean;
+  movies: boolean;
+  tvShows: boolean;
+  musicVideos: boolean;
+  audiobooks: boolean;
+  books: boolean;
+  photos: boolean;
+  store: boolean;
+  devices: boolean;
+  networkShares: boolean;
+  genreMap: boolean;
+}
+
+export interface ResolvedRuntimeMode {
+  appMode: AppProfile;
+  isModeLocked: boolean;
+  lockReason: 'docker' | 'cli' | null;
+  isDocker: boolean;
+  isHeadless: boolean;
+  isServerRole: boolean;
+  webUiEnabled: boolean;
+  autoOpenBrowserOnHeadless: boolean;
+  cliHost?: string;
+  cliPort?: number;
+}
+
+export function isDockerContainer(): boolean {
+  return (
+    process.env.DOCKER_CONTAINER === 'true' ||
+    process.env.container === 'docker' ||
+    fs.existsSync('/.dockerenv')
+  );
+}
+
+export function isServerProfile(mode: AppProfile): boolean {
+  return mode === 'desktop-server' || mode === 'headless-server';
+}
+
+function readCliFlagValue(argv: string[], flag: string): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === flag && i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+      return argv[i + 1];
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
+export function resolveAppMode(
+  storedMode?: AppProfile | string,
+  argv: string[] = process.argv
+): ResolvedRuntimeMode {
+  const webUiDisabled =
+    argv.includes('--no-web-ui') ||
+    process.env.RTUNES_WEB_UI === 'false' ||
+    process.env.RTUNES_WEB_UI === '0';
+  const explicitOpenBrowser =
+    argv.includes('--open-browser') ||
+    argv.includes('--open-web-ui') ||
+    process.env.RTUNES_OPEN_BROWSER === 'true' ||
+    process.env.RTUNES_OPEN_BROWSER === '1';
+  const noOpenBrowser =
+    argv.includes('--no-open-browser') ||
+    argv.includes('--no-browser') ||
+    process.env.RTUNES_OPEN_BROWSER === 'false' ||
+    process.env.RTUNES_OPEN_BROWSER === '0';
+  const cliHost = readCliFlagValue(argv, '--host') || process.env.RTUNES_HOST || process.env.HOST;
+  const rawPort = readCliFlagValue(argv, '--port') || process.env.RTUNES_PORT || process.env.PORT;
+  const parsedPort = rawPort ? Number(rawPort) : undefined;
+  const cliPort = parsedPort && Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined;
+
+  if (isDockerContainer()) {
+    return {
+      appMode: 'headless-server',
+      isModeLocked: true,
+      lockReason: 'docker',
+      isDocker: true,
+      isHeadless: true,
+      isServerRole: true,
+      webUiEnabled: !webUiDisabled,
+      autoOpenBrowserOnHeadless: false,
+      cliHost,
+      cliPort,
+    };
+  }
+
+  const envMode = process.env.RTUNES_MODE;
+  const hasHeadlessServer =
+    argv.includes('--headless') ||
+    argv.includes('--headless-server') ||
+    envMode === 'headless-server';
+  if (hasHeadlessServer) {
+    return {
+      appMode: 'headless-server',
+      isModeLocked: true,
+      lockReason: 'cli',
+      isDocker: false,
+      isHeadless: true,
+      isServerRole: true,
+      webUiEnabled: !webUiDisabled,
+      autoOpenBrowserOnHeadless: !webUiDisabled && explicitOpenBrowser && !noOpenBrowser,
+      cliHost,
+      cliPort,
+    };
+  }
+
+  const hasHeadlessClient =
+    argv.includes('--headless-client') || envMode === 'headless-client';
+  if (hasHeadlessClient) {
+    return {
+      appMode: 'headless-client',
+      isModeLocked: true,
+      lockReason: 'cli',
+      isDocker: false,
+      isHeadless: true,
+      isServerRole: false,
+      webUiEnabled: !webUiDisabled,
+      autoOpenBrowserOnHeadless: !webUiDisabled && explicitOpenBrowser && !noOpenBrowser,
+      cliHost,
+      cliPort,
+    };
+  }
+
+  const appMode: AppProfile =
+    storedMode === 'desktop-server' ||
+    storedMode === 'headless-server' ||
+    storedMode === 'headless-client'
+      ? storedMode
+      : 'client';
+  const isHeadless = appMode === 'headless-server' || appMode === 'headless-client';
+  const isServerRole = appMode === 'desktop-server' || appMode === 'headless-server';
+  return {
+    appMode,
+    isModeLocked: false,
+    lockReason: null,
+    isDocker: false,
+    isHeadless,
+    isServerRole,
+    webUiEnabled: (isServerRole || isHeadless) && !webUiDisabled,
+    autoOpenBrowserOnHeadless: !webUiDisabled && explicitOpenBrowser && !noOpenBrowser,
+    cliHost,
+    cliPort,
+  };
+}
+
+export function getDefaultServerSidebarVisibility(mode: AppProfile): ServerSidebarVisibility {
+  const isHeadlessServer = mode === 'headless-server';
+  return {
+    music: true,
+    movies: true,
+    tvShows: true,
+    musicVideos: true,
+    audiobooks: true,
+    books: true,
+    photos: true,
+    store: true,
+    devices: !isHeadlessServer,
+    networkShares: !isHeadlessServer,
+    genreMap: true,
+  };
+}
+
+export function hashLocalPin(pin: string, existingSalt?: string): string {
+  const salt = existingSalt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pin, salt, 32).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+export function verifyLocalPin(pin: string, storedHash: string): boolean {
+  const [salt, expectedHex] = storedHash.split(':');
+  if (!salt || !expectedHex) return false;
+  const actualBuf = crypto.scryptSync(pin, salt, 32);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
 export interface AppSettings {
-  backendMode?: 'standalone' | 'docker_server';
+  appMode: AppProfile;
+  clientSource: ClientSource;
   dockerServerUrl?: string;
+  remoteServerToken?: string;
 
   // Paths
   nfsSharePath: string;
@@ -40,30 +232,67 @@ export interface AppSettings {
   ffprobeBinaryPath: string;
   handbrakeBinaryPath: string;
 
-  // Cache Management
+  // Cache Management & Server Transcode Scratch
   cacheMaxSizeGb: number;
   autoEvictLru: boolean;
   autoCachePlayback: boolean;
-  hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'software';
+  enableClientLocalTranscoding: boolean;
+  serverTranscodeTempPath: string;
+  serverTranscodeMaxGb: number;
+  sonicWorkerCount: number;
+  transcoderUpdateSchedule: TranscoderUpdateSchedule;
+  lastTranscoderUpdateCheckAt: number;
+  hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   tableColumnsJson: string;
+  playlistColumnsJson?: string;
+  egeniusPlaylistColumnsJson?: string;
+  lastUsedEgeniusProfileId?: number | null;
   showOfflineDevices?: boolean;
   lcdArtistClickBehavior?: 'jump' | 'filter';
   genreMapUseLastfm?: boolean;
   genreMapLastfmWeight?: number;
+  lanServerPort?: number;
+  apiPort?: number;
+  restrictUiToLan?: boolean;
+  transcoderEnabled?: boolean;
+  sonicEnabled?: boolean;
+  desktopServerWebUiEnabled?: boolean;
+  desktopServerAutoOpenWebUi?: boolean;
+  headlessAutoOpenBrowser?: boolean;
+  uiScale?: number;
+  serverSidebarVisibility: ServerSidebarVisibility;
+  backgroundWatchers: boolean;
 
-  // Authentication (Authentik SSO / OIDC + Homelab Gateway)
-  authMode: 'standalone' | 'authentik';
+  // Authentication (Authentik SSO / Local Accounts / Proxy Headers / Local PIN)
+  authGateEnabled: boolean;
+  authMode: AuthMode;
+  allowGuestRoadie: boolean;
+  allowWanGuestRoadie?: boolean;
+  openSubsonicEnabled: boolean;
+  hasCompletedOnboarding: boolean;
   authentikIssuerUrl: string;
   authentikClientId: string;
   authentikRedirectUri: string;
   homelabGatewayUrl: string;
+  trustedProxyHeader: string;
+  localPinHash?: string;
+  localPinPlaintext?: string;
+  hasLocalPin?: boolean;
 
   // API Keys & Integrations
   listenbrainzToken: string;
   listenbrainzUsername: string;
+  personalListenbrainzToken?: string;
+  personalListenbrainzUsername?: string;
   lastfmApiKey?: string;
   theAudioDbApiKey?: string;
+
+  // Optional 3-state Feedback <-> Star Coupling (all null/disabled by default)
+  autoStarOnLove?: number | null;
+  autoStarOnDislike?: number | null;
+  autoLoveOnStarMin?: number | null;
+  autoDislikeOnStarMax?: number | null;
 
   plexUrl?: string;
   plexToken?: string;
@@ -96,7 +325,9 @@ export interface AppSettings {
 }
 
 const SECRET_KEYS: (keyof AppSettings)[] = [
+  'remoteServerToken',
   'listenbrainzToken',
+  'personalListenbrainzToken',
   'lastfmApiKey',
   'theAudioDbApiKey',
   'plexToken',
@@ -111,6 +342,35 @@ const SECRET_KEYS: (keyof AppSettings)[] = [
 ];
 
 const KEYCHAIN_SERVICE = 'com.retrotunes.epodsuite';
+
+export function normalizeConfiguredServerUrl(raw?: string | null): string {
+  let cleaned = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  if (!cleaned || cleaned === 'https://rtunes-server.local:8443') return '';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `http://${cleaned}`;
+  }
+  return cleaned;
+}
+
+export function resolveEffectiveRemoteServerUrl(
+  explicitUrl?: string | null,
+  argv: string[] = process.argv
+): string {
+  return (
+    normalizeConfiguredServerUrl(explicitUrl) ||
+    normalizeConfiguredServerUrl(readCliFlagValue(argv, '--server')) ||
+    normalizeConfiguredServerUrl(process.env.RTUNES_SERVER_URL) ||
+    normalizeConfiguredServerUrl(getSettings().dockerServerUrl)
+  );
+}
+
+export function resolveEffectiveRemoteServerToken(explicitToken?: string | null): string {
+  return (
+    (typeof explicitToken === 'string' ? explicitToken.trim() : '') ||
+    (process.env.RTUNES_SERVER_TOKEN || '').trim() ||
+    (getSettings().remoteServerToken || '').trim()
+  );
+}
 
 export function setKeychainSecret(account: string, secret: string): boolean {
   try {
@@ -127,9 +387,12 @@ export function getKeychainSecret(account: string): string | null {
 
 export function getDefaultSettings(): AppSettings {
   const defaultCacheDir = platformDriver.getDefaultCacheDir();
+  const runtime = resolveAppMode('client');
   return {
-    backendMode: 'standalone',
-    dockerServerUrl: 'https://rtunes-server.local:8443',
+    appMode: runtime.appMode,
+    clientSource: 'local',
+    dockerServerUrl: '',
+    remoteServerToken: '',
 
     nfsSharePath: '',
     musicRootPath: '',
@@ -140,31 +403,87 @@ export function getDefaultSettings(): AppSettings {
     audiobooksRootPath: '',
     photosRootPath: '',
     localCachePath: defaultCacheDir,
-    ffmpegBinaryPath: bundledFfmpegPath || '/opt/homebrew/bin/ffmpeg',
-    ffprobeBinaryPath: bundledFfprobePath || '/opt/homebrew/bin/ffprobe',
-    handbrakeBinaryPath: '/opt/homebrew/bin/HandBrakeCLI',
+    ffmpegBinaryPath:
+      bundledFfmpegPath ||
+      (process.platform === 'darwin'
+        ? '/opt/homebrew/bin/ffmpeg'
+        : process.platform === 'win32'
+        ? 'ffmpeg.exe'
+        : fs.existsSync('/usr/bin/ffmpeg')
+        ? '/usr/bin/ffmpeg'
+        : 'ffmpeg'),
+    ffprobeBinaryPath:
+      bundledFfprobePath ||
+      (process.platform === 'darwin'
+        ? '/opt/homebrew/bin/ffprobe'
+        : process.platform === 'win32'
+        ? 'ffprobe.exe'
+        : fs.existsSync('/usr/bin/ffprobe')
+        ? '/usr/bin/ffprobe'
+        : 'ffprobe'),
+    handbrakeBinaryPath:
+      process.platform === 'darwin'
+        ? '/opt/homebrew/bin/HandBrakeCLI'
+        : process.platform === 'win32'
+        ? 'HandBrakeCLI.exe'
+        : 'HandBrakeCLI',
 
     cacheMaxSizeGb: 50,
     autoEvictLru: true,
     autoCachePlayback: true,
+    enableClientLocalTranscoding: false,
+    serverTranscodeTempPath: '',
+    serverTranscodeMaxGb: 20,
+    sonicWorkerCount: Math.max(1, Math.min(2, (os.cpus()?.length || 2) - 1)),
+    transcoderUpdateSchedule: 'weekly',
+    lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',
     metadataHydrationMode: 'hybrid',
     tableColumnsJson: '',
+    playlistColumnsJson: '',
+    egeniusPlaylistColumnsJson: '',
+    lastUsedEgeniusProfileId: null,
     showOfflineDevices: false,
     lcdArtistClickBehavior: 'jump',
     genreMapUseLastfm: false,
     genreMapLastfmWeight: 20,
+    lanServerPort: 3000,
+    apiPort: 3000,
+    restrictUiToLan: false,
+    transcoderEnabled: true,
+    sonicEnabled: true,
+    desktopServerWebUiEnabled: true,
+    desktopServerAutoOpenWebUi: false,
+    headlessAutoOpenBrowser: false,
+    uiScale: 1,
+    serverSidebarVisibility: getDefaultServerSidebarVisibility(runtime.appMode),
+    backgroundWatchers: true,
 
+    authGateEnabled: false,
     authMode: 'standalone',
+    allowGuestRoadie: false,
+    allowWanGuestRoadie: false,
+    openSubsonicEnabled: isServerProfile(runtime.appMode),
+    hasCompletedOnboarding: false,
     authentikIssuerUrl: '',
     authentikClientId: 'retrotunes-desktop',
     authentikRedirectUri: 'http://127.0.0.1:42813/callback',
     homelabGatewayUrl: '',
+    trustedProxyHeader: 'X-authentik-username',
+    localPinHash: '',
+    localPinPlaintext: '',
+    hasLocalPin: false,
 
     listenbrainzToken: '',
     listenbrainzUsername: '',
+    personalListenbrainzToken: '',
+    personalListenbrainzUsername: '',
     lastfmApiKey: '',
-    theAudioDbApiKey: '2',
+    theAudioDbApiKey: '123',
+    autoStarOnLove: null,
+    autoStarOnDislike: null,
+    autoLoveOnStarMin: null,
+    autoDislikeOnStarMax: null,
 
     plexUrl: 'http://localhost:32400',
     plexToken: '',
@@ -199,26 +518,85 @@ export function getDefaultSettings(): AppSettings {
 
 let cachedSettings: AppSettings | null = null;
 
+export function migratePlaintextSecrets(): void {
+  const db = getDb();
+  const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
+  const upd = db.prepare("UPDATE settings SET value = ?, updated_at = datetime('now') WHERE key = ?");
+  db.transaction(() => {
+    for (const row of rows) {
+      if (!SECRET_KEYS.includes(row.key as keyof AppSettings)) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        parsed = row.value;
+      }
+      if (typeof parsed === 'string' && parsed.length > 0 && !isEncryptedSecret(parsed)) {
+        upd.run(JSON.stringify(encryptSecret(parsed)), row.key);
+      }
+    }
+  })();
+}
+
 export function getSettings(forceReload = false): AppSettings {
   if (cachedSettings && !forceReload) {
     return cachedSettings;
   }
   const db = getDb();
+  migratePlaintextSecrets();
   const defaults = getDefaultSettings();
   const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
   const stored: Record<string, unknown> = {};
 
   for (const row of rows) {
+    let val: unknown;
     try {
-      stored[row.key] = JSON.parse(row.value);
+      val = JSON.parse(row.value);
     } catch {
-      stored[row.key] = row.value;
+      val = row.value;
     }
+    if (SECRET_KEYS.includes(row.key as keyof AppSettings) && typeof val === 'string') {
+      val = decryptSecret(val);
+    }
+    stored[row.key] = val;
   }
+
+  let legacyInferredMode: AppProfile | undefined;
+  let legacyInferredRemote = false;
+  if (
+    stored.appMode === 'desktop-server' ||
+    stored.appMode === 'client' ||
+    stored.appMode === 'headless-client' ||
+    stored.appMode === 'headless-server'
+  ) {
+    legacyInferredMode = stored.appMode;
+  } else if (stored.enableLanServerMode === true || stored.backendMode === 'host_server') {
+    legacyInferredMode = 'desktop-server';
+  } else if (stored.backendMode === 'docker_server') {
+    legacyInferredMode = 'client';
+    legacyInferredRemote = true;
+  }
+
+  delete stored.enableLanServerMode;
+  delete stored.backendMode;
+
+  const runtime = resolveAppMode(legacyInferredMode);
 
   const merged: AppSettings = {
     ...defaults,
     ...(stored as Partial<AppSettings>),
+    dockerServerUrl: normalizeConfiguredServerUrl(
+      typeof stored.dockerServerUrl === 'string' ? stored.dockerServerUrl : defaults.dockerServerUrl
+    ),
+    appMode: runtime.appMode,
+    clientSource:
+      stored.clientSource === 'remote' || (stored.clientSource === undefined && legacyInferredRemote)
+        ? 'remote'
+        : 'local',
+    serverSidebarVisibility: {
+      ...getDefaultServerSidebarVisibility(runtime.appMode),
+      ...((stored.serverSidebarVisibility as Partial<ServerSidebarVisibility>) || {}),
+    },
   };
 
   // Ensure bundled ffmpeg is populated if stored path doesn't exist
@@ -241,9 +619,30 @@ export function getSettings(forceReload = false): AppSettings {
   for (const key of SECRET_KEYS) {
     const keychainVal = getKeychainSecret(key);
     if (keychainVal !== null && keychainVal.length > 0) {
-      (merged as unknown as Record<string, unknown>)[key] = keychainVal;
+      (merged as unknown as Record<string, unknown>)[key] = decryptSecret(keychainVal);
     }
   }
+
+  if (stored.hasCompletedOnboarding === undefined) {
+    const hasConfiguredPaths = Boolean(
+      (typeof stored.musicRootPath === 'string' && stored.musicRootPath.trim()) ||
+        (typeof stored.nfsSharePath === 'string' && stored.nfsSharePath.trim()) ||
+        (typeof stored.dockerServerUrl === 'string' &&
+          stored.dockerServerUrl.trim() &&
+          stored.dockerServerUrl !== 'https://rtunes-server.local:8443')
+    );
+    let hasExistingTracks = false;
+    if (!hasConfiguredPaths) {
+      const row = db.prepare('SELECT 1 FROM tracks LIMIT 1').get();
+      hasExistingTracks = Boolean(row);
+    }
+    merged.hasCompletedOnboarding = hasConfiguredPaths || hasExistingTracks;
+  }
+
+  const storedPinHash = typeof merged.localPinHash === 'string' ? merged.localPinHash : '';
+  merged.hasLocalPin = storedPinHash.includes(':');
+  merged.localPinHash = '';
+  merged.localPinPlaintext = '';
 
   // Ensure localCachePath directory exists
   try {
@@ -263,8 +662,98 @@ export function getSettings(forceReload = false): AppSettings {
   return merged;
 }
 
+export function redactSettingsForCaller(
+  settings: AppSettings,
+  caller: CallerContext
+): AppSettings {
+  const clone: AppSettings = {
+    ...settings,
+    localPinHash: '',
+    localPinPlaintext: '',
+    remoteServerToken: '',
+  };
+
+  if (caller.userId !== null || caller.authSource !== 'local-owner') {
+    clone.personalListenbrainzToken = '';
+    clone.personalListenbrainzUsername = '';
+  }
+
+  if (!caller.isSuperAdmin && caller.permissions.manageApiKeys < 1) {
+    for (const key of SECRET_KEYS) {
+      if (
+        key === 'personalListenbrainzToken' &&
+        caller.userId === null &&
+        caller.authSource === 'local-owner'
+      ) {
+        continue;
+      }
+      (clone as unknown as Record<string, unknown>)[key] = '';
+    }
+    clone.listenbrainzToken = '';
+    clone.listenbrainzUsername = '';
+  }
+
+  return clone;
+}
+
+export function getStoredLocalPinHash(): string {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT value FROM settings WHERE key = 'localPinHash'")
+    .get() as { value: string } | undefined;
+  if (!row) return '';
+  try {
+    const parsed = JSON.parse(row.value);
+    return typeof parsed === 'string' ? parsed : '';
+  } catch {
+    return row.value;
+  }
+}
+
 export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   const db = getDb();
+  const runtime = resolveAppMode();
+  const sanitized: Record<string, unknown> = { ...(partial as Record<string, unknown>) };
+
+  // Strip ephemeral / legacy / locked keys
+  delete sanitized.hasLocalPin;
+  delete sanitized.enableLanServerMode;
+  delete sanitized.backendMode;
+
+  if (runtime.isModeLocked) {
+    if (sanitized.appMode !== undefined && sanitized.appMode !== runtime.appMode) {
+      logger.warn('SYSTEM', `Ignored appMode change while locked by ${runtime.lockReason}.`, {
+        requested: sanitized.appMode,
+        lockedTo: runtime.appMode,
+      });
+    }
+    delete sanitized.appMode;
+  } else if (sanitized.appMode !== undefined) {
+    if (
+      sanitized.appMode !== 'client' &&
+      sanitized.appMode !== 'desktop-server' &&
+      sanitized.appMode !== 'headless-client' &&
+      sanitized.appMode !== 'headless-server'
+    ) {
+      sanitized.appMode = 'client';
+    }
+  }
+
+  if (sanitized.sonicWorkerCount !== undefined) {
+    const rawWorkers = Number(sanitized.sonicWorkerCount);
+    const maxWorkers = Math.max(1, (os.cpus()?.length || 2) - 1);
+    sanitized.sonicWorkerCount = Number.isFinite(rawWorkers)
+      ? Math.max(0, Math.min(maxWorkers, Math.round(rawWorkers)))
+      : Math.max(1, Math.min(2, maxWorkers));
+  }
+
+  if (typeof sanitized.localPinPlaintext === 'string' && sanitized.localPinPlaintext.trim().length > 0) {
+    sanitized.localPinHash = hashLocalPin(sanitized.localPinPlaintext.trim());
+  } else if (sanitized.localPinHash === '' || sanitized.localPinHash === '[SET]') {
+    delete sanitized.localPinHash;
+  }
+  delete sanitized.localPinPlaintext;
+
   const upsert = db.prepare(`
     INSERT INTO settings (key, value, updated_at)
     VALUES (?, ?, datetime('now'))
@@ -272,10 +761,12 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   `);
 
   const tx = db.transaction(() => {
-    for (const [k, v] of Object.entries(partial)) {
+    for (const [k, v] of Object.entries(sanitized)) {
       if (v === undefined) continue;
       if (SECRET_KEYS.includes(k as keyof AppSettings) && typeof v === 'string') {
         setKeychainSecret(k, v);
+        upsert.run(k, JSON.stringify(v ? encryptSecret(v) : ''));
+        continue;
       }
       upsert.run(k, JSON.stringify(v));
     }
@@ -284,7 +775,7 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   tx();
   cachedSettings = null;
   logger.info('SYSTEM', 'Updated application settings in SQLite & OS Keychain.', {
-    updatedKeys: Object.keys(partial),
+    updatedKeys: Object.keys(sanitized),
   });
   return getSettings(true);
 }
@@ -305,6 +796,8 @@ export async function testIntegrationConnection(
     | 'lidarr'
     | 'radarr'
     | 'sonarr'
+    | 'audiobookshelf'
+    | 'chaptarr'
     | 'tmdb'
     | 'tvdb'
     | 'authentik',
@@ -424,16 +917,13 @@ export async function testIntegrationConnection(
         });
         const data = (await res.json()) as { valid?: boolean; user_name?: string; message?: string };
         if (res.ok && data.valid) {
-          if (data.user_name) {
-            saveSettings({ listenbrainzUsername: data.user_name });
-          }
           logger.info('LISTENBRAINZ', `Token validated for user: ${data.user_name}`, data, Date.now() - start);
           return {
             ok: true,
             target,
             message: `Authenticated as ListenBrainz user "${data.user_name}"`,
             latencyMs: Date.now() - start,
-            details: data,
+            details: { ...data, username: data.user_name || '' },
           };
         }
         logger.warn('LISTENBRAINZ', 'ListenBrainz token validation failed', data, Date.now() - start);
@@ -448,13 +938,26 @@ export async function testIntegrationConnection(
 
       case 'lidarr':
       case 'radarr':
-      case 'sonarr': {
-        const apiVer = target === 'lidarr' ? 'v1' : 'v3';
+      case 'sonarr':
+      case 'chaptarr': {
+        const apiVer = target === 'lidarr' || target === 'chaptarr' ? 'v1' : 'v3';
         const baseUrl = (
-          target === 'lidarr' ? cfg.lidarrUrl : target === 'radarr' ? cfg.radarrUrl : cfg.sonarrUrl
+          (target === 'lidarr'
+            ? cfg.lidarrUrl
+            : target === 'radarr'
+            ? cfg.radarrUrl
+            : target === 'sonarr'
+            ? cfg.sonarrUrl
+            : cfg.chaptarrUrl) || ''
         ).replace(/\/+$/, '');
         const apiKey = (
-          target === 'lidarr' ? cfg.lidarrApiKey : target === 'radarr' ? cfg.radarrApiKey : cfg.sonarrApiKey
+          (target === 'lidarr'
+            ? cfg.lidarrApiKey
+            : target === 'radarr'
+            ? cfg.radarrApiKey
+            : target === 'sonarr'
+            ? cfg.sonarrApiKey
+            : cfg.chaptarrApiKey) || ''
         ).trim();
 
         if (!baseUrl || !apiKey) {
@@ -499,6 +1002,43 @@ export async function testIntegrationConnection(
             version: statusData.version,
             profiles: profiles.map((p) => ({ id: p.id, name: p.name })),
             rootFolders: rootFolders.map((r) => ({ id: r.id, path: r.path, freeSpace: r.freeSpace })),
+          },
+        };
+      }
+
+      case 'audiobookshelf': {
+        const baseUrl = (cfg.audiobookshelfUrl || '').replace(/\/+$/, '');
+        const token = (cfg.audiobookshelfToken || '').trim();
+        if (!baseUrl || !token) {
+          return {
+            ok: false,
+            target,
+            message: 'Audiobookshelf URL and API Token are required.',
+            latencyMs: Date.now() - start,
+          };
+        }
+        const libRes = await fetch(`${baseUrl}/api/libraries`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+        });
+        if (!libRes.ok) {
+          throw new Error(`HTTP ${libRes.status}: ${libRes.statusText}`);
+        }
+        const libData = (await libRes.json()) as {
+          libraries?: { id: string; name: string; mediaType?: string }[];
+        };
+        const libs = Array.isArray(libData?.libraries) ? libData.libraries : [];
+        const msg = `Connected to Audiobookshelf (${libs.length} ${libs.length === 1 ? 'library' : 'libraries'} found)`;
+        logger.info('ARR_STORE', msg, { target, libraryCount: libs.length }, Date.now() - start);
+        return {
+          ok: true,
+          target,
+          message: msg,
+          latencyMs: Date.now() - start,
+          details: {
+            libraries: libs.map((l) => ({ id: l.id, name: l.name, mediaType: l.mediaType || 'book' })),
           },
         };
       }

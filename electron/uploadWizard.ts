@@ -1,8 +1,10 @@
 import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
+import { getAppDataPath } from './runtimeBus';
 import { getSettings } from './settings';
-import { getDb } from './db';
+import { computeTrackUid, emitPendingApprovalsUpdate, getCoreDb, getStoreDb, getVideoDb } from './db';
+import { ForbiddenError, getCallerContext } from './auth/callerContext';
 import { logger } from './logger';
 
 export type UploadMediaType =
@@ -253,7 +255,7 @@ export async function searchUploadMetadata(
       albumOrShow: q,
     });
   } catch (err) {
-    logger.warn('ARR_STORE', `Metadata search fallback for ${mediaType} "${q}"`, {
+    logger.warn('IMPORT', `Metadata search fallback for ${mediaType} "${q}"`, {
       error: String(err),
     });
   }
@@ -277,7 +279,12 @@ export async function buildUploadPreviewPlan(params: {
   let targetRootDir = '';
   let namingSchemeSummary = 'Standard Plex / *arr Hierarchy';
 
-  const baseMusicOrNfs = settings.musicRootPath || settings.nfsSharePath || settings.localCachePath;
+  const envMediaDir = process.env.RTUNES_MEDIA_DIR?.trim();
+  const baseMusicOrNfs =
+    settings.musicRootPath ||
+    settings.nfsSharePath ||
+    (envMediaDir ? path.join(envMediaDir, 'Music') : '') ||
+    settings.localCachePath;
 
   if (mediaType === 'movie') {
     targetRootDir = settings.videoRootPath || path.join(baseMusicOrNfs, '..', 'Movies');
@@ -425,27 +432,82 @@ export async function buildUploadPreviewPlan(params: {
  * Step 4: Copies files to the formatted destination folder on the share,
  * indexes them into local SQLite immediately, and triggers the *arr API check-off command.
  */
-export async function executeUploadAndArrImport(params: {
+async function cleanupStagedSources(plan: UploadPreviewPlan): Promise<void> {
+  const stagingRoot = path.resolve(getAppDataPath(), 'staging');
+  const candidateDirs = new Set<string>();
+  for (const item of plan.items) {
+    const resolved = path.resolve(item.sourcePath);
+    if (!resolved.startsWith(`${stagingRoot}${path.sep}`)) continue;
+    candidateDirs.add(path.dirname(resolved));
+    await fsp.rm(resolved, { force: true }).catch(() => {});
+  }
+  for (const dir of candidateDirs) {
+    if (dir === stagingRoot) continue;
+    await fsp.rmdir(dir).catch(() => {});
+  }
+}
+
+async function commitUploadPlanToLibrary(params: {
   plan: UploadPreviewPlan;
   match: UploadMetadataMatch;
   season?: number;
   episodeStart?: number;
 }): Promise<{
-  ok: boolean;
   copiedCount: number;
   arrTriggered: boolean;
   arrMessage: string;
+  firstDestDir: string;
 }> {
   const { plan, match } = params;
   const settings = getSettings();
-  const db = getDb();
+  const coreDb = getCoreDb();
+  const videoDb = getVideoDb();
   let copiedCount = 0;
+
+  let targetOwnership: { uid: number; gid: number } | null = null;
+  if (process.platform !== 'win32' && plan.targetRootDir) {
+    let probeDir = path.resolve(plan.targetRootDir);
+    while (probeDir && !fs.existsSync(probeDir)) {
+      const parent = path.dirname(probeDir);
+      if (parent === probeDir) break;
+      probeDir = parent;
+    }
+    if (probeDir && fs.existsSync(probeDir)) {
+      const st = fs.statSync(probeDir);
+      targetOwnership = { uid: st.uid, gid: st.gid };
+    }
+  }
+
+  const alignPosixPerms = async (targetPath: string, mode: number) => {
+    if (process.platform === 'win32') return;
+    await fsp.chmod(targetPath, mode).catch(() => {});
+    if (targetOwnership) {
+      await fsp.chown(targetPath, targetOwnership.uid, targetOwnership.gid).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'EPERM') throw err;
+      });
+    }
+  };
 
   for (let i = 0; i < plan.items.length; i++) {
     const item = plan.items[i];
     if (!fs.existsSync(item.sourcePath)) continue;
-    await fsp.mkdir(path.dirname(item.destinationPath), { recursive: true });
+    const destDir = path.dirname(item.destinationPath);
+    const rootResolved = path.resolve(plan.targetRootDir || destDir);
+    const missingDirs: string[] = [];
+    let cursor = path.resolve(destDir);
+    while (cursor && !fs.existsSync(cursor)) {
+      missingDirs.unshift(cursor);
+      if (cursor === rootResolved) break;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    await fsp.mkdir(destDir, { recursive: true, mode: 0o775 });
+    for (const createdDir of missingDirs) {
+      await alignPosixPerms(createdDir, 0o775);
+    }
     await fsp.copyFile(item.sourcePath, item.destinationPath);
+    await alignPosixPerms(item.destinationPath, 0o664);
     copiedCount++;
 
     const ext = path.extname(item.destinationPath).replace('.', '').toUpperCase();
@@ -454,20 +516,31 @@ export async function executeUploadAndArrImport(params: {
       .replace(/^\d{1,3}\s*[-._)\s]+\s*/, '');
 
     if (plan.mediaType === 'music') {
-      db.prepare(`
+      const artistName = match.artistOrAuthor || 'Unknown Artist';
+      const albumName = match.albumOrShow || match.title;
+      const trackUid = computeTrackUid({
+        artist: artistName,
+        album: albumName,
+        disc_num: 1,
+        track_num: i + 1,
+        title: baseTitle,
+        duration: 0,
+      });
+      coreDb.prepare(`
         INSERT INTO tracks (
-          title, artist, album, album_artist, genre, track_num, disc_num, year, duration,
-          format, bitrate, sample_rate, remote_nfs_path, metadata_parsed
-        ) VALUES (?, ?, ?, ?, '', ?, 1, ?, 0, ?, 0, 0, ?, 0)
+          track_uid, title, artist, album, genre, track_num, disc_num, year, duration,
+          format, bitrate, remote_nfs_path, metadata_loaded
+        ) VALUES (?, ?, ?, ?, '', ?, 1, ?, 0, ?, 0, ?, 0)
         ON CONFLICT(remote_nfs_path) DO UPDATE SET
+          track_uid = COALESCE(tracks.track_uid, excluded.track_uid),
           title = excluded.title,
           artist = excluded.artist,
           album = excluded.album
       `).run(
+        trackUid,
         baseTitle,
-        match.artistOrAuthor || 'Unknown Artist',
-        match.albumOrShow || match.title,
-        match.artistOrAuthor || 'Unknown Artist',
+        artistName,
+        albumName,
         i + 1,
         match.year || 0,
         ext,
@@ -476,7 +549,7 @@ export async function executeUploadAndArrImport(params: {
     } else if (plan.mediaType === 'movie' || plan.mediaType === 'tv' || plan.mediaType === 'music_video') {
       const seasonNum = params.season ?? match.season ?? 1;
       const epNum = (params.episodeStart ?? match.episode ?? 1) + i;
-      db.prepare(`
+      videoDb.prepare(`
         INSERT INTO videos (
           title, type, show_name, artist, season, episode, year, duration,
           format, remote_nfs_path
@@ -496,7 +569,7 @@ export async function executeUploadAndArrImport(params: {
         item.destinationPath
       );
     } else if (plan.mediaType === 'book') {
-      db.prepare(`
+      videoDb.prepare(`
         INSERT INTO books (title, author, year, format, remote_nfs_path)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(remote_nfs_path) DO UPDATE SET title = excluded.title
@@ -508,7 +581,7 @@ export async function executeUploadAndArrImport(params: {
         item.destinationPath
       );
     } else if (plan.mediaType === 'audiobook') {
-      db.prepare(`
+      videoDb.prepare(`
         INSERT INTO audiobooks (title, author, remote_nfs_path)
         VALUES (?, ?, ?)
         ON CONFLICT(remote_nfs_path) DO UPDATE SET title = excluded.title
@@ -518,7 +591,7 @@ export async function executeUploadAndArrImport(params: {
         item.destinationPath
       );
     } else if (plan.mediaType === 'photo') {
-      db.prepare(`
+      videoDb.prepare(`
         INSERT INTO photos (title, album_name, remote_nfs_path)
         VALUES (?, ?, ?)
         ON CONFLICT(remote_nfs_path) DO UPDATE SET title = excluded.title
@@ -598,18 +671,220 @@ export async function executeUploadAndArrImport(params: {
         : `Chaptarr scan returned HTTP ${res.status}`;
     }
   } catch (err) {
-    logger.warn('ARR_STORE', '*arr scan command failed', { error: String(err) });
+    logger.warn('IMPORT', '*arr scan command failed', { error: String(err), firstDestDir });
   }
 
-  logger.info(
-    'ARR_STORE',
-    `Completed Smart Upload (${plan.mediaType}): ${copiedCount} files copied, arrTriggered=${arrTriggered}`
-  );
-
   return {
-    ok: true,
     copiedCount,
     arrTriggered,
     arrMessage,
+    firstDestDir,
   };
+}
+
+/**
+ * Step 4: Either queues upload into staging for Label approval (mediaUpload === 1)
+ * or copies files immediately to /media, indexes them, and triggers *arr scan (mediaUpload >= 2).
+ */
+export async function executeUploadAndArrImport(params: {
+  plan: UploadPreviewPlan;
+  match: UploadMetadataMatch;
+  season?: number;
+  episodeStart?: number;
+}): Promise<{
+  ok: boolean;
+  queuedForApproval?: boolean;
+  approvalId?: number;
+  copiedCount: number;
+  arrTriggered: boolean;
+  arrMessage: string;
+}> {
+  const caller = getCallerContext();
+  const uploadLevel = caller.isSuperAdmin ? 2 : caller.permissions.mediaUpload;
+  if (uploadLevel < 1) {
+    throw new ForbiddenError('Your role does not allow media uploads.');
+  }
+
+  const { plan, match } = params;
+  const firstDestDir =
+    plan.items.length > 0 ? path.dirname(plan.items[0].destinationPath) : plan.targetRootDir;
+
+  if (uploadLevel === 1) {
+    const info = getStoreDb()
+      .prepare(
+        `INSERT INTO upload_history (
+           media_type, title, destination_path, file_count, arr_triggered,
+           approval_status, requested_by_user_id, requested_by_username, staged_payload_json
+         ) VALUES (?, ?, ?, ?, 0, 'pending', ?, ?, ?)`
+      )
+      .run(
+        plan.mediaType,
+        match.title,
+        firstDestDir || plan.targetRootDir,
+        plan.items.length,
+        caller.userId,
+        caller.username,
+        JSON.stringify(params)
+      );
+    const approvalId = Number(info.lastInsertRowid);
+    emitPendingApprovalsUpdate();
+    logger.info(
+      'IMPORT',
+      `Staged Smart Upload #${approvalId} (${plan.mediaType}) by "${caller.username}" awaiting Label approval.`,
+      {
+        approvalId,
+        mediaType: plan.mediaType,
+        title: match.title,
+        fileCount: plan.items.length,
+        destinationPath: firstDestDir || plan.targetRootDir,
+      }
+    );
+    return {
+      ok: true,
+      queuedForApproval: true,
+      approvalId,
+      copiedCount: 0,
+      arrTriggered: false,
+      arrMessage: 'Staged for Label approval before moving files into library.',
+    };
+  }
+
+  const committed = await commitUploadPlanToLibrary(params);
+  await cleanupStagedSources(plan);
+
+  logger.info(
+    'IMPORT',
+    `Completed Smart Upload (${plan.mediaType}): ${committed.copiedCount} files copied, arrTriggered=${committed.arrTriggered}`,
+    {
+      mediaType: plan.mediaType,
+      title: match.title,
+      copiedCount: committed.copiedCount,
+      destinationPath: committed.firstDestDir || plan.targetRootDir,
+      arrTriggered: committed.arrTriggered,
+      arrMessage: committed.arrMessage,
+      username: caller.username,
+    }
+  );
+
+  try {
+    getStoreDb()
+      .prepare(
+        `INSERT INTO upload_history (
+           media_type, title, destination_path, file_count, arr_triggered,
+           approval_status, requested_by_user_id, requested_by_username
+         ) VALUES (?, ?, ?, ?, ?, 'approved', ?, ?)`
+      )
+      .run(
+        plan.mediaType,
+        match.title,
+        committed.firstDestDir || plan.targetRootDir,
+        committed.copiedCount,
+        committed.arrTriggered ? 1 : 0,
+        caller.userId,
+        caller.username
+      );
+  } catch {
+    // ignore upload history error
+  }
+
+  return {
+    ok: true,
+    queuedForApproval: false,
+    copiedCount: committed.copiedCount,
+    arrTriggered: committed.arrTriggered,
+    arrMessage: committed.arrMessage,
+  };
+}
+
+export async function approvePendingUpload(
+  id: number,
+  reviewer: { userId: number | null; username: string }
+): Promise<{
+  ok: boolean;
+  copiedCount: number;
+  arrTriggered: boolean;
+  arrMessage: string;
+}> {
+  const db = getStoreDb();
+  const row = db.prepare('SELECT * FROM upload_history WHERE id = ?').get(id) as any;
+  if (!row) throw new Error(`Pending upload #${id} not found.`);
+  if (row.approval_status !== 'pending') {
+    throw new Error(`Upload #${id} is already "${row.approval_status}".`);
+  }
+  const staged = JSON.parse(row.staged_payload_json || '{}') as {
+    plan: UploadPreviewPlan;
+    match: UploadMetadataMatch;
+    season?: number;
+    episodeStart?: number;
+  };
+  if (!staged?.plan?.items) {
+    throw new Error(`Upload #${id} is missing staged upload payload.`);
+  }
+
+  const committed = await commitUploadPlanToLibrary(staged);
+  await cleanupStagedSources(staged.plan);
+
+  db.prepare(
+    `UPDATE upload_history SET
+       approval_status = 'approved',
+       destination_path = ?,
+       file_count = ?,
+       arr_triggered = ?,
+       reviewed_by_user_id = ?,
+       reviewed_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    committed.firstDestDir || row.destination_path,
+    committed.copiedCount,
+    committed.arrTriggered ? 1 : 0,
+    reviewer.userId,
+    id
+  );
+
+  logger.info('IMPORT', `Approved & imported staged upload #${id} by ${reviewer.username}`, {
+    copiedCount: committed.copiedCount,
+    destinationPath: committed.firstDestDir || row.destination_path,
+    arrTriggered: committed.arrTriggered,
+    arrMessage: committed.arrMessage,
+  });
+  emitPendingApprovalsUpdate();
+
+  return {
+    ok: true,
+    copiedCount: committed.copiedCount,
+    arrTriggered: committed.arrTriggered,
+    arrMessage: committed.arrMessage,
+  };
+}
+
+export async function rejectPendingUpload(
+  id: number,
+  reviewer: { userId: number | null; username: string },
+  reason?: string
+): Promise<{ ok: boolean }> {
+  const db = getStoreDb();
+  const row = db.prepare('SELECT * FROM upload_history WHERE id = ?').get(id) as any;
+  if (!row) throw new Error(`Pending upload #${id} not found.`);
+  if (row.approval_status !== 'pending') {
+    throw new Error(`Upload #${id} is already "${row.approval_status}".`);
+  }
+  try {
+    const staged = JSON.parse(row.staged_payload_json || '{}') as { plan?: UploadPreviewPlan };
+    if (staged?.plan) {
+      await cleanupStagedSources(staged.plan);
+    }
+  } catch {
+    // ignore invalid staged payload during rejection cleanup
+  }
+  db.prepare(
+    `UPDATE upload_history SET
+       approval_status = 'rejected',
+       reviewed_by_user_id = ?,
+       reviewed_at = datetime('now'),
+       rejection_reason = ?
+     WHERE id = ?`
+  ).run(reviewer.userId, reason || '', id);
+  logger.info('IMPORT', `Rejected staged upload #${id} by ${reviewer.username}`, { reason });
+  emitPendingApprovalsUpdate();
+  return { ok: true };
 }

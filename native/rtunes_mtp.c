@@ -145,7 +145,7 @@ static int get_io_int_prop(io_service_t service, CFStringRef key) {
 static int read_container(MTPSession *s, uint8_t **out_buf, uint32_t *out_len, uint16_t *out_type, uint16_t *out_code) {
     uint8_t hdr[512];
     UInt32 rlen = sizeof(hdr);
-    IOReturn kr = (*s->intf)->ReadPipeTO(s->intf, s->pipeIn, hdr, &rlen, 6000, 6000);
+    IOReturn kr = (*s->intf)->ReadPipeTO(s->intf, s->pipeIn, hdr, &rlen, 25000, 25000);
     if (kr != KERN_SUCCESS || rlen < 12) return -1;
     uint32_t total_len = *(uint32_t *)hdr;
     *out_type = *(uint16_t *)(hdr + 4);
@@ -612,6 +612,9 @@ static int upload_file_to_mtp(MTPSession *s, uint32_t storageId, const char *loc
             return -1;
         }
     }
+    if (totalContainerLen % 512ULL == 0) {
+        (*s->intf)->WritePipeTO(s->intf, s->pipeOut, chunkBuf, 0, 4000, 4000);
+    }
     free(chunkBuf);
     fclose(fp);
 
@@ -663,7 +666,7 @@ int main(int argc, char **argv) {
         CFMutableDictionaryRef matchingDict = IOServiceMatching(kIOUSBDeviceClassName);
         io_iterator_t iter;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iter) != KERN_SUCCESS) {
-            printf("{\"ok\":true,\"connected\":false}\n");
+            printf("{\"ok\":true,\"connected\":false,\"usbAttached\":false}\n");
             return 0;
         }
         io_service_t device;
@@ -692,7 +695,7 @@ int main(int argc, char **argv) {
                         json_escape(vendor[0] ? vendor : "MTP Vendor", vEsc, sizeof(vEsc));
                         json_escape(product[0] ? product : "MTP Device", pEsc, sizeof(pEsc));
                         json_escape(serial[0] ? serial : "MTP-DEFAULT", sEsc, sizeof(sEsc));
-                        printf("{\"ok\":true,\"connected\":true,\"vendor\":\"%s\",\"product\":\"%s\",\"serial\":\"%s\",\"vendorId\":%d,\"productId\":%d}\n",
+                        printf("{\"ok\":true,\"connected\":true,\"usbAttached\":true,\"vendor\":\"%s\",\"product\":\"%s\",\"serial\":\"%s\",\"vendorId\":%d,\"productId\":%d}\n",
                                vEsc, pEsc, sEsc, vid, pid);
                         IOObjectRelease(child);
                         IOObjectRelease(childIter);
@@ -707,7 +710,7 @@ int main(int argc, char **argv) {
             IOObjectRelease(device);
         }
         IOObjectRelease(iter);
-        printf("{\"ok\":true,\"connected\":false}\n");
+        printf("{\"ok\":true,\"connected\":false,\"usbAttached\":false}\n");
         return 0;
     }
 
@@ -832,8 +835,8 @@ int main(int argc, char **argv) {
             json_escape(desc[0] ? desc : "Storage", dEsc, sizeof(dEsc));
             json_escape(vol, volEsc, sizeof(volEsc));
 
-            printf("%s{\"storageId\":\"0x%08x\",\"storageIdNum\":%u,\"description\":\"%s\",\"volumeIdentifier\":\"%s\",\"totalBytes\":%llu,\"freeBytes\":%llu,\"hasManifest\":%s,\"manifestJson\":\"%s\"}",
-                   i > 0 ? "," : "", sid, sid, dEsc, volEsc, maxCap, freeBytes, hasManifest ? "true" : "false", manifestEsc);
+            printf("%s{\"storageId\":\"0x%08x\",\"storageIdNum\":%u,\"description\":\"%s\",\"volumeIdentifier\":\"%s\",\"totalBytes\":%llu,\"freeBytes\":%llu,\"maxCapacity\":%llu,\"freeSpaceInBytes\":%llu,\"hasManifest\":%s,\"manifestJson\":\"%s\"}",
+                   i > 0 ? "," : "", sid, sid, dEsc, volEsc, maxCap, freeBytes, maxCap, freeBytes, hasManifest ? "true" : "false", manifestEsc);
         }
         printf("]}\n");
         close_mtp_session(&s);
@@ -950,20 +953,32 @@ int main(int argc, char **argv) {
             return 1;
         }
         char line[4096];
-        int uploaded = 0, failed = 0;
+        int total = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            if (strchr(line, '\t')) {
+                total++;
+            }
+        }
+        rewind(fp);
+
+        int uploaded = 0, failed = 0, idx = 0;
         while (fgets(line, sizeof(line), fp)) {
             size_t len = strlen(line);
             while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
             char *tab = strchr(line, '\t');
             if (!tab) continue;
             *tab = 0;
+            idx++;
             const char *localPath = line;
             const char *remotePath = tab + 1;
             if (upload_file_to_mtp(&s, sid, localPath, remotePath) == 0) {
                 uploaded++;
-                fprintf(stderr, "PROGRESS\t%d\t%s\n", uploaded, remotePath);
+                printf("BATCH_OK %d/%d %s\n", idx, total, remotePath);
+                fflush(stdout);
             } else {
                 failed++;
+                printf("BATCH_ERR %d/%d %s upload_failed\n", idx, total, remotePath);
+                fflush(stdout);
             }
         }
         fclose(fp);

@@ -27,6 +27,8 @@ RetroTunes (`rTunes`) is built on the shoulders of open-source libraries, multim
 | **FFmpeg & FFprobe (`ffmpeg-static`, `ffprobe-static`)** | Hardware-accelerated 360p H.264/AAC video transcoding, live MKV/AVI remuxing, and 500×500 baseline JPEG cover art sanitization | LGPL-2.1+ / GPL-2.0+ | FFmpeg Developers & Eugeneware |
 | **HandBrakeCLI** *(optional sidecar)* | Alternative hardware/software video transcoding backend | GPL-2.0 | The HandBrake Team |
 | **music-metadata** | Pure JavaScript ID3v2, Vorbis/FLAC, MP4/M4A, and embedded cover art parser | MIT | Borewit & Contributors |
+| **bliss-rs (`bliss-audio`)** | Rust audio feature extractor (`Tempo`, `Zcr`, spectral descriptors, loudness, chroma) powering `rtunes-sonic` 8D Sonic DNA vectors | GPL-3.0 | Polochon-street & `bliss-rs` Contributors |
+| **Symphonia** | Pure-Rust audio decoding backend used by `rtunes-sonic` (`bliss-audio` `symphonia` feature) | MPL-2.0 | Philip Deljanov & `Symphonia` Contributors |
 | **libmtp** | Media Transfer Protocol (MTP) USB responder library used by the native `rtunes-mtp` sidecar (`native/rtunes_mtp.c`) | LGPL-2.1+ | Linus Walleij, Richard Low & `libmtp` Contributors |
 | **libusb** | Cross-platform USB device enumeration and bulk transfer transport underlying `libmtp` | LGPL-2.1+ | `libusb` Project |
 

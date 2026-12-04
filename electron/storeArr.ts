@@ -1,11 +1,24 @@
-import { getDb } from './db';
-import { getSettings } from './settings';
+import { emitPendingApprovalsUpdate, getCoreDb, getStoreDb, getVideoDb } from './db';
+import { AppSettings, getSettings } from './settings';
 import { getAuthState } from './authOidc';
+import { CallerContext, ForbiddenError, getCallerContext } from './auth/callerContext';
+import { resolvePersonalListenBrainzCredentials } from './auth/rbac';
 import { logger } from './logger';
+
+export type StoreMediaType = 'album' | 'movie' | 'series' | 'audiobook' | 'book';
+
+export interface StoreServiceAvailability {
+  music: boolean;
+  movies: boolean;
+  series: boolean;
+  audiobooks: boolean;
+  books: boolean;
+  gateway: boolean;
+}
 
 export interface StoreCatalogItem {
   id: string;
-  mediaType: 'album' | 'movie' | 'series';
+  mediaType: StoreMediaType;
   title: string;
   subtitle: string;
   year: number | null;
@@ -21,17 +34,20 @@ export interface StoreCatalogItem {
 }
 
 export interface StoreHomeData {
+  availableStores: StoreServiceAvailability;
   featuredBanners: StoreCatalogItem[];
   recommendedForYou: StoreCatalogItem[];
   recommendationBasis: string[];
   topAlbums: StoreCatalogItem[];
   topMovies: StoreCatalogItem[];
   topSeries: StoreCatalogItem[];
+  topAudiobooks: StoreCatalogItem[];
+  topBooks: StoreCatalogItem[];
 }
 
 export interface ArrQueueItem {
   id: string;
-  service: 'lidarr' | 'radarr' | 'sonarr';
+  service: 'lidarr' | 'radarr' | 'sonarr' | 'chaptarr' | 'audiobookshelf';
   title: string;
   status: string;
   sizeBytes: number;
@@ -44,9 +60,85 @@ export interface ArrQueueItem {
   quality: string;
 }
 
+export function getAvailableStores(
+  settings: AppSettings = getSettings(),
+  caller: CallerContext = getCallerContext()
+): StoreServiceAvailability {
+  const gateway = Boolean(
+    settings.authMode === 'authentik' && (settings.homelabGatewayUrl || '').trim()
+  );
+  const musicConfigured = Boolean(
+    ((settings.lidarrUrl || '').trim() && (settings.lidarrApiKey || '').trim()) || gateway
+  );
+  const moviesConfigured = Boolean(
+    ((settings.radarrUrl || '').trim() && (settings.radarrApiKey || '').trim()) || gateway
+  );
+  const seriesConfigured = Boolean(
+    ((settings.sonarrUrl || '').trim() && (settings.sonarrApiKey || '').trim()) || gateway
+  );
+  const audiobooksConfigured = Boolean(
+    ((settings.audiobookshelfUrl || '').trim() && (settings.audiobookshelfToken || '').trim()) ||
+      gateway
+  );
+  const booksConfigured = Boolean(
+    ((settings.chaptarrUrl || '').trim() && (settings.chaptarrApiKey || '').trim()) || gateway
+  );
+
+  const allow = (permVal: number) => caller.isSuperAdmin || permVal >= 1;
+
+  return {
+    music: musicConfigured && allow(caller.permissions.libMusic),
+    movies: moviesConfigured && allow(caller.permissions.libMovies),
+    series: seriesConfigured && allow(caller.permissions.libTvShows),
+    audiobooks: audiobooksConfigured && allow(caller.permissions.libAudiobooks),
+    books: booksConfigured && allow(caller.permissions.libBooks),
+    gateway,
+  };
+}
+
+function checkIfBookInLocalDb(title: string, author?: string): boolean {
+  try {
+    const db = getVideoDb();
+    if (author && author.trim()) {
+      const row = db
+        .prepare(
+          'SELECT id FROM books WHERE LOWER(title) = LOWER(?) AND LOWER(author) = LOWER(?) LIMIT 1'
+        )
+        .get(title, author);
+      if (row) return true;
+    }
+    const row = db
+      .prepare('SELECT id FROM books WHERE LOWER(title) = LOWER(?) LIMIT 1')
+      .get(title);
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+function checkIfAudiobookInLocalDb(title: string, author?: string): boolean {
+  try {
+    const db = getVideoDb();
+    if (author && author.trim()) {
+      const row = db
+        .prepare(
+          'SELECT id FROM audiobooks WHERE LOWER(title) = LOWER(?) AND LOWER(author) = LOWER(?) LIMIT 1'
+        )
+        .get(title, author);
+      if (row) return true;
+    }
+    const row = db
+      .prepare('SELECT id FROM audiobooks WHERE LOWER(title) = LOWER(?) LIMIT 1')
+      .get(title);
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
 function checkIfAlbumInLocalDb(artist: string, album: string): boolean {
   try {
-    const db = getDb();
+    const db = getCoreDb();
     const row = db
       .prepare('SELECT id FROM tracks WHERE LOWER(artist) = LOWER(?) AND LOWER(album) = LOWER(?) LIMIT 1')
       .get(artist, album);
@@ -217,47 +309,424 @@ async function fetchPopularSeries(limit = 16): Promise<StoreCatalogItem[]> {
   }
 }
 
+async function fetchAudiobookshelfLibraryTitles(settings: AppSettings): Promise<Set<string>> {
+  const titles = new Set<string>();
+  const base = (settings.audiobookshelfUrl || '').replace(/\/+$/, '');
+  const token = (settings.audiobookshelfToken || '').trim();
+  if (!base || !token) return titles;
+  try {
+    const libRes = await fetch(`${base}/api/libraries`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    if (!libRes.ok) return titles;
+    const libJson = (await libRes.json()) as { libraries?: { id: string; mediaType?: string }[] };
+    const bookLibs = (libJson.libraries || []).filter((l) => !l.mediaType || l.mediaType === 'book');
+    const targetLib = bookLibs[0] || libJson.libraries?.[0];
+    if (!targetLib) return titles;
+    const itemsRes = await fetch(
+      `${base}/api/libraries/${encodeURIComponent(targetLib.id)}/items?limit=250&minified=1`,
+      { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } }
+    );
+    if (!itemsRes.ok) return titles;
+    const itemsJson = (await itemsRes.json()) as {
+      results?: { media?: { metadata?: { title?: string } } }[];
+    };
+    for (const r of itemsJson.results || []) {
+      const t = r.media?.metadata?.title?.trim().toLowerCase();
+      if (t) titles.add(t);
+    }
+  } catch {
+    // ignore ABS unreachable during catalog check
+  }
+  return titles;
+}
+
+async function fetchTopAudiobooksCatalog(
+  settings: AppSettings,
+  limit = 16
+): Promise<StoreCatalogItem[]> {
+  const absTitles = await fetchAudiobookshelfLibraryTitles(settings);
+  try {
+    const res = await fetch(
+      `https://itunes.apple.com/search?media=audiobook&term=bestseller&limit=${limit}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        results?: {
+          collectionId?: number;
+          collectionName?: string;
+          artistName?: string;
+          releaseDate?: string;
+          primaryGenreName?: string;
+          description?: string;
+          artworkUrl100?: string;
+        }[];
+      };
+      const items = (data.results || [])
+        .filter((r) => Boolean(r.collectionName))
+        .slice(0, limit)
+        .map((r, idx): StoreCatalogItem => {
+          const title = String(r.collectionName || 'Unknown Audiobook');
+          const author = String(r.artistName || 'Unknown Author');
+          const poster = r.artworkUrl100
+            ? r.artworkUrl100.replace('100x100bb', '600x600bb')
+            : null;
+          return {
+            id: `ab-it-${r.collectionId || idx}`,
+            mediaType: 'audiobook',
+            title,
+            subtitle: author,
+            year: r.releaseDate ? parseInt(r.releaseDate.slice(0, 4), 10) || null : null,
+            genre: r.primaryGenreName || 'Audiobook',
+            overview: (r.description || '').replace(/<[^>]+>/g, '').slice(0, 320),
+            posterUrl: poster,
+            foreignId: r.collectionId ? String(r.collectionId) : '',
+            reasonBadge: idx < 3 ? `#${idx + 1} Audiobook` : undefined,
+            alreadyInLibrary:
+              absTitles.has(title.toLowerCase()) || checkIfAudiobookInLocalDb(title, author),
+          };
+        });
+      if (items.length > 0) return items;
+    }
+  } catch {
+    // fall through to direct ABS library listing
+  }
+
+  // Fallback: show recent items directly from Audiobookshelf library
+  const base = (settings.audiobookshelfUrl || '').replace(/\/+$/, '');
+  const token = (settings.audiobookshelfToken || '').trim();
+  if (!base || !token) return [];
+  try {
+    const libRes = await fetch(`${base}/api/libraries`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    if (!libRes.ok) return [];
+    const libJson = (await libRes.json()) as { libraries?: { id: string; mediaType?: string }[] };
+    const targetLib =
+      (libJson.libraries || []).find((l) => !l.mediaType || l.mediaType === 'book') ||
+      libJson.libraries?.[0];
+    if (!targetLib) return [];
+    const itemsRes = await fetch(
+      `${base}/api/libraries/${encodeURIComponent(targetLib.id)}/items?limit=${limit}&sort=addedAt&desc=1`,
+      { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } }
+    );
+    if (!itemsRes.ok) return [];
+    const itemsJson = (await itemsRes.json()) as {
+      results?: {
+        id: string;
+        media?: {
+          metadata?: {
+            title?: string;
+            authorName?: string;
+            narratorName?: string;
+            publishedYear?: string;
+            genres?: string[];
+            description?: string;
+          };
+        };
+      }[];
+    };
+    return (itemsJson.results || []).map((item): StoreCatalogItem => {
+      const md = item.media?.metadata || {};
+      const title = md.title || 'Untitled Audiobook';
+      const author = md.authorName || md.narratorName || 'Audiobookshelf';
+      return {
+        id: `abs-${item.id}`,
+        mediaType: 'audiobook',
+        title,
+        subtitle: author,
+        year: md.publishedYear ? parseInt(md.publishedYear, 10) || null : null,
+        genre: md.genres?.[0] || 'Audiobook',
+        overview: (md.description || '').replace(/<[^>]+>/g, '').slice(0, 320),
+        posterUrl: `${base}/api/items/${encodeURIComponent(item.id)}/cover`,
+        foreignId: item.id,
+        alreadyInLibrary: true,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function searchAudiobooksCatalog(
+  settings: AppSettings,
+  query: string
+): Promise<StoreCatalogItem[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return fetchTopAudiobooksCatalog(settings, 16);
+
+  const absTitles = await fetchAudiobookshelfLibraryTitles(settings);
+  const base = (settings.audiobookshelfUrl || '').replace(/\/+$/, '');
+  const token = (settings.audiobookshelfToken || '').trim();
+
+  // 1. Try Audiobookshelf Audible metadata search first if ABS is configured
+  if (base && token) {
+    try {
+      const res = await fetch(
+        `${base}/api/search/books?title=${encodeURIComponent(trimmed)}&provider=audible`,
+        { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } }
+      );
+      if (res.ok) {
+        const rows = (await res.json()) as {
+          title?: string;
+          author?: string;
+          narrator?: string;
+          publishedYear?: string;
+          genres?: string[];
+          description?: string;
+          cover?: string;
+          asin?: string;
+          isbn?: string;
+        }[];
+        if (Array.isArray(rows) && rows.length > 0) {
+          return rows.slice(0, 28).map((r, idx): StoreCatalogItem => {
+            const title = r.title || 'Untitled Audiobook';
+            const author = r.author || r.narrator || 'Unknown Author';
+            return {
+              id: `abs-search-${r.asin || r.isbn || idx}`,
+              mediaType: 'audiobook',
+              title,
+              subtitle: r.narrator && r.author ? `${r.author} • Narrated by ${r.narrator}` : author,
+              year: r.publishedYear ? parseInt(r.publishedYear, 10) || null : null,
+              genre: r.genres?.[0] || 'Audiobook',
+              overview: (r.description || '').replace(/<[^>]+>/g, '').slice(0, 320),
+              posterUrl: r.cover || null,
+              foreignId: r.asin || r.isbn || '',
+              alreadyInLibrary:
+                absTitles.has(title.toLowerCase()) || checkIfAudiobookInLocalDb(title, r.author),
+              rawPayload: r as unknown as Record<string, unknown>,
+            };
+          });
+        }
+      }
+    } catch {
+      // fall back to iTunes Audiobook search
+    }
+  }
+
+  // 2. Fallback: iTunes Audiobook search
+  try {
+    const res = await fetch(
+      `https://itunes.apple.com/search?media=audiobook&term=${encodeURIComponent(trimmed)}&limit=24`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      results?: {
+        collectionId?: number;
+        collectionName?: string;
+        artistName?: string;
+        releaseDate?: string;
+        primaryGenreName?: string;
+        description?: string;
+        artworkUrl100?: string;
+      }[];
+    };
+    return (data.results || [])
+      .filter((r) => Boolean(r.collectionName))
+      .map((r, idx): StoreCatalogItem => {
+        const title = String(r.collectionName || 'Unknown Audiobook');
+        const author = String(r.artistName || 'Unknown Author');
+        return {
+          id: `ab-it-${r.collectionId || idx}`,
+          mediaType: 'audiobook',
+          title,
+          subtitle: author,
+          year: r.releaseDate ? parseInt(r.releaseDate.slice(0, 4), 10) || null : null,
+          genre: r.primaryGenreName || 'Audiobook',
+          overview: (r.description || '').replace(/<[^>]+>/g, '').slice(0, 320),
+          posterUrl: r.artworkUrl100 ? r.artworkUrl100.replace('100x100bb', '600x600bb') : null,
+          foreignId: r.collectionId ? String(r.collectionId) : '',
+          alreadyInLibrary:
+            absTitles.has(title.toLowerCase()) || checkIfAudiobookInLocalDb(title, author),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function fetchTopBooksCatalog(limit = 16): Promise<StoreCatalogItem[]> {
+  try {
+    const res = await fetch(`https://openlibrary.org/trending/daily.json?limit=${limit}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      works?: {
+        key?: string;
+        title?: string;
+        author_name?: string[];
+        first_publish_year?: number;
+        cover_i?: number;
+      }[];
+    };
+    return (data.works || [])
+      .filter((w) => Boolean(w.title))
+      .slice(0, limit)
+      .map((w, idx): StoreCatalogItem => {
+        const title = w.title || 'Unknown Book';
+        const author = w.author_name?.[0] || 'Unknown Author';
+        return {
+          id: `ol-book-${(w.key || String(idx)).replace(/[^a-zA-Z0-9_-]/g, '')}`,
+          mediaType: 'book',
+          title,
+          subtitle: author,
+          year: w.first_publish_year || null,
+          genre: 'Book',
+          overview: `Trending book by ${author}`,
+          posterUrl: w.cover_i ? `https://covers.openlibrary.org/b/id/${w.cover_i}-L.jpg` : null,
+          foreignId: w.key || '',
+          reasonBadge: idx < 3 ? `#${idx + 1} Trending Book` : undefined,
+          alreadyInLibrary: checkIfBookInLocalDb(title, author),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function searchBooksCatalog(
+  settings: AppSettings,
+  query: string
+): Promise<StoreCatalogItem[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return fetchTopBooksCatalog(16);
+
+  const base = (settings.chaptarrUrl || '').replace(/\/+$/, '');
+  const apiKey = (settings.chaptarrApiKey || '').trim();
+
+  // 1. Try Chaptarr (Readarr-compatible) lookup first
+  if (base && apiKey) {
+    try {
+      const res = await fetch(`${base}/api/v1/book/lookup?term=${encodeURIComponent(trimmed)}`, {
+        headers: { 'X-Api-Key': apiKey, Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const items = (await res.json()) as Record<string, unknown>[];
+        if (Array.isArray(items) && items.length > 0) {
+          return items.slice(0, 30).map((it): StoreCatalogItem => {
+            const authorObj = it.author as { authorName?: string } | undefined;
+            const images = (it.images as { coverType?: string; remoteUrl?: string; url?: string }[]) || [];
+            const cover = images.find((img) => img.coverType === 'cover') || images[0];
+            const relDate = typeof it.releaseDate === 'string' ? it.releaseDate : '';
+            const authorName =
+              authorObj?.authorName || String(it.authorTitle || 'Unknown Author');
+            const title = String(it.title || 'Unknown Book');
+            return {
+              id: String(it.foreignBookId || it.id || Math.random()),
+              mediaType: 'book',
+              title,
+              subtitle: authorName,
+              year: relDate ? parseInt(relDate.slice(0, 4), 10) || null : null,
+              genre:
+                Array.isArray(it.genres) && it.genres.length > 0 ? String(it.genres[0]) : 'Book',
+              overview: String(it.overview || ''),
+              posterUrl:
+                cover?.remoteUrl ||
+                cover?.url ||
+                (typeof it.remoteCover === 'string' ? it.remoteCover : null),
+              foreignId: String(it.foreignBookId || ''),
+              alreadyInLibrary:
+                Boolean(it.id && Number(it.id) > 0) || checkIfBookInLocalDb(title, authorName),
+              rawPayload: it,
+            };
+          });
+        }
+      }
+    } catch {
+      // fall back to OpenLibrary search
+    }
+  }
+
+  // 2. Fallback: OpenLibrary search
+  try {
+    const res = await fetch(
+      `https://openlibrary.org/search.json?q=${encodeURIComponent(trimmed)}&limit=24`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      docs?: {
+        key?: string;
+        title?: string;
+        author_name?: string[];
+        first_publish_year?: number;
+        cover_i?: number;
+        subject?: string[];
+      }[];
+    };
+    return (data.docs || [])
+      .filter((d) => Boolean(d.title))
+      .map((d, idx): StoreCatalogItem => {
+        const title = d.title || 'Unknown Book';
+        const author = d.author_name?.[0] || 'Unknown Author';
+        return {
+          id: `ol-book-${(d.key || String(idx)).replace(/[^a-zA-Z0-9_-]/g, '')}`,
+          mediaType: 'book',
+          title,
+          subtitle: author,
+          year: d.first_publish_year || null,
+          genre: d.subject?.[0] || 'Book',
+          overview: d.subject?.slice(0, 3).join(' • ') || `Book by ${author}`,
+          posterUrl: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-L.jpg` : null,
+          foreignId: d.key || '',
+          alreadyInLibrary: checkIfBookInLocalDb(title, author),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Builds personalized recommendations based on the user's own library artists,
  * loved/5-star tracks, and ListenBrainz listening profile!
  */
 export async function getStorefrontHome(genreFilter?: string): Promise<StoreHomeData> {
   const start = Date.now();
-  const db = getDb();
+  const db = getCoreDb();
   const settings = getSettings();
+  const caller = getCallerContext();
+  const availableStores = getAvailableStores(settings, caller);
 
-  // 1. Inspect the user's top / favorite artists in their local library
-  const topLocalArtists = db
-    .prepare(
-      `SELECT artist, COUNT(*) as track_cnt, MAX(is_loved) as loved, MAX(local_star_rating) as max_stars
-       FROM tracks
-       WHERE artist IS NOT NULL AND artist != '' AND artist != 'Unknown Artist'
-       GROUP BY artist
-       ORDER BY loved DESC, max_stars DESC, SUM(play_count) DESC, track_cnt DESC
-       LIMIT 6`
-    )
-    .all() as { artist: string; track_cnt: number }[];
+  // 1. Inspect the user's top / favorite artists in their local library (only when Music store is available)
+  let seedArtists: string[] = [];
+  if (availableStores.music) {
+    const topLocalArtists = db
+      .prepare(
+        `SELECT artist, COUNT(*) as track_cnt, MAX(is_loved) as loved, MAX(local_star_rating) as max_stars
+         FROM tracks
+         WHERE artist IS NOT NULL AND artist != '' AND artist != 'Unknown Artist'
+         GROUP BY artist
+         ORDER BY loved DESC, max_stars DESC, SUM(play_count) DESC, track_cnt DESC
+         LIMIT 6`
+      )
+      .all() as { artist: string; track_cnt: number }[];
 
-  const seedArtists = topLocalArtists.map((a) => a.artist);
+    seedArtists = topLocalArtists.map((a) => a.artist);
 
-  // Also check ListenBrainz top artists for the user if ListenBrainz username is configured
-  if (settings.listenbrainzUsername && seedArtists.length < 4) {
-    try {
-      const lbRes = await fetch(
-        `https://api.listenbrainz.org/1/stats/user/${encodeURIComponent(settings.listenbrainzUsername)}/artists?range=all_time&count=5`
-      );
-      if (lbRes.ok) {
-        const lbData = (await lbRes.json()) as {
-          payload?: { artists?: { artist_name?: string }[] };
-        };
-        for (const a of lbData.payload?.artists || []) {
-          if (a.artist_name && !seedArtists.includes(a.artist_name)) {
-            seedArtists.push(a.artist_name);
+    // Also check ListenBrainz top artists for the user if personal ListenBrainz username is configured
+    const personalLbUsername = resolvePersonalListenBrainzCredentials(caller).username;
+    if (personalLbUsername && seedArtists.length < 4) {
+      try {
+        const lbRes = await fetch(
+          `https://api.listenbrainz.org/1/stats/user/${encodeURIComponent(personalLbUsername)}/artists?range=all_time&count=5`
+        );
+        if (lbRes.ok) {
+          const lbData = (await lbRes.json()) as {
+            payload?: { artists?: { artist_name?: string }[] };
+          };
+          for (const a of lbData.payload?.artists || []) {
+            if (a.artist_name && !seedArtists.includes(a.artist_name)) {
+              seedArtists.push(a.artist_name);
+            }
           }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
 
@@ -274,59 +743,63 @@ export async function getStorefrontHome(genreFilter?: string): Promise<StoreHome
   };
   const genreId = genreFilter ? GENRE_ID_MAP[genreFilter] : undefined;
 
-  const [topAlbums, topMovies, topSeries] = await Promise.all([
-    fetchTopAlbumsCatalog(18, genreId),
-    fetchTopMoviesCatalog(16),
-    fetchPopularSeries(16),
+  const [topAlbums, topMovies, topSeries, topAudiobooks, topBooks] = await Promise.all([
+    availableStores.music ? fetchTopAlbumsCatalog(18, genreId) : Promise.resolve([]),
+    availableStores.movies ? fetchTopMoviesCatalog(16) : Promise.resolve([]),
+    availableStores.series ? fetchPopularSeries(16) : Promise.resolve([]),
+    availableStores.audiobooks ? fetchTopAudiobooksCatalog(settings, 16) : Promise.resolve([]),
+    availableStores.books ? fetchTopBooksCatalog(16) : Promise.resolve([]),
   ]);
 
-  // Fetch personalized album suggestions based on the user's seed artists or genre filter
+  // Fetch personalized album suggestions only when Music store is available
   const recommendedForYou: StoreCatalogItem[] = [];
-  const searchSeeds = genreFilter
-    ? [genreFilter]
-    : seedArtists.length > 0
-    ? seedArtists.slice(0, 4)
-    : ['Turnstile', 'Blink-182', 'Deftones', 'The Cure'];
+  if (availableStores.music) {
+    const searchSeeds = genreFilter
+      ? [genreFilter]
+      : seedArtists.length > 0
+      ? seedArtists.slice(0, 4)
+      : ['Turnstile', 'Blink-182', 'Deftones', 'The Cure'];
 
-  await Promise.all(
-    searchSeeds.map(async (seed) => {
-      try {
-        const res = await fetch(
-          `https://api.deezer.com/search/album?q=${encodeURIComponent(seed)}&limit=5`
-        );
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          data?: {
-            id: number;
-            title: string;
-            cover_big?: string;
-            cover_medium?: string;
-            artist?: { name?: string };
-            record_type?: string;
-          }[];
-        };
-        for (const alb of data.data || []) {
-          const artistName = alb.artist?.name || seed;
-          const inLib = checkIfAlbumInLocalDb(artistName, alb.title);
-          recommendedForYou.push({
-            id: `rec-alb-${alb.id}`,
-            mediaType: 'album',
-            title: alb.title,
-            subtitle: artistName,
-            year: null,
-            genre: alb.record_type ? alb.record_type.toUpperCase() : 'Music',
-            overview: `Recommended based on ${seed}`,
-            posterUrl: alb.cover_big || alb.cover_medium || null,
-            foreignId: '',
-            reasonBadge: seedArtists.includes(seed) ? `Because you like ${seed}` : `Trending in ${seed}`,
-            alreadyInLibrary: inLib,
-          });
+    await Promise.all(
+      searchSeeds.map(async (seed) => {
+        try {
+          const res = await fetch(
+            `https://api.deezer.com/search/album?q=${encodeURIComponent(seed)}&limit=5`
+          );
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            data?: {
+              id: number;
+              title: string;
+              cover_big?: string;
+              cover_medium?: string;
+              artist?: { name?: string };
+              record_type?: string;
+            }[];
+          };
+          for (const alb of data.data || []) {
+            const artistName = alb.artist?.name || seed;
+            const inLib = checkIfAlbumInLocalDb(artistName, alb.title);
+            recommendedForYou.push({
+              id: `rec-alb-${alb.id}`,
+              mediaType: 'album',
+              title: alb.title,
+              subtitle: artistName,
+              year: null,
+              genre: alb.record_type ? alb.record_type.toUpperCase() : 'Music',
+              overview: `Recommended based on ${seed}`,
+              posterUrl: alb.cover_big || alb.cover_medium || null,
+              foreignId: '',
+              reasonBadge: seedArtists.includes(seed) ? `Because you like ${seed}` : `Trending in ${seed}`,
+              alreadyInLibrary: inLib,
+            });
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
-    })
-  );
+      })
+    );
+  }
 
   // De-duplicate recommendations and prioritize albums not already in the user's library
   const seenRec = new Set<string>();
@@ -345,27 +818,32 @@ export async function getStorefrontHome(genreFilter?: string): Promise<StoreHome
     ...(topAlbums[0] ? [topAlbums[0]] : []),
     ...(topMovies[0] ? [topMovies[0]] : []),
     ...(topSeries[0] ? [topSeries[0]] : []),
+    ...(topAudiobooks[0] ? [topAudiobooks[0]] : []),
+    ...(topBooks[0] ? [topBooks[0]] : []),
   ].slice(0, 3);
 
   logger.debug(
     'ARR_STORE',
-    `Loaded Storefront Home (${uniqueRecs.length} recommendations, ${topAlbums.length} albums, ${topMovies.length} movies, ${topSeries.length} series)`,
-    { seedArtists },
+    `Loaded Storefront Home (${uniqueRecs.length} recommendations, ${topAlbums.length} albums, ${topMovies.length} movies, ${topSeries.length} series, ${topAudiobooks.length} audiobooks, ${topBooks.length} books)`,
+    { seedArtists, availableStores },
     Date.now() - start
   );
 
   return {
+    availableStores,
     featuredBanners,
     recommendedForYou: uniqueRecs,
     recommendationBasis: seedArtists,
     topAlbums,
     topMovies,
     topSeries,
+    topAudiobooks,
+    topBooks,
   };
 }
 
 export async function searchStoreCatalog(
-  category: 'album' | 'movie' | 'series',
+  category: StoreMediaType,
   query: string
 ): Promise<StoreCatalogItem[]> {
   const start = Date.now();
@@ -376,7 +854,9 @@ export async function searchStoreCatalog(
     const home = await getStorefrontHome();
     if (category === 'album') return home.topAlbums;
     if (category === 'movie') return home.topMovies;
-    return home.topSeries;
+    if (category === 'series') return home.topSeries;
+    if (category === 'audiobook') return home.topAudiobooks;
+    return home.topBooks;
   }
 
   try {
@@ -570,6 +1050,14 @@ export async function searchStoreCatalog(
       }
     }
 
+    if (category === 'audiobook') {
+      return await searchAudiobooksCatalog(settings, trimmed);
+    }
+
+    if (category === 'book') {
+      return await searchBooksCatalog(settings, trimmed);
+    }
+
     return [];
   } catch (err) {
     logger.error('ARR_STORE', `Store catalog search failed (${category}: "${trimmed}")`, err, Date.now() - start);
@@ -577,216 +1065,471 @@ export async function searchStoreCatalog(
   }
 }
 
-export async function requestStoreItem(item: StoreCatalogItem): Promise<{
-  ok: boolean;
-  message: string;
-}> {
-  const start = Date.now();
+async function dispatchStoreRequestExternal(
+  item: StoreCatalogItem
+): Promise<{ service: string; payloadJson: string; message: string }> {
   const settings = getSettings();
   const auth = getAuthState();
 
-  try {
-    if (settings.authMode === 'authentik' && settings.homelabGatewayUrl && auth.accessToken) {
-      const gwBase = settings.homelabGatewayUrl.replace(/\/+$/, '');
-      const res = await fetch(`${gwBase}/api/requests/${item.mediaType}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${auth.accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(item),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`Gateway returned HTTP ${res.status}: ${text}`);
-      }
-      const msg = `Requested "${item.title}" (${auth.user?.username || 'User'})`;
-      logger.info('ARR_STORE', msg, { item }, Date.now() - start);
-      return { ok: true, message: msg };
+  if (settings.authMode === 'authentik' && settings.homelabGatewayUrl && auth.accessToken) {
+    const gwBase = settings.homelabGatewayUrl.replace(/\/+$/, '');
+    const res = await fetch(`${gwBase}/api/requests/${item.mediaType}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(item),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Gateway returned HTTP ${res.status}: ${text}`);
+    }
+    return {
+      service: 'gateway',
+      payloadJson: JSON.stringify(item),
+      message: `Requested "${item.title}" (${auth.user?.username || 'User'})`,
+    };
+  }
+
+  if (item.mediaType === 'album') {
+    const base = settings.lidarrUrl.replace(/\/+$/, '');
+    const apiKey = settings.lidarrApiKey.trim();
+    if (!base || !apiKey) {
+      throw new Error('Configure your Music download service in Preferences -> API Keys to download albums.');
     }
 
-    if (item.mediaType === 'album') {
-      const base = settings.lidarrUrl.replace(/\/+$/, '');
-      const apiKey = settings.lidarrApiKey.trim();
-      if (!base || !apiKey) {
-        throw new Error('Configure your Music download service in Preferences -> API Keys to download albums.');
+    let rootFolder = settings.lidarrRootFolderPath;
+    if (!rootFolder) {
+      const rfRes = await fetch(`${base}/api/v1/rootfolder`, {
+        headers: { 'X-Api-Key': apiKey },
+      });
+      if (rfRes.ok) {
+        const rfs = (await rfRes.json()) as { path: string }[];
+        rootFolder = rfs[0]?.path || '/music';
       }
+    }
 
-      let rootFolder = settings.lidarrRootFolderPath;
-      if (!rootFolder) {
-        const rfRes = await fetch(`${base}/api/v1/rootfolder`, {
-          headers: { 'X-Api-Key': apiKey },
-        });
-        if (rfRes.ok) {
-          const rfs = (await rfRes.json()) as { path: string }[];
-          rootFolder = rfs[0]?.path || '/music';
-        }
+    const lookupTerm = item.foreignId
+      ? `lidarr:${item.foreignId}`
+      : `${item.subtitle} ${item.title}`;
+    const lookupRes = await fetch(
+      `${base}/api/v1/album/lookup?term=${encodeURIComponent(lookupTerm)}`,
+      { headers: { 'X-Api-Key': apiKey } }
+    );
+    const lookupItems = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
+    const basePayload = lookupItems[0] || item.rawPayload;
+    if (!basePayload) {
+      throw new Error(`Could not find matching release metadata for "${item.title}" by ${item.subtitle}.`);
+    }
+
+    const artistPayload = (basePayload.artist as Record<string, unknown>) || {};
+    const postBody = {
+      ...basePayload,
+      monitored: true,
+      addOptions: { searchForNewAlbum: true },
+      artist: {
+        ...artistPayload,
+        qualityProfileId: settings.lidarrQualityProfileId || 1,
+        metadataProfileId: settings.lidarrMetadataProfileId || 1,
+        rootFolderPath: rootFolder,
+        monitored: true,
+      },
+    };
+
+    const postRes = await fetch(`${base}/api/v1/album`, {
+      method: 'POST',
+      headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(postBody),
+    });
+
+    if (!postRes.ok) {
+      const errText = await postRes.text();
+      throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
+    }
+
+    return {
+      service: 'lidarr',
+      payloadJson: JSON.stringify(postBody),
+      message: `"${item.title}" by ${item.subtitle} has been added to your download queue.`,
+    };
+  }
+
+  if (item.mediaType === 'movie') {
+    const base = settings.radarrUrl.replace(/\/+$/, '');
+    const apiKey = settings.radarrApiKey.trim();
+    if (!base || !apiKey) {
+      throw new Error('Configure your Movie download service in Preferences -> API Keys to download movies.');
+    }
+
+    let rootFolder = settings.radarrRootFolderPath;
+    if (!rootFolder) {
+      const rfRes = await fetch(`${base}/api/v3/rootfolder`, {
+        headers: { 'X-Api-Key': apiKey },
+      });
+      if (rfRes.ok) {
+        const rfs = (await rfRes.json()) as { path: string }[];
+        rootFolder = rfs[0]?.path || '/movies';
       }
+    }
 
-      const lookupTerm = item.foreignId
-        ? `lidarr:${item.foreignId}`
-        : `${item.subtitle} ${item.title}`;
+    let basePayload = item.rawPayload;
+    if (!basePayload || !item.foreignId) {
       const lookupRes = await fetch(
-        `${base}/api/v1/album/lookup?term=${encodeURIComponent(lookupTerm)}`,
+        `${base}/api/v3/movie/lookup?term=${encodeURIComponent(`${item.title} ${item.year || ''}`)}`,
         { headers: { 'X-Api-Key': apiKey } }
       );
-      const lookupItems = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
-      const basePayload = lookupItems[0] || item.rawPayload;
-      if (!basePayload) {
-        throw new Error(`Could not find matching release metadata for "${item.title}" by ${item.subtitle}.`);
+      const list = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
+      basePayload = list[0];
+    }
+
+    if (!basePayload) {
+      throw new Error(`Could not resolve movie "${item.title}" in catalog.`);
+    }
+
+    const postBody = {
+      ...basePayload,
+      qualityProfileId: settings.radarrQualityProfileId || 1,
+      rootFolderPath: rootFolder,
+      monitored: true,
+      addOptions: { searchForMovie: true },
+    };
+
+    const postRes = await fetch(`${base}/api/v3/movie`, {
+      method: 'POST',
+      headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(postBody),
+    });
+
+    if (!postRes.ok) {
+      const errText = await postRes.text();
+      throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
+    }
+
+    return {
+      service: 'radarr',
+      payloadJson: JSON.stringify(postBody),
+      message: `"${item.title}" has been added to your movie download queue.`,
+    };
+  }
+
+  if (item.mediaType === 'series') {
+    const base = settings.sonarrUrl.replace(/\/+$/, '');
+    const apiKey = settings.sonarrApiKey.trim();
+    if (!base || !apiKey) {
+      throw new Error('Configure your TV Series download service in Preferences -> API Keys to download shows.');
+    }
+
+    let rootFolder = settings.sonarrRootFolderPath;
+    if (!rootFolder) {
+      const rfRes = await fetch(`${base}/api/v3/rootfolder`, {
+        headers: { 'X-Api-Key': apiKey },
+      });
+      if (rfRes.ok) {
+        const rfs = (await rfRes.json()) as { path: string }[];
+        rootFolder = rfs[0]?.path || '/tv';
+      }
+    }
+
+    let basePayload = item.rawPayload;
+    if (!basePayload) {
+      const term = item.foreignId ? `tvdb:${item.foreignId}` : item.title;
+      const lookupRes = await fetch(
+        `${base}/api/v3/series/lookup?term=${encodeURIComponent(term)}`,
+        { headers: { 'X-Api-Key': apiKey } }
+      );
+      const list = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
+      basePayload = list[0];
+    }
+
+    if (!basePayload) {
+      throw new Error(`Could not resolve series "${item.title}" in catalog.`);
+    }
+
+    const postBody = {
+      ...basePayload,
+      qualityProfileId: settings.sonarrQualityProfileId || 1,
+      languageProfileId: 1,
+      rootFolderPath: rootFolder,
+      monitored: true,
+      seasonFolder: true,
+      addOptions: { searchForMissingEpisodes: true },
+    };
+
+    const postRes = await fetch(`${base}/api/v3/series`, {
+      method: 'POST',
+      headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(postBody),
+    });
+
+    if (!postRes.ok) {
+      const errText = await postRes.text();
+      throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
+    }
+
+    return {
+      service: 'sonarr',
+      payloadJson: JSON.stringify(postBody),
+      message: `"${item.title}" has been added to your TV download queue.`,
+    };
+  }
+
+  if (item.mediaType === 'book' || item.mediaType === 'audiobook') {
+    const chaptarrBase = (settings.chaptarrUrl || '').replace(/\/+$/, '');
+    const chaptarrKey = (settings.chaptarrApiKey || '').trim();
+    const absBase = (settings.audiobookshelfUrl || '').replace(/\/+$/, '');
+    const absToken = (settings.audiobookshelfToken || '').trim();
+
+    // Books always go to Chaptarr; Audiobooks prefer Chaptarr when configured and fallback to Audiobookshelf scan/request
+    if (chaptarrBase && chaptarrKey) {
+      let rootFolder = '';
+      let qualityProfileId = 1;
+      let metadataProfileId = 1;
+
+      const [rfRes, qpRes, mpRes] = await Promise.all([
+        fetch(`${chaptarrBase}/api/v1/rootfolder`, { headers: { 'X-Api-Key': chaptarrKey } }).catch(() => null),
+        fetch(`${chaptarrBase}/api/v1/qualityprofile`, { headers: { 'X-Api-Key': chaptarrKey } }).catch(() => null),
+        fetch(`${chaptarrBase}/api/v1/metadataprofile`, { headers: { 'X-Api-Key': chaptarrKey } }).catch(() => null),
+      ]);
+      if (rfRes?.ok) {
+        const rfs = (await rfRes.json()) as { path: string }[];
+        rootFolder = rfs[0]?.path || (item.mediaType === 'audiobook' ? '/audiobooks' : '/books');
+      } else {
+        rootFolder = item.mediaType === 'audiobook' ? '/audiobooks' : '/books';
+      }
+      if (qpRes?.ok) {
+        const qps = (await qpRes.json()) as { id: number }[];
+        if (qps[0]?.id) qualityProfileId = qps[0].id;
+      }
+      if (mpRes?.ok) {
+        const mps = (await mpRes.json()) as { id: number }[];
+        if (mps[0]?.id) metadataProfileId = mps[0].id;
       }
 
-      const artistPayload = (basePayload.artist as Record<string, unknown>) || {};
-      const postBody = {
-        ...basePayload,
-        monitored: true,
-        addOptions: { searchForNewAlbum: true },
-        artist: {
-          ...artistPayload,
-          qualityProfileId: settings.lidarrQualityProfileId || 1,
-          metadataProfileId: settings.lidarrMetadataProfileId || 1,
-          rootFolderPath: rootFolder,
+      let basePayload =
+        item.rawPayload && (item.rawPayload.foreignBookId || item.rawPayload.author)
+          ? item.rawPayload
+          : undefined;
+
+      if (!basePayload) {
+        const lookupTerm = `${item.title} ${item.subtitle || ''}`.trim();
+        const lookupRes = await fetch(
+          `${chaptarrBase}/api/v1/book/lookup?term=${encodeURIComponent(lookupTerm)}`,
+          { headers: { 'X-Api-Key': chaptarrKey, Accept: 'application/json' } }
+        );
+        const list = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
+        basePayload = list[0];
+      }
+
+      if (basePayload) {
+        const authorPayload = (basePayload.author as Record<string, unknown>) || {};
+        const postBody = {
+          ...basePayload,
           monitored: true,
-        },
-      };
+          addOptions: { searchForNewBook: true },
+          author: {
+            ...authorPayload,
+            qualityProfileId,
+            metadataProfileId,
+            rootFolderPath: rootFolder,
+            monitored: true,
+          },
+        };
 
-      const postRes = await fetch(`${base}/api/v1/album`, {
-        method: 'POST',
-        headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify(postBody),
-      });
-
-      if (!postRes.ok) {
-        const errText = await postRes.text();
-        throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
-      }
-
-      const msg = `"${item.title}" by ${item.subtitle} has been added to your download queue.`;
-      logger.info('ARR_STORE', msg, { title: item.title }, Date.now() - start);
-      return { ok: true, message: msg };
-    }
-
-    if (item.mediaType === 'movie') {
-      const base = settings.radarrUrl.replace(/\/+$/, '');
-      const apiKey = settings.radarrApiKey.trim();
-      if (!base || !apiKey) {
-        throw new Error('Configure your Movie download service in Preferences -> API Keys to download movies.');
-      }
-
-      let rootFolder = settings.radarrRootFolderPath;
-      if (!rootFolder) {
-        const rfRes = await fetch(`${base}/api/v3/rootfolder`, {
-          headers: { 'X-Api-Key': apiKey },
+        const postRes = await fetch(`${chaptarrBase}/api/v1/book`, {
+          method: 'POST',
+          headers: { 'X-Api-Key': chaptarrKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify(postBody),
         });
-        if (rfRes.ok) {
-          const rfs = (await rfRes.json()) as { path: string }[];
-          rootFolder = rfs[0]?.path || '/movies';
+        if (!postRes.ok) {
+          const errText = await postRes.text();
+          throw new Error(`Chaptarr returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
         }
+
+        return {
+          service: 'chaptarr',
+          payloadJson: JSON.stringify(postBody),
+          message: `"${item.title}" has been added to your Chaptarr ${
+            item.mediaType === 'audiobook' ? 'audiobook' : 'book'
+          } download queue.`,
+        };
       }
 
-      let basePayload = item.rawPayload;
-      if (!basePayload || !item.foreignId) {
-        const lookupRes = await fetch(
-          `${base}/api/v3/movie/lookup?term=${encodeURIComponent(`${item.title} ${item.year || ''}`)}`,
-          { headers: { 'X-Api-Key': apiKey } }
-        );
-        const list = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
-        basePayload = list[0];
+      if (item.mediaType === 'book') {
+        throw new Error(`Could not resolve book "${item.title}" in Chaptarr.`);
       }
-
-      if (!basePayload) {
-        throw new Error(`Could not resolve movie "${item.title}" in catalog.`);
-      }
-
-      const postBody = {
-        ...basePayload,
-        qualityProfileId: settings.radarrQualityProfileId || 1,
-        rootFolderPath: rootFolder,
-        monitored: true,
-        addOptions: { searchForMovie: true },
-      };
-
-      const postRes = await fetch(`${base}/api/v3/movie`, {
-        method: 'POST',
-        headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify(postBody),
-      });
-
-      if (!postRes.ok) {
-        const errText = await postRes.text();
-        throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
-      }
-
-      const msg = `"${item.title}" has been added to your movie download queue.`;
-      logger.info('ARR_STORE', msg, { title: item.title }, Date.now() - start);
-      return { ok: true, message: msg };
     }
 
-    if (item.mediaType === 'series') {
-      const base = settings.sonarrUrl.replace(/\/+$/, '');
-      const apiKey = settings.sonarrApiKey.trim();
-      if (!base || !apiKey) {
-        throw new Error('Configure your TV Series download service in Preferences -> API Keys to download shows.');
-      }
-
-      let rootFolder = settings.sonarrRootFolderPath;
-      if (!rootFolder) {
-        const rfRes = await fetch(`${base}/api/v3/rootfolder`, {
-          headers: { 'X-Api-Key': apiKey },
-        });
-        if (rfRes.ok) {
-          const rfs = (await rfRes.json()) as { path: string }[];
-          rootFolder = rfs[0]?.path || '/tv';
-        }
-      }
-
-      let basePayload = item.rawPayload;
-      if (!basePayload) {
-        const term = item.foreignId ? `tvdb:${item.foreignId}` : item.title;
-        const lookupRes = await fetch(
-          `${base}/api/v3/series/lookup?term=${encodeURIComponent(term)}`,
-          { headers: { 'X-Api-Key': apiKey } }
-        );
-        const list = lookupRes.ok ? ((await lookupRes.json()) as Record<string, unknown>[]) : [];
-        basePayload = list[0];
-      }
-
-      if (!basePayload) {
-        throw new Error(`Could not resolve series "${item.title}" in catalog.`);
-      }
-
-      const postBody = {
-        ...basePayload,
-        qualityProfileId: settings.sonarrQualityProfileId || 1,
-        languageProfileId: 1,
-        rootFolderPath: rootFolder,
-        monitored: true,
-        seasonFolder: true,
-        addOptions: { searchForMissingEpisodes: true },
-      };
-
-      const postRes = await fetch(`${base}/api/v3/series`, {
-        method: 'POST',
-        headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify(postBody),
-      });
-
-      if (!postRes.ok) {
-        const errText = await postRes.text();
-        throw new Error(`Request returned HTTP ${postRes.status}: ${errText.slice(0, 180)}`);
-      }
-
-      const msg = `"${item.title}" has been added to your TV download queue.`;
-      logger.info('ARR_STORE', msg, { title: item.title }, Date.now() - start);
-      return { ok: true, message: msg };
+    if (item.mediaType === 'book') {
+      throw new Error('Configure Chaptarr in Preferences -> Store & API Keys to request books.');
     }
 
-    return { ok: false, message: 'Unsupported media type.' };
+    // Audiobook fallback via Audiobookshelf
+    if (!absBase || !absToken) {
+      throw new Error(
+        'Configure Audiobookshelf (or Chaptarr) in Preferences -> Store & API Keys to request audiobooks.'
+      );
+    }
+
+    const libRes = await fetch(`${absBase}/api/libraries`, {
+      headers: { Authorization: `Bearer ${absToken}`, Accept: 'application/json' },
+    });
+    if (!libRes.ok) {
+      throw new Error(`Audiobookshelf returned HTTP ${libRes.status}: ${libRes.statusText}`);
+    }
+    const libJson = (await libRes.json()) as { libraries?: { id: string; mediaType?: string }[] };
+    const bookLib =
+      (libJson.libraries || []).find((l) => !l.mediaType || l.mediaType === 'book') ||
+      libJson.libraries?.[0];
+    if (bookLib?.id) {
+      await fetch(`${absBase}/api/libraries/${encodeURIComponent(bookLib.id)}/scan`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${absToken}` },
+      }).catch(() => {});
+    }
+
+    return {
+      service: 'audiobookshelf',
+      payloadJson: JSON.stringify(item),
+      message: `Logged "${item.title}" audiobook request for Audiobookshelf and triggered a library scan.`,
+    };
+  }
+
+  throw new Error('Unsupported media type.');
+}
+
+export async function requestStoreItem(item: StoreCatalogItem): Promise<{
+  ok: boolean;
+  queuedForApproval?: boolean;
+  requestId?: number;
+  message: string;
+}> {
+  const start = Date.now();
+  const caller = getCallerContext();
+  const storeLevel = caller.isSuperAdmin ? 2 : caller.permissions.storeRequest;
+  if (storeLevel < 1) {
+    throw new ForbiddenError('Your role does not allow requesting media from the Store.');
+  }
+
+  try {
+    if (storeLevel === 1) {
+      const targetService =
+        item.mediaType === 'album'
+          ? 'lidarr'
+          : item.mediaType === 'movie'
+          ? 'radarr'
+          : item.mediaType === 'series'
+          ? 'sonarr'
+          : item.mediaType === 'book'
+          ? 'chaptarr'
+          : 'audiobookshelf';
+      const serialized = JSON.stringify(item);
+      const info = getStoreDb()
+        .prepare(
+          `INSERT INTO store_requests (
+             media_type, title, subtitle, foreign_id, service, status,
+             payload_json, approval_status, requested_by_user_id, requested_by_username, staged_payload_json
+           ) VALUES (?, ?, ?, ?, ?, 'pending', ?, 'pending', ?, ?, ?)`
+        )
+        .run(
+          item.mediaType,
+          item.title,
+          item.subtitle,
+          item.foreignId || '',
+          targetService,
+          serialized,
+          caller.userId,
+          caller.username,
+          serialized
+        );
+      const requestId = Number(info.lastInsertRowid);
+      const msg = `"${item.title}" submitted for Manager/Label approval (Request #${requestId}).`;
+      emitPendingApprovalsUpdate();
+      logger.info('ARR_STORE', msg, { requester: caller.username }, Date.now() - start);
+      return { ok: true, queuedForApproval: true, requestId, message: msg };
+    }
+
+    const dispatched = await dispatchStoreRequestExternal(item);
+    getStoreDb()
+      .prepare(
+        `INSERT INTO store_requests (
+           media_type, title, subtitle, foreign_id, service, status,
+           payload_json, approval_status, requested_by_user_id, requested_by_username
+         ) VALUES (?, ?, ?, ?, ?, 'requested', ?, 'approved', ?, ?)`
+      )
+      .run(
+        item.mediaType,
+        item.title,
+        item.subtitle,
+        item.foreignId || '',
+        dispatched.service,
+        dispatched.payloadJson,
+        caller.userId,
+        caller.username
+      );
+    logger.info('ARR_STORE', dispatched.message, { title: item.title }, Date.now() - start);
+    return { ok: true, queuedForApproval: false, message: dispatched.message };
   } catch (err) {
+    if (err instanceof ForbiddenError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     logger.error('ARR_STORE', `Store request failed for "${item.title}": ${msg}`, err);
     return { ok: false, message: msg };
   }
+}
+
+export async function approvePendingStoreRequest(
+  id: number,
+  reviewer: { userId: number | null; username: string }
+): Promise<{ ok: boolean; message: string }> {
+  const db = getStoreDb();
+  const row = db.prepare('SELECT * FROM store_requests WHERE id = ?').get(id) as any;
+  if (!row) throw new Error(`Pending store request #${id} not found.`);
+  if (row.approval_status !== 'pending') {
+    throw new Error(`Store request #${id} is already "${row.approval_status}".`);
+  }
+  const item = JSON.parse(row.staged_payload_json || row.payload_json || '{}') as StoreCatalogItem;
+  if (!item?.mediaType || !item?.title) {
+    throw new Error(`Store request #${id} is missing staged request item payload.`);
+  }
+  const dispatched = await dispatchStoreRequestExternal(item);
+  db.prepare(
+    `UPDATE store_requests SET
+       status = 'requested',
+       approval_status = 'approved',
+       service = ?,
+       payload_json = ?,
+       reviewed_by_user_id = ?,
+       reviewed_at = datetime('now')
+     WHERE id = ?`
+  ).run(dispatched.service, dispatched.payloadJson, reviewer.userId, id);
+  logger.info('ARR_STORE', `Approved store request #${id} by ${reviewer.username}`, { title: item.title });
+  emitPendingApprovalsUpdate();
+  return { ok: true, message: dispatched.message };
+}
+
+export function rejectPendingStoreRequest(
+  id: number,
+  reviewer: { userId: number | null; username: string },
+  reason?: string
+): { ok: boolean } {
+  const db = getStoreDb();
+  const row = db.prepare('SELECT * FROM store_requests WHERE id = ?').get(id) as any;
+  if (!row) throw new Error(`Pending store request #${id} not found.`);
+  if (row.approval_status !== 'pending') {
+    throw new Error(`Store request #${id} is already "${row.approval_status}".`);
+  }
+  db.prepare(
+    `UPDATE store_requests SET
+       status = 'rejected',
+       approval_status = 'rejected',
+       reviewed_by_user_id = ?,
+       reviewed_at = datetime('now'),
+       rejection_reason = ?
+     WHERE id = ?`
+  ).run(reviewer.userId, reason || '', id);
+  logger.info('ARR_STORE', `Rejected store request #${id} by ${reviewer.username}`, { reason });
+  emitPendingApprovalsUpdate();
+  return { ok: true };
 }
 
 export async function getArrLiveQueue(): Promise<ArrQueueItem[]> {
@@ -794,7 +1537,7 @@ export async function getArrLiveQueue(): Promise<ArrQueueItem[]> {
   const combined: ArrQueueItem[] = [];
 
   const fetchServiceQueue = async (
-    service: 'lidarr' | 'radarr' | 'sonarr',
+    service: 'lidarr' | 'radarr' | 'sonarr' | 'chaptarr',
     baseUrl: string,
     apiKey: string,
     apiVer: 'v1' | 'v3'
@@ -848,7 +1591,18 @@ export async function getArrLiveQueue(): Promise<ArrQueueItem[]> {
     fetchServiceQueue('lidarr', settings.lidarrUrl, settings.lidarrApiKey, 'v1'),
     fetchServiceQueue('radarr', settings.radarrUrl, settings.radarrApiKey, 'v3'),
     fetchServiceQueue('sonarr', settings.sonarrUrl, settings.sonarrApiKey, 'v3'),
+    fetchServiceQueue('chaptarr', settings.chaptarrUrl || '', settings.chaptarrApiKey || '', 'v1'),
   ]);
+
+  try {
+    getStoreDb()
+      .prepare(
+        'INSERT OR REPLACE INTO arr_sync_cache (cache_key, service, payload_json, updated_at) VALUES (?, ?, ?, ?)'
+      )
+      .run('arr_live_queue', 'all', JSON.stringify(combined), Date.now());
+  } catch {
+    // ignore store cache error
+  }
 
   return combined;
 }
@@ -872,7 +1626,7 @@ function checkIfTrackInLocalDb(artist: string, title: string): {
   plays?: number;
 } {
   try {
-    const db = getDb();
+    const db = getCoreDb();
     const row = db
       .prepare(
         'SELECT album, artist_relative_popularity_score, global_listen_count, play_count FROM tracks WHERE LOWER(artist) = LOWER(?) AND LOWER(title) = LOWER(?) LIMIT 1'
@@ -904,7 +1658,7 @@ export async function getMultiSourceTopCharts(
   source: 'deezer' | 'lastfm' | 'theaudiodb' | 'library_relative' = 'deezer'
 ): Promise<ChartTrackItem[]> {
   const settings = getSettings();
-  const db = getDb();
+  const db = getCoreDb();
 
   if (source === 'library_relative') {
     const rows = db

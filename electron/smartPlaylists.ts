@@ -1,7 +1,11 @@
 import path from 'path';
-import { getDb, PlaylistRow, TrackRow, VideoRow } from './db';
+import { getCoreDb, getLibraryRevision, getVideoDb, PlaylistRow, TrackRow, VideoRow } from './db';
+import { getCallerContext } from './auth/callerContext';
 import { logger } from './logger';
 import { getMatchingArtistsForSceneFilter, listAllMatrixGenres } from './egenius/genreMatrix';
+
+let smartExclusionRev = 0;
+const smartCountCache = new Map<number, { key: string; count: number }>();
 
 export type SmartField =
   | 'title'
@@ -138,7 +142,7 @@ export function getDistinctSmartFieldValues(field: SmartField, search = ''): str
     'year',
   ]);
   if (!allowedCols.has(field)) return [];
-  const db = getDb();
+  const db = getCoreDb();
   const q = search.trim();
   try {
     if (q) {
@@ -177,6 +181,13 @@ function getColumnExpr(field: SmartField): string {
       return '(CASE WHEN COALESCE(play_count, 0) = 0 THEN 1 ELSE 0 END)';
     case 'is_hd_audio':
       return "(CASE WHEN LOWER(COALESCE(format, '')) IN ('flac','alac','wav','aiff','dsf') OR COALESCE(bitrate, 0) >= 900 THEN 1 ELSE 0 END)";
+    case 'last_played': {
+      const uid = getCallerContext().userId;
+      if (uid !== null) {
+        return `COALESCE((SELECT uts.last_played_at FROM user_track_state uts WHERE uts.track_uid = tracks.track_uid AND uts.user_id = ${Number(uid)}), tracks.last_played)`;
+      }
+      return 'tracks.last_played';
+    }
     default:
       return field;
   }
@@ -415,7 +426,7 @@ export function evaluateSmartPlaylist(
   smartPlaylistId?: number | string | null
 ): { tracks: TrackRow[]; compiledSql: string } {
   const start = Date.now();
-  const db = getDb();
+  const db = getCoreDb();
   const params: unknown[] = [];
   const whereClause = compileCondition(rulesGroup, params);
   const orderBy = getOrderByClause(selectionMethod);
@@ -508,7 +519,7 @@ function getIntervalMs(interval?: RegenerateInterval): number | null {
 }
 
 export function regenerateSmartPlaylist(playlistId: number): TrackRow[] {
-  const db = getDb();
+  const db = getCoreDb();
   const playlist = db.prepare('SELECT * FROM playlists WHERE id = ?').get(playlistId) as
     | PlaylistRow
     | undefined;
@@ -534,7 +545,7 @@ export function regenerateSmartPlaylist(playlistId: number): TrackRow[] {
 }
 
 export function getPlaylistTracks(playlistId: number): TrackRow[] {
-  const db = getDb();
+  const db = getCoreDb();
   const playlist = db.prepare('SELECT * FROM playlists WHERE id = ?').get(playlistId) as
     | PlaylistRow
     | undefined;
@@ -586,7 +597,7 @@ export function getPlaylistTracks(playlistId: number): TrackRow[] {
 
   return db
     .prepare(
-      `SELECT t.*
+      `SELECT t.*, pt.egenius_score, pt.egenius_reason, pt.egenius_breakdown_json
        FROM playlist_tracks pt
        JOIN tracks t ON t.id = pt.track_id
        WHERE pt.playlist_id = ?
@@ -596,7 +607,7 @@ export function getPlaylistTracks(playlistId: number): TrackRow[] {
 }
 
 export function getPlaylistVideos(playlistId: number): VideoRow[] {
-  const db = getDb();
+  const db = getVideoDb();
   try {
     return db
       .prepare(
@@ -609,6 +620,38 @@ export function getPlaylistVideos(playlistId: number): VideoRow[] {
       .all(playlistId) as VideoRow[];
   } catch {
     return [];
+  }
+}
+
+export function getPlaylistTrackCountFast(playlist: PlaylistRow): number {
+  const db = getCoreDb();
+  if (!playlist.is_smart) {
+    const row = db
+      .prepare('SELECT COUNT(*) AS c FROM playlist_tracks WHERE playlist_id = ?')
+      .get(playlist.id) as { c: number } | undefined;
+    return row?.c || 0;
+  }
+
+  const cacheKey = `${getLibraryRevision()}:${smartExclusionRev}:${playlist.smart_rules_json || ''}:${playlist.limit_type || ''}:${playlist.limit_value ?? playlist.track_limit ?? ''}:${playlist.selection_method || ''}:${playlist.last_regenerated_at || ''}`;
+  const cached = smartCountCache.get(playlist.id);
+  if (cached && cached.key === cacheKey) {
+    return cached.count;
+  }
+
+  const count = getPlaylistTracks(playlist.id).length;
+  smartCountCache.set(playlist.id, { key: cacheKey, count });
+  return count;
+}
+
+export function getPlaylistVideoCountFast(playlistId: number): number {
+  const db = getVideoDb();
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) AS c FROM playlist_videos WHERE playlist_id = ?')
+      .get(playlistId) as { c: number } | undefined;
+    return row?.c || 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -641,10 +684,11 @@ export function ignoreTrackInSmartPlaylist(
   smartPlaylistId: number | string,
   trackId: number
 ): { ok: boolean } {
-  const db = getDb();
+  const db = getCoreDb();
   db.prepare(
     'INSERT OR IGNORE INTO smart_playlist_exclusions (smart_playlist_id, track_id) VALUES (?, ?)'
   ).run(String(smartPlaylistId), trackId);
+  smartExclusionRev++;
   return { ok: true };
 }
 
@@ -652,18 +696,19 @@ export function excludeTrackFromAllSmartPlaylists(
   trackId: number,
   excluded = true
 ): { ok: boolean } {
-  const db = getDb();
+  const db = getCoreDb();
   db.prepare('UPDATE tracks SET exclude_from_smart_playlists = ? WHERE id = ?').run(
     excluded ? 1 : 0,
     trackId
   );
+  smartExclusionRev++;
   return { ok: true };
 }
 
 export function getSmartPlaylistExclusions(
   smartPlaylistId: number | string
 ): SmartPlaylistExcludedItem[] {
-  const db = getDb();
+  const db = getCoreDb();
   const perPlaylist = db
     .prepare(
       `SELECT t.* FROM smart_playlist_exclusions spe
@@ -700,7 +745,7 @@ export function restoreSmartPlaylistExclusion(
   trackId: number,
   scope: 'playlist' | 'global'
 ): { ok: boolean } {
-  const db = getDb();
+  const db = getCoreDb();
   if (scope === 'global') {
     db.prepare('UPDATE tracks SET exclude_from_smart_playlists = 0 WHERE id = ?').run(trackId);
   } else {
@@ -708,5 +753,6 @@ export function restoreSmartPlaylistExclusion(
       'DELETE FROM smart_playlist_exclusions WHERE smart_playlist_id = ? AND track_id = ?'
     ).run(String(smartPlaylistId), trackId);
   }
+  smartExclusionRev++;
   return { ok: true };
 }

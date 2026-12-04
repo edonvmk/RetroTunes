@@ -23,3 +23,6 @@ logs/
 # OS & Environment
 .DS_Store
 .env*
+
+# Rust analyzer build artifacts
+native/bliss-analyzer/target/

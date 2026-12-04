@@ -5,9 +5,11 @@ import crypto from 'crypto';
 import { ChildProcess, execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { emitRendererEvent } from './runtimeBus';
-import { resolveReachableTrackPath } from './trackSources';
+import { resolveReachableMediaPath, resolveReachableTrackPath } from './trackSources';
+import { detectHardwareEncoder } from './transcoder/binaryManager';
 import {
   getDb,
+  getVideoDb,
   DeviceRow,
   PlaylistRow,
   TrackRow,
@@ -20,15 +22,22 @@ import { getPlaylistTracks, getPlaylistVideos, generateRelativeM3u8 } from './sm
 import { getSettings } from './settings';
 import { logger } from './logger';
 import { platformDriver } from './platform';
+import { getCallerContext } from './auth/callerContext';
+import { resolvePersonalListenBrainzCredentials } from './auth/rbac';
+import { recordUserPlay } from './scrobbler';
 
 const execFileAsync = promisify(execFile);
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 export interface MtpStoragePool {
   storageId: string;
+  storageIdNum?: number;
   description: string;
+  volumeIdentifier?: string;
   maxCapacity: number;
   freeSpaceInBytes: number;
+  totalBytes?: number;
+  freeBytes?: number;
   hasManifest: boolean;
   manifestJson?: string;
 }
@@ -351,6 +360,19 @@ export async function refreshMtpState(force = false): Promise<MtpDetectResult> {
     }
     try {
       const parsed = JSON.parse(res.stdout) as MtpDetectResult;
+      if (Array.isArray(parsed.storages)) {
+        parsed.storages = parsed.storages.map((s) => {
+          const maxCapacity = Number(s.maxCapacity ?? s.totalBytes ?? 0);
+          const freeSpaceInBytes = Number(s.freeSpaceInBytes ?? s.freeBytes ?? 0);
+          return {
+            ...s,
+            maxCapacity,
+            freeSpaceInBytes,
+            totalBytes: maxCapacity,
+            freeBytes: freeSpaceInBytes,
+          };
+        });
+      }
       cachedMtpState = parsed;
 
       if (parsed.busy) {
@@ -553,8 +575,13 @@ export function startMtpUsbPoller(): void {
       const prevSig = lastUsbPollSignature;
       lastUsbPollSignature = pollRes.stdout;
       try {
-        const parsed = JSON.parse(pollRes.stdout) as { usbAttached: boolean; serial?: string };
-        if (parsed.usbAttached) {
+        const parsed = JSON.parse(pollRes.stdout) as {
+          usbAttached?: boolean;
+          connected?: boolean;
+          serial?: string;
+        };
+        const isAttached = Boolean(parsed.usbAttached ?? parsed.connected);
+        if (isAttached) {
           ejectedMtpUuids.clear();
           logger.info('DEVICE_SYNC', `USB MTP device detected on bus (${parsed.serial || 'MTP'}), querying MTP responder...`);
           await refreshMtpState(true);
@@ -1278,6 +1305,7 @@ async function fetchLrcFromLrclib(track: TrackRow): Promise<string | null> {
     }
 
     const res = await fetch(`https://lrclib.net/api/get?${params.toString()}`, {
+      signal: AbortSignal.timeout(3500),
       headers: {
         'User-Agent': 'RetroTunes/2.0.0 ( https://retrotunes.local )',
         Accept: 'application/json',
@@ -1293,6 +1321,7 @@ async function fetchLrcFromLrclib(track: TrackRow): Promise<string | null> {
     const searchRes = await fetch(
       `https://lrclib.net/api/search?track_name=${encodeURIComponent(track.title)}&artist_name=${encodeURIComponent(track.artist)}`,
       {
+        signal: AbortSignal.timeout(3500),
         headers: {
           'User-Agent': 'RetroTunes/2.0.0 ( https://retrotunes.local )',
           Accept: 'application/json',
@@ -1450,15 +1479,90 @@ export async function syncDevice(uuid: string): Promise<SyncProgress> {
   return activeSyncProgress;
 }
 
+function getVideoMaxDimensions(resolution: DeviceProfile['videoResolution']): { maxW: number; maxH: number } {
+  switch (resolution) {
+    case '320x240':
+      return { maxW: 320, maxH: 240 };
+    case '720p':
+      return { maxW: 1280, maxH: 720 };
+    case '1080p':
+      return { maxW: 1920, maxH: 1080 };
+    case '480x360':
+    default:
+      return { maxW: 480, maxH: 360 };
+  }
+}
+
+function runInterruptibleFfmpeg(
+  ffmpegPath: string,
+  args: string[],
+  timeoutMs: number,
+  onStderrText?: (text: string) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (cancelSyncRequested) {
+      reject(new Error('Sync cancelled'));
+      return;
+    }
+    const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    activeSyncChildProcess = proc;
+    let settled = false;
+    let stderrTail = '';
+    const timer = setTimeout(() => {
+      if (!settled) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (activeSyncChildProcess === proc) activeSyncChildProcess = null;
+    };
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stderrTail = (stderrTail + text).slice(-1200);
+      if (onStderrText) onStderrText(text);
+    });
+
+    proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (code === 0 && !cancelSyncRequested) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            cancelSyncRequested ? 'Sync cancelled' : `FFmpeg exited with code ${code}: ${stderrTail.slice(-300)}`
+          )
+        );
+      }
+    });
+  });
+}
+
 /**
  * Runs a single-session MTP batch upload using `.toolchain/bin/rtunes-mtp batch-put`
- * and streams progress updates to the UI.
+ * and streams progress updates to the UI. Returns uploaded `${storageId}:${remotePath}` keys.
  */
 async function executeMtpBatchUpload(
   items: { storageId: string; localPath: string; remotePath: string }[],
   onItemUploaded: (idx: number, total: number, remotePath: string) => void
-): Promise<number> {
-  if (items.length === 0) return 0;
+): Promise<Set<string>> {
+  const uploadedKeys = new Set<string>();
+  if (items.length === 0) return uploadedKeys;
 
   // Filter out any macOS metadata files (.DS_Store, .Spotlight-V100, ._*) before MTP transfer!
   const filtered = items.filter((item) => {
@@ -1474,7 +1578,7 @@ async function executeMtpBatchUpload(
     return fs.existsSync(item.localPath);
   });
 
-  if (filtered.length === 0) return 0;
+  if (filtered.length === 0) return uploadedKeys;
 
   const byStorage = new Map<string, { localPath: string; remotePath: string }[]>();
   for (const item of filtered) {
@@ -1486,7 +1590,6 @@ async function executeMtpBatchUpload(
   const settings = getSettings();
   const totalCount = filtered.length;
   let globalIdx = 0;
-  let uploadedCount = 0;
 
   for (const [storageId, poolItems] of byStorage.entries()) {
     if (cancelSyncRequested) break;
@@ -1495,35 +1598,55 @@ async function executeMtpBatchUpload(
     const batchContent = poolItems.map((i) => `${i.localPath}\t${i.remotePath}`).join('\n') + '\n';
     await fsp.writeFile(batchFile, batchContent, 'utf8');
 
-    const poolUploaded = await withMtpLock(
+    await withMtpLock(
       () =>
-        new Promise<number>((resolve) => {
+        new Promise<void>((resolve) => {
           if (cancelSyncRequested) {
             fsp.rm(batchFile, { force: true }).catch(() => {});
-            resolve(0);
+            resolve();
             return;
           }
           const bin = getRtunesMtpBinaryPath();
           const child = spawn(bin, ['batch-put', storageId, batchFile]);
           activeSyncChildProcess = child;
-          let count = 0;
           let buffer = '';
           let watchdog: NodeJS.Timeout | null = null;
 
           const resetWatchdog = () => {
             if (watchdog) clearTimeout(watchdog);
             watchdog = setTimeout(() => {
-              logger.warn('DEVICE_SYNC', `MTP batch transfer stalled >35s on storage ${storageId}; terminating worker.`);
+              logger.warn('DEVICE_SYNC', `MTP batch transfer stalled >180s on storage ${storageId}; terminating worker.`);
               killActiveSyncChild();
-            }, 35000);
+            }, 180000);
           };
           resetWatchdog();
 
+          const processLine = (rawLine: string) => {
+            const line = rawLine.trim();
+            if (!line) return;
+            if (line.startsWith('BATCH_OK ')) {
+              globalIdx++;
+              const m = line.match(/^BATCH_OK\s+(\d+)\/(\d+)\s+(.+)$/);
+              if (m) {
+                const remotePath = m[3].trim();
+                uploadedKeys.add(`${storageId}:${remotePath}`);
+                onItemUploaded(globalIdx, totalCount, remotePath);
+              }
+            } else if (line.startsWith('BATCH_ERR ')) {
+              globalIdx++;
+              logger.warn('DEVICE_SYNC', `MTP file skipped: ${line}`);
+            }
+          };
+
           const finish = () => {
             if (watchdog) clearTimeout(watchdog);
+            if (buffer.trim()) {
+              processLine(buffer);
+              buffer = '';
+            }
             if (activeSyncChildProcess === child) activeSyncChildProcess = null;
             fsp.rm(batchFile, { force: true }).catch(() => {});
-            resolve(count);
+            resolve();
           };
 
           child.stdout.on('data', (chunk: Buffer) => {
@@ -1532,18 +1655,15 @@ async function executeMtpBatchUpload(
             const lines = buffer.split('\n');
             buffer = lines.pop() || '';
             for (const line of lines) {
-              if (line.startsWith('BATCH_OK ')) {
-                count++;
-                globalIdx++;
-                const m = line.match(/^BATCH_OK\s+(\d+)\/(\d+)\s+(.+)$/);
-                if (m) {
-                  onItemUploaded(globalIdx, totalCount, m[3]);
-                }
-              } else if (line.startsWith('BATCH_ERR ')) {
-                globalIdx++;
-                logger.warn('DEVICE_SYNC', `MTP file skipped: ${line}`);
-              }
+              processLine(line);
             }
+            if (cancelSyncRequested) {
+              killActiveSyncChild();
+            }
+          });
+
+          child.stderr.on('data', () => {
+            resetWatchdog();
             if (cancelSyncRequested) {
               killActiveSyncChild();
             }
@@ -1553,10 +1673,9 @@ async function executeMtpBatchUpload(
           child.on('error', finish);
         })
     );
-    uploadedCount += poolUploaded;
   }
 
-  return uploadedCount;
+  return uploadedKeys;
 }
 
 /**
@@ -1630,68 +1749,50 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
 
   const pendingMtpUploads: { storageId: string; localPath: string; remotePath: string }[] = [];
 
-  // Dynamic multi-drive MTP storage allocator:
-  // - Videos -> Internal Storage (up to 80% of internal capacity), overflowing to SD Card
-  // - Music / Other -> SD Card, overflowing to Internal Storage (up to 80% of internal capacity)
+  // Respect the user's selected target MTP storage pool (defaulting overflow to the other pool)
   const mtpPools = isMtp && cachedMtpState.storages?.length ? cachedMtpState.storages : [];
   const classifiedPools = mtpPools.length > 0 ? classifyMtpStorages(mtpPools) : null;
-  let internalUsedBytes = classifiedPools
-    ? Math.max(0, (classifiedPools.internal.maxCapacity || 0) - (classifiedPools.internal.freeSpaceInBytes || 0))
-    : 0;
-  const internalCap80Bytes = classifiedPools
-    ? Math.floor((classifiedPools.internal.maxCapacity || 0) * 0.8)
-    : 0;
-  let sdUsedBytes = classifiedPools?.sdCard
-    ? Math.max(0, (classifiedPools.sdCard.maxCapacity || 0) - (classifiedPools.sdCard.freeSpaceInBytes || 0))
-    : 0;
-  const sdCap98Bytes = classifiedPools?.sdCard
-    ? Math.floor((classifiedPools.sdCard.maxCapacity || 0) * 0.98)
-    : 0;
+  const primaryPool = mtpPools.find((s) => s.storageId === mtpStorageId) || null;
+  const secondaryPool = mtpPools.find((s) => s.storageId !== mtpStorageId) || null;
+  const poolUsedBytes = new Map<string, number>();
+  const poolCapLimitBytes = new Map<string, number>();
+  for (const s of mtpPools) {
+    const cap = s.maxCapacity || s.totalBytes || 0;
+    const free = s.freeSpaceInBytes ?? s.freeBytes ?? 0;
+    poolUsedBytes.set(s.storageId, Math.max(0, cap - free));
+    const isInternal = Boolean(classifiedPools?.isMultiDrive && classifiedPools.internal.storageId === s.storageId);
+    poolCapLimitBytes.set(s.storageId, Math.floor(cap * (isInternal ? 0.8 : 0.98)));
+  }
 
   const chooseTargetStorageForItem = (
-    kind: 'video' | 'music' | 'other',
+    _kind: 'video' | 'music' | 'other',
     fileSize: number
   ): string => {
-    if (!classifiedPools || !classifiedPools.isMultiDrive || !classifiedPools.sdCard) {
+    if (!primaryPool || !secondaryPool) {
       return mtpStorageId;
     }
-    const internalId = classifiedPools.internal.storageId;
-    const sdId = classifiedPools.sdCard.storageId;
-
-    if (kind === 'video') {
-      if (internalUsedBytes + fileSize <= internalCap80Bytes) {
-        internalUsedBytes += fileSize;
-        return internalId;
-      }
-      if (sdUsedBytes + fileSize <= sdCap98Bytes) {
-        sdUsedBytes += fileSize;
-        return sdId;
-      }
-      const intFree = Math.max(0, (classifiedPools.internal.maxCapacity || 0) - internalUsedBytes);
-      const sdFree = Math.max(0, (classifiedPools.sdCard.maxCapacity || 0) - sdUsedBytes);
-      if (intFree >= sdFree) {
-        internalUsedBytes += fileSize;
-        return internalId;
-      }
-      sdUsedBytes += fileSize;
-      return sdId;
+    const primaryId = primaryPool.storageId;
+    const primaryUsed = poolUsedBytes.get(primaryId) || 0;
+    const primaryLimit = poolCapLimitBytes.get(primaryId) || 0;
+    if (primaryUsed + fileSize <= primaryLimit) {
+      poolUsedBytes.set(primaryId, primaryUsed + fileSize);
+      return primaryId;
     }
-
-    // Music / Playlists / Other: prefer SD card, overflow to Internal up to 80%, then SD card
-    if (sdUsedBytes + fileSize <= sdCap98Bytes) {
-      sdUsedBytes += fileSize;
-      return sdId;
+    const secId = secondaryPool.storageId;
+    const secUsed = poolUsedBytes.get(secId) || 0;
+    const secLimit = poolCapLimitBytes.get(secId) || 0;
+    if (secUsed + fileSize <= secLimit) {
+      poolUsedBytes.set(secId, secUsed + fileSize);
+      return secId;
     }
-    if (internalUsedBytes + fileSize <= internalCap80Bytes) {
-      internalUsedBytes += fileSize;
-      return internalId;
-    }
-    sdUsedBytes += fileSize;
-    return sdId;
+    poolUsedBytes.set(primaryId, primaryUsed + fileSize);
+    return primaryId;
   };
 
   const catalogItems: DeviceCatalogItem[] = [];
   const catalogPlaylists: DeviceCatalog['playlists'] = [];
+  let totalAudioBytesSynced = 0;
+  let totalVideoBytesSynced = 0;
 
   const queueIfNeeded = async (
     localFile: string,
@@ -1714,6 +1815,90 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
     } catch {
       return undefined;
     }
+  };
+
+  const writeCatalogManifest = async (queueCatalogUpload: boolean) => {
+    const deviceCatalog: DeviceCatalog = {
+      version: 1,
+      deviceUuid: uuid,
+      updatedAt: new Date().toISOString(),
+      items: catalogItems,
+      playlists: catalogPlaylists,
+    };
+    const catalogJson = JSON.stringify(deviceCatalog, null, 2);
+    const catalogLocalPath = path.join(localRootPath, '.retrotunes_catalog.json');
+    await fsp.writeFile(catalogLocalPath, catalogJson, 'utf8');
+    await saveCachedDeviceCatalog(uuid, deviceCatalog);
+    if (isMtp && queueCatalogUpload) {
+      const existingIdx = pendingMtpUploads.findIndex(
+        (u) => u.storageId === mtpStorageId && u.remotePath === '/.retrotunes_catalog.json'
+      );
+      const catalogUpload = {
+        storageId: mtpStorageId,
+        localPath: catalogLocalPath,
+        remotePath: '/.retrotunes_catalog.json',
+      };
+      if (existingIdx >= 0) {
+        pendingMtpUploads[existingIdx] = catalogUpload;
+      } else {
+        pendingMtpUploads.push(catalogUpload);
+      }
+    }
+    broadcastDeviceCatalogUpdated(uuid, deviceCatalog);
+  };
+
+  const flushPendingMtpUploads = async (phaseLabel: string) => {
+    if (cancelSyncRequested) return;
+    await writeCatalogManifest(true);
+    if (!isMtp || pendingMtpUploads.length === 0 || cancelSyncRequested) return;
+
+    const batchItems = [...pendingMtpUploads];
+    pendingMtpUploads.length = 0;
+
+    broadcastSyncProgress({
+      stage: `Uploading ${phaseLabel} (${batchItems.length} files over MTP)...`,
+      processed: 0,
+      total: batchItems.length,
+    });
+
+    const uploadedKeys = await executeMtpBatchUpload(
+      batchItems,
+      (idx, tot, remotePath) => {
+        broadcastSyncProgress({
+          stage: `MTP ${phaseLabel} (${idx}/${tot})...`,
+          processed: idx,
+          total: tot,
+          currentFile: remotePath,
+        });
+      }
+    );
+
+    // Update MTP ledger strictly for files verified by BATCH_OK
+    for (const item of batchItems) {
+      const ledgerKey = `${item.storageId}:${item.remotePath}`;
+      if (!uploadedKeys.has(ledgerKey)) continue;
+      try {
+        const st = await fsp.stat(item.localPath);
+        mtpUploadedLedger[ledgerKey] = st.size;
+        mtpUploadedLedger[item.remotePath] = st.size;
+      } catch {
+        // ignore
+      }
+    }
+
+    await fsp.writeFile(
+      ledgerPath,
+      JSON.stringify(
+        {
+          audioBytes: totalAudioBytesSynced,
+          videoBytes: totalVideoBytesSynced,
+          files: mtpUploadedLedger,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
   };
 
   logger.info(
@@ -1840,6 +2025,9 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         const incPlayStmt = db.prepare(
           `UPDATE tracks SET play_count = COALESCE(play_count, 0) + 1, last_played = datetime(?, 'unixepoch') WHERE LOWER(artist) = LOWER(?) AND LOWER(title) = LOWER(?)`
         );
+        const findScrobbleTrackStmt = db.prepare(
+          `SELECT id, track_uid, artist, title, album, mbid_recording, duration FROM tracks WHERE LOWER(artist) = LOWER(?) AND LOWER(title) = LOWER(?) LIMIT 1`
+        );
         for (const rawLine of logContent.split(/\r?\n/)) {
           const line = rawLine.trim();
           if (!line || line.startsWith('#')) continue;
@@ -1848,7 +2036,15 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
             const [art, , tit, , , rating, tsStr] = parts;
             const ts = parseInt(tsStr, 10) || 0;
             if (rating === 'L' && ts > (deviceRow.last_processed_scrobble_ts || 0)) {
-              incPlayStmt.run(ts, art.trim(), tit.trim());
+              const cleanArt = art.trim();
+              const cleanTit = tit.trim();
+              incPlayStmt.run(ts, cleanArt, cleanTit);
+              const matched = findScrobbleTrackStmt.get(cleanArt, cleanTit) as TrackRow | undefined;
+              void recordUserPlay(
+                getCallerContext(),
+                matched || { artist: cleanArt, title: cleanTit },
+                ts
+              );
               if (ts > maxScrobbleTs) maxScrobbleTs = ts;
             }
           }
@@ -1936,14 +2132,15 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         markLovedStmt.run(customStars, track.id);
         lovedImported++;
 
-        if (settings.listenbrainzToken && track.mbid_recording) {
+        const personalLb = resolvePersonalListenBrainzCredentials(getCallerContext());
+        if (personalLb.token && track.mbid_recording) {
           try {
             const lbRes = await fetch(
               'https://api.listenbrainz.org/1/feedback/recording-feedback',
               {
                 method: 'POST',
                 headers: {
-                  Authorization: `Token ${settings.listenbrainzToken.trim()}`,
+                  Authorization: `Token ${personalLb.token.trim()}`,
                   'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({
@@ -1983,14 +2180,15 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
       }
     }
 
+    const videoDb = getVideoDb();
     const explicitVideos =
       profile.syncVideoIds.length > 0
-        ? (db
+        ? (videoDb
             .prepare(
               `SELECT * FROM videos WHERE id IN (${profile.syncVideoIds.map(() => '?').join(',')})`
             )
             .all(...profile.syncVideoIds) as VideoRow[])
-        : (db
+        : (videoDb
             .prepare('SELECT * FROM videos WHERE keep_cached = 1 OR is_transcoded = 1')
             .all() as VideoRow[]);
 
@@ -2001,7 +2199,7 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
     // Priority 6.3: Auto-Sync Plex On Deck (Next N Unwatched Episodes)
     if (profile.syncPlexOnDeck) {
       const limit = Math.max(1, Math.min(50, profile.plexOnDeckLimit || 5));
-      const unwatchedEpisodes = db
+      const unwatchedEpisodes = videoDb
         .prepare(
           `SELECT * FROM videos WHERE type = 'tv' AND COALESCE(play_count, 0) = 0 ORDER BY show_name ASC, season ASC, episode ASC LIMIT ?`
         )
@@ -2013,7 +2211,7 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
 
     // Priority 7.3: Include Music Videos if enabled
     if (profile.syncMusicVideos) {
-      const mvs = db
+      const mvs = videoDb
         .prepare(`SELECT * FROM videos WHERE type = 'music_video'`)
         .all() as VideoRow[];
       for (const mv of mvs) {
@@ -2023,10 +2221,10 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
 
     const videosToSync = Array.from(playlistVideosMap.values());
     const photosToSync = profile.syncPhotos
-      ? (db.prepare('SELECT * FROM photos LIMIT 500').all() as PhotoRow[])
+      ? (videoDb.prepare('SELECT * FROM photos LIMIT 500').all() as PhotoRow[])
       : [];
-    const booksToSync = db.prepare('SELECT * FROM books LIMIT 200').all() as BookRow[];
-    const audiobooksToSync = db
+    const booksToSync = videoDb.prepare('SELECT * FROM books LIMIT 200').all() as BookRow[];
+    const audiobooksToSync = videoDb
       .prepare('SELECT * FROM audiobooks LIMIT 200')
       .all() as AudiobookRow[];
 
@@ -2057,8 +2255,6 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
 
     const deviceAudioFileMap = new Map<number, string>();
     const sanitizedAlbums = new Set<string>();
-    let totalAudioBytesSynced = 0;
-    let totalVideoBytesSynced = 0;
 
     // Write .retrotunes_device.json manifest
     const manifestLocalPath = path.join(localRootPath, '.retrotunes_device.json');
@@ -2099,11 +2295,16 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         settings.ffmpegBinaryPath &&
         fs.existsSync(settings.ffmpegBinaryPath);
 
-      const ext = shouldTranscodeAudio
+      const srcExt = path.extname(sourceAudioPath).toLowerCase();
+      const needsAudioTranscode = Boolean(
+        shouldTranscodeAudio && !(profile.audioTranscodeFormat === 'mp3' && srcExt === '.mp3')
+      );
+
+      const ext = needsAudioTranscode
         ? profile.audioTranscodeFormat === 'aac'
           ? '.m4a'
           : '.mp3'
-        : path.extname(sourceAudioPath);
+        : srcExt || '.mp3';
 
       const cleanTrackTitle =
         track.title
@@ -2134,16 +2335,16 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         }
       }
 
-      // If MTP and passthrough, we can point directly to sourceAudioPath without duplicating on local disk!
+      // If MTP and passthrough (or already matching MP3), upload sourceAudioPath directly without local duplication
       let localFileForMtp = targetAudioPath;
-      if (isMtp && !shouldTranscodeAudio) {
+      if (isMtp && !needsAudioTranscode) {
         localFileForMtp = sourceAudioPath;
       } else {
         let needsCopy = true;
         if (fs.existsSync(targetAudioPath)) {
           try {
             const dstStat = await fsp.stat(targetAudioPath);
-            if (shouldTranscodeAudio) {
+            if (needsAudioTranscode) {
               if (dstStat.size > 1024) needsCopy = false;
             } else {
               const srcStat = await fsp.stat(sourceAudioPath);
@@ -2155,19 +2356,21 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         }
 
         if (needsCopy) {
-          if (shouldTranscodeAudio) {
+          if (needsAudioTranscode) {
             const bitrate = `${profile.audioBitrateKbps || 192}k`;
             const codecArgs =
               profile.audioTranscodeFormat === 'aac'
                 ? ['-c:a', 'aac', '-b:a', bitrate]
                 : ['-c:a', 'libmp3lame', '-b:a', bitrate];
             try {
-              await execFileAsync(
+              await runInterruptibleFfmpeg(
                 settings.ffmpegBinaryPath,
                 ['-y', '-i', sourceAudioPath, '-vn', ...codecArgs, targetAudioPath],
-                { timeout: 120000 }
+                120000
               );
             } catch {
+              await fsp.rm(targetAudioPath, { force: true }).catch(() => {});
+              if (cancelSyncRequested) break;
               await fsp.copyFile(sourceAudioPath, targetAudioPath);
             }
           } else {
@@ -2175,6 +2378,7 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
           }
         }
       }
+      if (cancelSyncRequested) break;
 
       let trackSize = track.file_size || 0;
       try {
@@ -2244,6 +2448,73 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
       }
     }
 
+    // =========================================================================
+    // PHASE 2B: M3U8 EXPORT + IMMEDIATE MTP MUSIC & PLAYLISTS UPLOAD
+    // =========================================================================
+    if (!cancelSyncRequested) {
+      broadcastSyncProgress({
+        stage: 'Generating relative-path .m3u8 Playlists...',
+        currentFile: 'Favorites.m3u8',
+      });
+
+      const lovedTracks = db
+        .prepare(
+          'SELECT * FROM tracks WHERE is_loved = 1 OR local_star_rating >= 5 ORDER BY artist ASC, title ASC'
+        )
+        .all() as TrackRow[];
+      const favM3uContent = generateRelativeM3u8(
+        lovedTracks,
+        deviceAudioFileMap,
+        playlistRootOnDevice
+      );
+      const favPlaylistPath = path.join(playlistRootOnDevice, 'Favorites.m3u8');
+      if (favM3uContent && favM3uContent.trim().length > 0) {
+        await fsp.writeFile(favPlaylistPath, favM3uContent, 'utf8');
+        await queueIfNeeded(favPlaylistPath, '/Playlists/Favorites.m3u8', 'music');
+      }
+
+      const rootFavM3uContent = generateRelativeM3u8(lovedTracks, deviceAudioFileMap, localRootPath);
+      const rootFavPath = path.join(localRootPath, 'Favorites.m3u');
+      if (rootFavM3uContent && rootFavM3uContent.trim().length > 0) {
+        await fsp.writeFile(rootFavPath, rootFavM3uContent, 'utf8');
+        await queueIfNeeded(rootFavPath, '/Favorites.m3u', 'music');
+      }
+
+      const allPlaylists = db.prepare('SELECT * FROM playlists').all() as PlaylistRow[];
+      const playlists =
+        !profile.syncAllMusic && profile.syncPlaylistIds.length > 0
+          ? allPlaylists.filter((pl) => profile.syncPlaylistIds.includes(pl.id))
+          : allPlaylists;
+
+      for (const pl of playlists) {
+        if (cancelSyncRequested) break;
+        await yieldToEventLoop();
+        const plTracks = getPlaylistTracks(pl.id);
+        const m3u8Text = generateRelativeM3u8(plTracks, deviceAudioFileMap, playlistRootOnDevice);
+        const safePlName = pl.name.replace(/[/\\?%*:|"<>]/g, '_');
+        const ext = profile.playlistFormat === 'm3u' ? '.m3u' : '.m3u8';
+        const localPlFile = path.join(playlistRootOnDevice, `${safePlName}${ext}`);
+        const remotePlPath = `/Playlists/${safePlName}${ext}`;
+        await fsp.writeFile(localPlFile, m3u8Text, 'utf8');
+        const plStorage = await queueIfNeeded(localPlFile, remotePlPath, 'music');
+        catalogPlaylists.push({
+          name: pl.name,
+          devicePath: remotePlPath,
+          trackCount: plTracks.length,
+          storageId: plStorage,
+        });
+
+        const hash = crypto.createHash('md5').update(m3u8Text).digest('hex');
+        db.prepare('UPDATE playlists SET last_synced_hash = ? WHERE id = ?').run(hash, pl.id);
+      }
+
+      if (isMtp && !cancelSyncRequested) {
+        await flushPendingMtpUploads('Music & Playlists');
+      }
+    }
+
+    const catalogCountAfterMusic = catalogItems.length;
+
     // 2. Videos:
     // - Movies: Root/Videos/Movies/<Movie Title (Year)>.mp4
     // - TV Shows: Root/Videos/TV Shows/<Show Name>/Season <XX>/<Episode>.mp4
@@ -2251,7 +2522,6 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
     for (const video of videosToSync) {
       if (cancelSyncRequested) break;
       await yieldToEventLoop();
-      processedItems++;
       broadcastSyncProgress({
         stage: `Syncing Videos (${profile.videoResolution})...`,
         processed: processedItems,
@@ -2260,12 +2530,165 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         videosSynced,
       });
 
-      const sourceVideoPath =
+      let sourceVideoPath =
         video.local_cache_path && fs.existsSync(video.local_cache_path)
           ? video.local_cache_path
-          : video.remote_nfs_path;
+          : resolveReachableMediaPath(video.remote_nfs_path);
 
-      if (!sourceVideoPath || !fs.existsSync(sourceVideoPath)) continue;
+      if (!sourceVideoPath || !fs.existsSync(sourceVideoPath)) {
+        processedItems++;
+        continue;
+      }
+
+      if (
+        profile.videoResolution !== 'source' &&
+        settings.ffmpegBinaryPath &&
+        fs.existsSync(settings.ffmpegBinaryPath)
+      ) {
+        const alreadyCachedMp4 = Boolean(
+          video.is_transcoded &&
+            video.local_cache_path &&
+            fs.existsSync(video.local_cache_path) &&
+            path.extname(video.local_cache_path).toLowerCase() === '.mp4'
+        );
+
+        if (!alreadyCachedMp4) {
+          const safeCacheTitle = (video.title || `video_${video.id}`)
+            .replace(/[^a-zA-Z0-9._-]/g, '_')
+            .slice(0, 70);
+          const cacheVideoDir = path.join(settings.localCachePath, 'video');
+          await fsp.mkdir(cacheVideoDir, { recursive: true });
+          const cachedMp4Path = path.join(cacheVideoDir, `${video.id}_${safeCacheTitle}_360p.mp4`);
+
+          let cachedReady = false;
+          if (fs.existsSync(cachedMp4Path)) {
+            try {
+              if ((await fsp.stat(cachedMp4Path)).size > 1024) {
+                cachedReady = true;
+              }
+            } catch {
+              cachedReady = false;
+            }
+          }
+
+          if (!cachedReady) {
+            const { maxW, maxH } = getVideoMaxDimensions(profile.videoResolution);
+            const targetFps = Math.min(60, Math.max(15, profile.videoFps || 30));
+            const primaryEncoder = detectHardwareEncoder(
+              settings.ffmpegBinaryPath,
+              settings.hardwareAccelMode
+            );
+            const tmpPartPath = `${cachedMp4Path}.part.mp4`;
+            const totalDurationSec = video.duration && video.duration > 0 ? video.duration : 0;
+
+            const runVideoPass = async (vCodec: string) => {
+              let lastPct = -1;
+              const args = [
+                '-y',
+                '-i',
+                sourceVideoPath,
+                '-map',
+                '0:v:0',
+                '-map',
+                '0:a:0?',
+                '-sn',
+                '-vf',
+                `scale='min(${maxW},iw)':'min(${maxH},ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2`,
+                '-r',
+                String(targetFps),
+                '-c:v',
+                vCodec,
+                ...(vCodec === 'libx264' ? ['-preset', 'fast'] : []),
+                '-profile:v',
+                'main',
+                '-b:v',
+                '750k',
+                '-pix_fmt',
+                'yuv420p',
+                '-c:a',
+                'aac',
+                '-b:a',
+                '128k',
+                '-ac',
+                '2',
+                '-ar',
+                '44100',
+                '-movflags',
+                '+faststart',
+                tmpPartPath,
+              ];
+              broadcastSyncProgress({
+                stage: `Transcoding Video (${profile.videoResolution}, ${vCodec})...`,
+                processed: processedItems,
+                total: Math.max(1, totalItems),
+                currentFile: video.title,
+                videosSynced,
+              });
+              await runInterruptibleFfmpeg(settings.ffmpegBinaryPath, args, 1800000, (text) => {
+                const m = text.match(/time=(\d{2}):(\d{2}):(\d{2}\.\d+)/);
+                if (m && totalDurationSec > 0) {
+                  const elapsedSec =
+                    parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+                  const pct = Math.min(99, Math.max(0, Math.round((elapsedSec / totalDurationSec) * 100)));
+                  if (pct !== lastPct) {
+                    lastPct = pct;
+                    broadcastSyncProgress({
+                      stage: `Transcoding Video (${pct}%)...`,
+                      processed: processedItems,
+                      total: Math.max(1, totalItems),
+                      currentFile: `${video.title} (${pct}%)`,
+                      videosSynced,
+                    });
+                  }
+                }
+              });
+            };
+
+            try {
+              await runVideoPass(primaryEncoder);
+              cachedReady = fs.existsSync(tmpPartPath);
+            } catch (err) {
+              await fsp.rm(tmpPartPath, { force: true }).catch(() => {});
+              if (!cancelSyncRequested && primaryEncoder !== 'libx264') {
+                logger.warn(
+                  'DEVICE_SYNC',
+                  `Hardware video transcode (${primaryEncoder}) failed for "${video.title}"; retrying with libx264`,
+                  { error: String(err) }
+                );
+                try {
+                  await runVideoPass('libx264');
+                  cachedReady = fs.existsSync(tmpPartPath);
+                } catch (fallbackErr) {
+                  await fsp.rm(tmpPartPath, { force: true }).catch(() => {});
+                  logger.warn('DEVICE_SYNC', `Video transcode failed for "${video.title}"`, {
+                    error: String(fallbackErr),
+                  });
+                }
+              } else if (!cancelSyncRequested) {
+                logger.warn('DEVICE_SYNC', `Video transcode failed for "${video.title}"`, {
+                  error: String(err),
+                });
+              }
+            }
+
+            if (cachedReady && !cancelSyncRequested && fs.existsSync(tmpPartPath)) {
+              await fsp.rename(tmpPartPath, cachedMp4Path);
+            } else {
+              await fsp.rm(tmpPartPath, { force: true }).catch(() => {});
+              cachedReady = false;
+            }
+          }
+
+          if (cancelSyncRequested) break;
+
+          if (cachedReady && fs.existsSync(cachedMp4Path)) {
+            sourceVideoPath = cachedMp4Path;
+            videoDb.prepare(
+              "UPDATE videos SET local_cache_path = ?, is_transcoded = 1, transcode_status = 'ready', transcode_progress = 100 WHERE id = ?"
+            ).run(cachedMp4Path, video.id);
+          }
+        }
+      }
 
       const ext = path.extname(sourceVideoPath) || '.mp4';
       let targetVideoPath: string;
@@ -2325,6 +2748,7 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
         size: vidSize,
       });
       videosSynced++;
+      processedItems++;
     }
 
     // 3. Photos: Root/Pictures/<Album Name>/<Image>.jpg (480x360 JPEG)
@@ -2332,7 +2756,7 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
       if (cancelSyncRequested) break;
       await yieldToEventLoop();
       processedItems++;
-      const srcPhoto = photo.remote_nfs_path;
+      const srcPhoto = resolveReachableMediaPath(photo.remote_nfs_path);
       if (!srcPhoto || !fs.existsSync(srcPhoto)) continue;
       const safeAlbum = (photo.album_name || 'Library Photos').replace(/[/\\?%*:|"<>]/g, '_');
       const albumDir = path.join(picturesRootOnDevice, safeAlbum);
@@ -2363,17 +2787,18 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
     // 4. Books: Root/Books/<Author>/<Book>
     for (const book of booksToSync) {
       if (cancelSyncRequested) break;
-      if (!book.remote_nfs_path || !fs.existsSync(book.remote_nfs_path)) continue;
+      const srcBook = resolveReachableMediaPath(book.remote_nfs_path);
+      if (!srcBook || !fs.existsSync(srcBook)) continue;
       const safeAuthor = (book.author || 'Unknown Author').replace(/[/\\?%*:|"<>]/g, '_');
       const authorDir = path.join(booksRootOnDevice, safeAuthor);
       await fsp.mkdir(authorDir, { recursive: true });
-      const fname = path.basename(book.remote_nfs_path).replace(/[/\\?%*:|"<>]/g, '_');
+      const fname = path.basename(srcBook).replace(/[/\\?%*:|"<>]/g, '_');
       const dstBook = path.join(authorDir, fname);
       if (!isMtp && !fs.existsSync(dstBook)) {
-        await fsp.copyFile(book.remote_nfs_path, dstBook);
+        await fsp.copyFile(srcBook, dstBook);
       }
       const bPath = `/Books/${safeAuthor}/${fname}`;
-      const bStorage = await queueIfNeeded(isMtp ? book.remote_nfs_path : dstBook, bPath);
+      const bStorage = await queueIfNeeded(isMtp ? srcBook : dstBook, bPath);
       catalogItems.push({
         devicePath: bPath,
         storageId: bStorage,
@@ -2388,18 +2813,19 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
     // 5. Audiobooks: Root/Audiobooks/<Author>/<Book Title>/<Chapters>
     for (const ab of audiobooksToSync) {
       if (cancelSyncRequested) break;
-      if (!ab.remote_nfs_path || !fs.existsSync(ab.remote_nfs_path)) continue;
+      const srcAb = resolveReachableMediaPath(ab.remote_nfs_path);
+      if (!srcAb || !fs.existsSync(srcAb)) continue;
       const safeAuthor = (ab.author || 'Unknown Author').replace(/[/\\?%*:|"<>]/g, '_');
       const safeBook = (ab.title || 'Audiobook').replace(/[/\\?%*:|"<>]/g, '_');
       const abDir = path.join(audiobooksRootOnDevice, safeAuthor, safeBook);
       await fsp.mkdir(abDir, { recursive: true });
-      const fname = path.basename(ab.remote_nfs_path).replace(/[/\\?%*:|"<>]/g, '_');
+      const fname = path.basename(srcAb).replace(/[/\\?%*:|"<>]/g, '_');
       const dstAb = path.join(abDir, fname);
       if (!isMtp && !fs.existsSync(dstAb)) {
-        await fsp.copyFile(ab.remote_nfs_path, dstAb);
+        await fsp.copyFile(srcAb, dstAb);
       }
       const abPath = `/Audiobooks/${safeAuthor}/${safeBook}/${fname}`;
-      const abStorage = await queueIfNeeded(isMtp ? ab.remote_nfs_path : dstAb, abPath);
+      const abStorage = await queueIfNeeded(isMtp ? srcAb : dstAb, abPath);
       catalogItems.push({
         devicePath: abPath,
         storageId: abStorage,
@@ -2413,140 +2839,34 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
     }
 
     // =========================================================================
-    // PHASE 3: M3U8 EXPORT (Root/Playlists/<PlaylistName>.m3u8 with ../Music/...)
-    // =========================================================================
-    broadcastSyncProgress({
-      stage: 'Generating relative-path .m3u8 Playlists...',
-      currentFile: 'Favorites.m3u8',
-    });
-
-    const lovedTracks = db
-      .prepare(
-        'SELECT * FROM tracks WHERE is_loved = 1 OR local_star_rating >= 5 ORDER BY artist ASC, title ASC'
-      )
-      .all() as TrackRow[];
-    const favM3uContent = generateRelativeM3u8(
-      lovedTracks,
-      deviceAudioFileMap,
-      playlistRootOnDevice
-    );
-    const favPlaylistPath = path.join(playlistRootOnDevice, 'Favorites.m3u8');
-    if (favM3uContent && favM3uContent.trim().length > 0) {
-      await fsp.writeFile(favPlaylistPath, favM3uContent, 'utf8');
-      await queueIfNeeded(favPlaylistPath, '/Playlists/Favorites.m3u8', 'music');
-    }
-
-    const rootFavM3uContent = generateRelativeM3u8(lovedTracks, deviceAudioFileMap, localRootPath);
-    const rootFavPath = path.join(localRootPath, 'Favorites.m3u');
-    if (rootFavM3uContent && rootFavM3uContent.trim().length > 0) {
-      await fsp.writeFile(rootFavPath, rootFavM3uContent, 'utf8');
-      await queueIfNeeded(rootFavPath, '/Favorites.m3u', 'music');
-    }
-
-    const playlists = db.prepare('SELECT * FROM playlists').all() as PlaylistRow[];
-    for (const pl of playlists) {
-      await yieldToEventLoop();
-      const plTracks = getPlaylistTracks(pl.id);
-      const m3u8Text = generateRelativeM3u8(plTracks, deviceAudioFileMap, playlistRootOnDevice);
-      const safePlName = pl.name.replace(/[/\\?%*:|"<>]/g, '_');
-      const ext = profile.playlistFormat === 'm3u' ? '.m3u' : '.m3u8';
-      const localPlFile = path.join(playlistRootOnDevice, `${safePlName}${ext}`);
-      const remotePlPath = `/Playlists/${safePlName}${ext}`;
-      await fsp.writeFile(localPlFile, m3u8Text, 'utf8');
-      const plStorage = await queueIfNeeded(localPlFile, remotePlPath, 'music');
-      catalogPlaylists.push({
-        name: pl.name,
-        devicePath: remotePlPath,
-        trackCount: plTracks.length,
-        storageId: plStorage,
-      });
-
-      const hash = crypto.createHash('md5').update(m3u8Text).digest('hex');
-      db.prepare('UPDATE playlists SET last_synced_hash = ? WHERE id = ?').run(hash, pl.id);
-    }
-
-    // Write .retrotunes_catalog.json manifest alongside .retrotunes_device.json
-    const deviceCatalog: DeviceCatalog = {
-      version: 1,
-      deviceUuid: uuid,
-      updatedAt: new Date().toISOString(),
-      items: catalogItems,
-      playlists: catalogPlaylists,
-    };
-    const catalogJson = JSON.stringify(deviceCatalog, null, 2);
-    const catalogLocalPath = path.join(localRootPath, '.retrotunes_catalog.json');
-    await fsp.writeFile(catalogLocalPath, catalogJson, 'utf8');
-    await saveCachedDeviceCatalog(uuid, deviceCatalog);
-    if (isMtp) {
-      pendingMtpUploads.push({
-        storageId: mtpStorageId,
-        localPath: catalogLocalPath,
-        remotePath: '/.retrotunes_catalog.json',
-      });
-    }
-    broadcastDeviceCatalogUpdated(uuid, deviceCatalog);
-
-    // =========================================================================
-    // PHASE 4: MTP BATCH TRANSFER OR UMS DOT_CLEAN
+    // PHASE 4: FINALIZE MTP VIDEOS/EXTENDED UPLOAD & UMS CATALOG / DOT_CLEAN
     // =========================================================================
     let dotfilesCleaned = 0;
-    if (isMtp) {
-      if (pendingMtpUploads.length > 0 && !cancelSyncRequested) {
-        broadcastSyncProgress({
-          stage: `Uploading ${pendingMtpUploads.length} files over MTP...`,
-          processed: 0,
-          total: pendingMtpUploads.length,
-        });
-        await executeMtpBatchUpload(
-          pendingMtpUploads,
-          (idx, tot, remotePath) => {
-            broadcastSyncProgress({
-              stage: `MTP Transfer (${idx}/${tot})...`,
-              processed: idx,
-              total: tot,
-              currentFile: remotePath,
-            });
-          }
-        );
-
-        // Update MTP ledger
-        for (const item of pendingMtpUploads) {
-          try {
-            const st = await fsp.stat(item.localPath);
-            mtpUploadedLedger[`${item.storageId}:${item.remotePath}`] = st.size;
-            mtpUploadedLedger[item.remotePath] = st.size;
-          } catch {
-            // ignore
-          }
+    if (!cancelSyncRequested) {
+      if (isMtp) {
+        if (pendingMtpUploads.length > 0 || catalogItems.length > catalogCountAfterMusic) {
+          await flushPendingMtpUploads('Videos & Extended Media');
+        }
+      } else {
+        await writeCatalogManifest(false);
+        if (profile.cleanMacMetadata && !cancelSyncRequested) {
+          broadcastSyncProgress({
+            stage: 'Cleaning OS .DS_Store & hidden (._*) metadata...',
+            currentFile: localRootPath,
+          });
+          dotfilesCleaned = await cleanMacMetadataFiles(localRootPath);
         }
       }
-      await fsp.writeFile(
-        ledgerPath,
-        JSON.stringify(
-          {
-            audioBytes: totalAudioBytesSynced,
-            videoBytes: totalVideoBytesSynced,
-            files: mtpUploadedLedger,
-          },
-          null,
-          2
-        ),
-        'utf8'
-      );
-    } else if (profile.cleanMacMetadata && !cancelSyncRequested) {
-      broadcastSyncProgress({
-        stage: 'Cleaning OS .DS_Store & hidden (._*) metadata...',
-        currentFile: localRootPath,
-      });
-      dotfilesCleaned = await cleanMacMetadataFiles(localRootPath);
     }
 
-    db.prepare("UPDATE devices SET last_synced = datetime('now') WHERE uuid = ?").run(uuid);
+    if (!cancelSyncRequested) {
+      db.prepare("UPDATE devices SET last_synced = datetime('now') WHERE uuid = ?").run(uuid);
+    }
 
     broadcastSyncProgress({
       running: false,
       stage: cancelSyncRequested ? 'Sync Cancelled' : 'Sync Complete',
-      processed: totalItems,
+      processed: cancelSyncRequested ? processedItems : totalItems,
       total: totalItems,
       currentFile: '',
       lovedImported,

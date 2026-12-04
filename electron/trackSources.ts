@@ -89,33 +89,42 @@ export function serializeAlternateSources(
 
 /**
  * Strips OS/share mount prefixes (/Volumes/<share>/, .../RetroTunes/mounts/<share>/, X:/)
- * to detect when two paths refer to the exact same file on the same share mounted twice.
+ * while preserving original case so paths can be resolved across re-mounted volumes.
  */
-export function extractCanonicalMediaSubpath(fullPath: string): string | null {
+function extractRawMediaSubpath(fullPath: string): string | null {
   if (!fullPath) return null;
   const posix = fullPath.replace(/\\/g, '/');
 
   const retrotunesMount = posix.match(/\/RetroTunes(?:\s*\(rTunes\))?\/mounts\/[^/]+\/(.+)$/i);
   if (retrotunesMount?.[1]) {
-    return retrotunesMount[1].replace(/^\/+/, '').toLowerCase();
+    return retrotunesMount[1].replace(/^\/+/, '');
   }
 
   const volumesMatch = posix.match(/^\/Volumes\/[^/]+\/(.+)$/i);
   if (volumesMatch?.[1]) {
-    return volumesMatch[1].replace(/^\/+/, '').toLowerCase();
+    return volumesMatch[1].replace(/^\/+/, '');
   }
 
   const mntMatch = posix.match(/^\/(?:mnt|media)\/[^/]+\/(.+)$/i);
   if (mntMatch?.[1]) {
-    return mntMatch[1].replace(/^\/+/, '').toLowerCase();
+    return mntMatch[1].replace(/^\/+/, '');
   }
 
   const winDriveMatch = posix.match(/^[A-Za-z]:\/(.+)$/);
   if (winDriveMatch?.[1]) {
-    return winDriveMatch[1].replace(/^\/+/, '').toLowerCase();
+    return winDriveMatch[1].replace(/^\/+/, '');
   }
 
   return null;
+}
+
+/**
+ * Strips OS/share mount prefixes (/Volumes/<share>/, .../RetroTunes/mounts/<share>/, X:/)
+ * to detect when two paths refer to the exact same file on the same share mounted twice.
+ */
+export function extractCanonicalMediaSubpath(fullPath: string): string | null {
+  const raw = extractRawMediaSubpath(fullPath);
+  return raw ? raw.toLowerCase() : null;
 }
 
 function normalizeMatchToken(value?: string | null): string {
@@ -143,11 +152,66 @@ export function buildTrackMatchKey(
 }
 
 /**
+ * Resolves a stored media path across mounted volumes when the original share mount point
+ * (e.g. RetroTunes/mounts/<share>/... vs /Volumes/<share>/...) changed.
+ */
+export function resolveReachableMediaPath(rawPath: string): string {
+  if (!rawPath) return rawPath;
+  if (fs.existsSync(rawPath)) return rawPath;
+
+  const subpath = extractRawMediaSubpath(rawPath);
+  if (!subpath) return rawPath;
+  const segments = subpath.split('/').filter(Boolean);
+  if (segments.length === 0) return rawPath;
+
+  const candidateRoots: string[] = [];
+  if (fs.existsSync('/Volumes')) {
+    try {
+      for (const entry of fs.readdirSync('/Volumes', { withFileTypes: true })) {
+        if (entry.name.startsWith('.')) continue;
+        if (entry.name === 'Macintosh HD' || entry.name === 'Macintosh HD - Data') continue;
+        if (entry.isDirectory() || entry.isSymbolicLink()) {
+          candidateRoots.push(path.join('/Volumes', entry.name));
+        }
+      }
+    } catch {
+      // ignore unreadable /Volumes
+    }
+  }
+
+  const mountsMatch = rawPath
+    .replace(/\\/g, '/')
+    .match(/^(.*\/RetroTunes(?:\s*\(rTunes\))?\/mounts)\/[^/]+\/.+$/i);
+  if (mountsMatch?.[1] && fs.existsSync(mountsMatch[1])) {
+    try {
+      for (const entry of fs.readdirSync(mountsMatch[1], { withFileTypes: true })) {
+        if (entry.name.startsWith('.')) continue;
+        if (entry.isDirectory()) {
+          candidateRoots.push(path.join(mountsMatch[1], entry.name));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const root of candidateRoots) {
+    const candidate = path.join(root, ...segments);
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return rawPath;
+}
+
+/**
  * Resolves the best currently-reachable path on disk for a track:
  * 1. local_cache_path (if cached & exists)
  * 2. remote_nfs_path (if exists)
  * 3. Highest-quality reachable path in alternate_paths
- * 4. Fallback to remote_nfs_path
+ * 4. Cross-mount /Volumes or sibling mount fallback
+ * 5. Fallback to remote_nfs_path
  */
 export function resolveReachableTrackPath(track: {
   remote_nfs_path: string;
@@ -168,9 +232,15 @@ export function resolveReachableTrackPath(track: {
       return alt.path;
     }
   }
+  const remappedPrimary = resolveReachableMediaPath(track.remote_nfs_path);
+  if (remappedPrimary && fs.existsSync(remappedPrimary)) {
+    return remappedPrimary;
+  }
+  for (const alt of alts) {
+    const remappedAlt = resolveReachableMediaPath(alt.path);
+    if (remappedAlt && fs.existsSync(remappedAlt)) {
+      return remappedAlt;
+    }
+  }
   return track.remote_nfs_path;
-}
-
-export function inferFormatFromPath(filePath: string): string {
-  return path.extname(filePath).replace('.', '').toUpperCase();
 }

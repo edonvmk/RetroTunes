@@ -2,13 +2,20 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { emitRendererEvent } from './runtimeBus';
-import { getDb, recalculateArtistPopularityScores, TrackRow } from './db';
-import { getSettings } from './settings';
+import {
+  backfillTrackUids,
+  computeTrackUid,
+  getCoreDb,
+  getDb,
+  getVideoDb,
+  recalculateArtistPopularityScores,
+  TrackRow,
+} from './db';
+import { AppProfile, getSettings, isServerProfile } from './settings';
 import { logger } from './logger';
 import { rebuildGenreMatrix } from './egenius/genreMatrix';
+import { runBackgroundSonicAnalysis } from './sonicAnalyzer';
 import {
   buildTrackMatchKey,
   extractCanonicalMediaSubpath,
@@ -18,8 +25,6 @@ import {
   serializeAlternateSources,
   TrackAlternateSource,
 } from './trackSources';
-
-const execFileAsync = promisify(execFile);
 
 const AUDIO_EXTENSIONS = new Set([
   '.mp3',
@@ -49,7 +54,7 @@ const COVER_FILENAMES = new Set([
 
 export interface IndexProgress {
   running: boolean;
-  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'done' | 'error';
+  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'remote_sync' | 'idle' | 'done' | 'error';
   processed: number;
   total: number;
   currentFile: string;
@@ -484,6 +489,35 @@ interface DiscoveredAlbumDir {
   folderCoverPath: string | null;
 }
 
+interface ScanRootConfig {
+  rootPath: string;
+  allowAudio: boolean;
+  allowVideo: boolean;
+}
+
+function normalizeRootComparisonPath(p: string): string {
+  const trimmed = (p || '').trim();
+  if (!trimmed) return '';
+  let normalized = path.resolve(trimmed).replace(/\\/g, '/');
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return /^[a-zA-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+function isPathWithinRoot(filePath: string, rootDir: string): boolean {
+  const normFile = normalizeRootComparisonPath(filePath);
+  const normRoot = normalizeRootComparisonPath(rootDir);
+  if (!normFile || !normRoot) return false;
+  if (normRoot === '/') return normFile.startsWith('/');
+  if (/^[a-z]:\/$/.test(normRoot)) return normFile.startsWith(normRoot);
+  return normFile === normRoot || normFile.startsWith(`${normRoot}/`);
+}
+
+function isPathWithinAnyRoot(filePath: string, roots: string[]): boolean {
+  return roots.some((r) => isPathWithinRoot(filePath, r));
+}
+
 /**
  * Multi-Phase Non-Blocking Directory Scanner:
  * Phase 1: Scan top-level Artist / Show directories
@@ -500,37 +534,50 @@ export async function runLibraryScan(
   totalAudioScanned: number;
   totalVideoScanned: number;
 }> {
+  const isCustomImport = Boolean(customPaths && customPaths.length > 0);
+  const scanLogSubsystem = isCustomImport ? 'IMPORT' : 'INDEXER';
+
   if (currentProgress.running) {
-    logger.warn('INDEXER', 'Library scan requested while another scan is already running.');
+    logger.warn(scanLogSubsystem, 'Library scan requested while another scan is already running.');
     return { audioAdded: 0, videoAdded: 0, totalAudioScanned: 0, totalVideoScanned: 0 };
   }
 
   cancelRequested = false;
   const start = Date.now();
   const settings = getSettings();
-  const roots = new Set<string>();
+  const scanRoots = new Map<string, ScanRootConfig>();
 
-  if (customPaths && customPaths.length > 0) {
+  const addScanRoot = (rawPath: string | undefined, allowAudio: boolean, allowVideo: boolean) => {
+    const trimmed = (rawPath || '').trim();
+    if (!trimmed || !fs.existsSync(trimmed)) return;
+    const key = normalizeRootComparisonPath(trimmed);
+    const existing = scanRoots.get(key);
+    if (existing) {
+      existing.allowAudio = existing.allowAudio || allowAudio;
+      existing.allowVideo = existing.allowVideo || allowVideo;
+    } else {
+      scanRoots.set(key, { rootPath: trimmed, allowAudio, allowVideo });
+    }
+  };
+
+  if (isCustomImport && customPaths) {
     for (const p of customPaths) {
-      if (p && fs.existsSync(p)) roots.add(p);
+      addScanRoot(p, true, true);
     }
   } else {
-    if (settings.musicRootPath && fs.existsSync(settings.musicRootPath)) {
-      roots.add(settings.musicRootPath);
-    }
-    if (settings.videoRootPath && fs.existsSync(settings.videoRootPath)) {
-      roots.add(settings.videoRootPath);
-    }
-    if (settings.tvRootPath && fs.existsSync(settings.tvRootPath)) {
-      roots.add(settings.tvRootPath);
-    }
-    if (settings.nfsSharePath && fs.existsSync(settings.nfsSharePath)) {
-      roots.add(settings.nfsSharePath);
+    addScanRoot(settings.musicRootPath, true, false);
+    addScanRoot(settings.videoRootPath, false, true);
+    addScanRoot(settings.tvRootPath, false, true);
+    // Only fall back to scanning the master NFS/SMB share root if no dedicated
+    // Music, Movies, or TV Shows root is configured/accessible. Otherwise scanning
+    // nfsSharePath (e.g. /media) pulls in unrelated sibling folders like /media/SLSKD.
+    if (scanRoots.size === 0) {
+      addScanRoot(settings.nfsSharePath, true, true);
     }
   }
 
-  if (roots.size === 0) {
-    logger.warn('INDEXER', 'No valid Music, Video, or Share directories exist to scan.');
+  if (scanRoots.size === 0) {
+    logger.warn(scanLogSubsystem, 'No valid Music, Video, or Share directories exist to scan.');
     return { audioAdded: 0, videoAdded: 0, totalAudioScanned: 0, totalVideoScanned: 0 };
   }
 
@@ -550,24 +597,40 @@ export async function runLibraryScan(
     true
   );
 
-  logger.info('INDEXER', 'Starting phased non-blocking media scan', {
-    roots: Array.from(roots),
-  });
+  logger.info(
+    scanLogSubsystem,
+    isCustomImport
+      ? 'Starting custom folder import scan'
+      : 'Starting phased non-blocking media scan',
+    {
+      roots: Array.from(scanRoots.values()).map((r) => ({
+        path: r.rootPath,
+        audio: r.allowAudio,
+        video: r.allowVideo,
+      })),
+    }
+  );
 
   try {
     // =========================================================================
     // PHASE 1: BUILD DIRECTORY OF ARTISTS / TOP-LEVEL FOLDERS
     // =========================================================================
-    const artistDirs: { rootPath: string; artistName: string; dirPath: string }[] = [];
+    const artistDirs: {
+      rootPath: string;
+      artistName: string;
+      dirPath: string;
+      allowAudio: boolean;
+      allowVideo: boolean;
+    }[] = [];
     const rootLevelAlbumDirs: DiscoveredAlbumDir[] = [];
 
-    for (const rootPath of roots) {
+    for (const { rootPath, allowAudio, allowVideo } of scanRoots.values()) {
       if (cancelRequested) break;
       let entries: fs.Dirent[] = [];
       try {
         entries = await fsp.readdir(rootPath, { withFileTypes: true });
       } catch (err) {
-        logger.warn('INDEXER', `Cannot read root directory: ${rootPath}`, { error: String(err) });
+        logger.warn(scanLogSubsystem, `Cannot read root directory: ${rootPath}`, { error: String(err) });
         continue;
       }
 
@@ -580,7 +643,7 @@ export async function runLibraryScan(
         if (entry.name.startsWith('.')) continue;
         const fullPath = path.join(rootPath, entry.name);
         if (entry.isDirectory()) {
-          artistDirs.push({ rootPath, artistName: entry.name, dirPath: fullPath });
+          artistDirs.push({ rootPath, artistName: entry.name, dirPath: fullPath, allowAudio, allowVideo });
           broadcastProgress({
             phase: 'artists',
             artistsFound: artistDirs.length,
@@ -589,8 +652,8 @@ export async function runLibraryScan(
         } else if (entry.isFile()) {
           const lower = entry.name.toLowerCase();
           const ext = path.extname(lower);
-          if (AUDIO_EXTENSIONS.has(ext)) rootAudio.push(fullPath);
-          else if (VIDEO_EXTENSIONS.has(ext)) rootVideo.push(fullPath);
+          if (allowAudio && AUDIO_EXTENSIONS.has(ext)) rootAudio.push(fullPath);
+          else if (allowVideo && VIDEO_EXTENSIONS.has(ext)) rootVideo.push(fullPath);
           else if (ext === '.lrc') rootLrc.add(fullPath);
           else if (COVER_FILENAMES.has(lower) && !rootCover) rootCover = fullPath;
         }
@@ -610,21 +673,23 @@ export async function runLibraryScan(
       await yieldToEventLoop();
     }
 
-    logger.info('INDEXER', `Phase 1 complete: discovered ${artistDirs.length} artist/show directories.`);
+    logger.info(scanLogSubsystem, `Phase 1 complete: discovered ${artistDirs.length} artist/show directories.`);
 
     // =========================================================================
     // PHASE 2 & 3: BUILD DIRECTORY OF ALBUMS & FAST-INDEX SONGS INCREMENTALLY
     // =========================================================================
-    const db = getDb();
+    const db = getCoreDb();
+    const videoDb = getVideoDb();
     const fastInsertTrack = db.prepare(`
       INSERT INTO tracks (
-        remote_nfs_path, alternate_paths, title, artist, album, year,
+        track_uid, remote_nfs_path, alternate_paths, title, artist, album, year,
         track_num, disc_num, format, cover_art_path, lrc_path, metadata_loaded
       ) VALUES (
-        @remote_nfs_path, '[]', @title, @artist, @album, @year,
+        @track_uid, @remote_nfs_path, '[]', @title, @artist, @album, @year,
         @track_num, @disc_num, @format, @cover_art_path, @lrc_path, 0
       )
       ON CONFLICT(remote_nfs_path) DO UPDATE SET
+        track_uid = COALESCE(tracks.track_uid, excluded.track_uid),
         cover_art_path = COALESCE(tracks.cover_art_path, excluded.cover_art_path),
         lrc_path = COALESCE(tracks.lrc_path, excluded.lrc_path)
     `);
@@ -644,6 +709,7 @@ export async function runLibraryScan(
 
     interface ExistingTrackIndexEntry {
       id: number;
+      track_uid?: string | null;
       remote_nfs_path: string;
       alternate_paths: string | null;
       format: string;
@@ -653,11 +719,13 @@ export async function runLibraryScan(
     const existingByPath = new Map<string, ExistingTrackIndexEntry>();
     const existingBySubpath = new Map<string, ExistingTrackIndexEntry>();
     const existingByMatchKey = new Map<string, ExistingTrackIndexEntry>();
+    const seenTrackUids = new Set<string>();
     for (const row of db
       .prepare(
-        'SELECT id, remote_nfs_path, alternate_paths, artist, album, title, format, bitrate, file_size FROM tracks'
+        'SELECT id, track_uid, remote_nfs_path, alternate_paths, artist, album, title, format, bitrate, file_size FROM tracks'
       )
       .all() as (ExistingTrackIndexEntry & { artist: string; album: string; title: string })[]) {
+      if (row.track_uid) seenTrackUids.add(row.track_uid);
       existingByPath.set(row.remote_nfs_path, row);
       const sub = extractCanonicalMediaSubpath(row.remote_nfs_path);
       if (sub && !existingBySubpath.has(sub)) existingBySubpath.set(sub, row);
@@ -670,7 +738,7 @@ export async function runLibraryScan(
       }
     }
 
-    const fastInsertVideo = db.prepare(`
+    const fastInsertVideo = videoDb.prepare(`
       INSERT INTO videos (
         remote_nfs_path, title, type, show_name, season, episode, year, tvdb_id, tmdb_id, imdb_id, format, poster_path
       ) VALUES (
@@ -699,7 +767,12 @@ export async function runLibraryScan(
         const lrcPath = albumObj.lrcFiles.has(potentialLrc) ? potentialLrc : null;
         const artistName = parsed.artist || albumObj.artistName;
 
-        if (!existingByPath.has(audioPath)) {
+        const existing = existingByPath.get(audioPath);
+        if (existing) {
+          if (existing.remote_nfs_path !== audioPath) {
+            continue;
+          }
+        } else {
           const subpath = extractCanonicalMediaSubpath(audioPath);
           const matchKey = buildTrackMatchKey(artistName, parsed.album, parsed.title);
           const matched =
@@ -744,7 +817,24 @@ export async function runLibraryScan(
           }
         }
 
+        let uid = existing?.track_uid || computeTrackUid({
+          artist: artistName,
+          album: parsed.album,
+          disc_num: parsed.discNum,
+          track_num: parsed.trackNum,
+          title: parsed.title,
+          duration: 0,
+        });
+        if (!existing?.track_uid) {
+          if (seenTrackUids.has(uid)) {
+            uid = crypto.createHash('sha256').update(`${uid}|${audioPath}`).digest('hex').slice(0, 32);
+          }
+          seenTrackUids.add(uid);
+          if (existing) existing.track_uid = uid;
+        }
+
         const info = fastInsertTrack.run({
+          track_uid: uid,
           remote_nfs_path: audioPath,
           title: parsed.title,
           artist: artistName,
@@ -756,10 +846,11 @@ export async function runLibraryScan(
           cover_art_path: albumObj.folderCoverPath,
           lrc_path: lrcPath,
         });
-        if (!existingByPath.has(audioPath)) {
+        if (!existing) {
           const insertedId = Number(info.lastInsertRowid);
           const entry: ExistingTrackIndexEntry = {
             id: insertedId,
+            track_uid: uid,
             remote_nfs_path: audioPath,
             alternate_paths: '[]',
             format: parsed.format,
@@ -805,7 +896,9 @@ export async function runLibraryScan(
       rootPath: string,
       artistName: string,
       dirPath: string,
-      depth: number
+      depth: number,
+      allowAudio: boolean,
+      allowVideo: boolean
     ) => {
       if (cancelRequested || depth > 5) return;
       await yieldToEventLoop();
@@ -831,9 +924,9 @@ export async function runLibraryScan(
         } else if (entry.isFile()) {
           const lower = entry.name.toLowerCase();
           const ext = path.extname(lower);
-          if (AUDIO_EXTENSIONS.has(ext)) {
+          if (allowAudio && AUDIO_EXTENSIONS.has(ext)) {
             audioFiles.push(full);
-          } else if (VIDEO_EXTENSIONS.has(ext)) {
+          } else if (allowVideo && VIDEO_EXTENSIONS.has(ext)) {
             videoFiles.push(full);
           } else if (ext === '.lrc') {
             lrcFiles.add(full);
@@ -871,7 +964,7 @@ export async function runLibraryScan(
 
       for (const sub of subDirs) {
         if (cancelRequested) break;
-        await scanAlbumTree(rootPath, artistName, sub, depth + 1);
+        await scanAlbumTree(rootPath, artistName, sub, depth + 1, allowAudio, allowVideo);
       }
     };
 
@@ -882,7 +975,7 @@ export async function runLibraryScan(
       albumsFound = Math.max(albumsFound, checkpoint.albumsFound || 0);
       audioAdded = Math.max(audioAdded, checkpoint.audioAdded || 0);
       videoAdded = Math.max(videoAdded, checkpoint.videoAdded || 0);
-      logger.info('INDEXER', `Resuming interrupted library scan (${completedSet.size}/${artistDirs.length} directories already indexed).`);
+      logger.info(scanLogSubsystem, `Resuming interrupted library scan (${completedSet.size}/${artistDirs.length} directories already indexed).`);
     } else {
       writeIndexCheckpoint({
         inProgress: true,
@@ -908,7 +1001,7 @@ export async function runLibraryScan(
         total: artistDirs.length,
         currentFile: `Scanning ${item.artistName}...`,
       });
-      await scanAlbumTree(item.rootPath, item.artistName, item.dirPath, 1);
+      await scanAlbumTree(item.rootPath, item.artistName, item.dirPath, 1, item.allowAudio, item.allowVideo);
       completedSet.add(item.dirPath);
       completedList.push(item.dirPath);
       if (completedList.length % 5 === 0 || i === artistDirs.length - 1) {
@@ -928,6 +1021,7 @@ export async function runLibraryScan(
     if (!cancelRequested) {
       clearIndexCheckpoint();
     }
+    backfillTrackUids();
 
     broadcastProgress(
       {
@@ -945,8 +1039,8 @@ export async function runLibraryScan(
     broadcastBatchCommitted();
 
     logger.info(
-      'INDEXER',
-      `Phased directory scan finished in ${Date.now() - start}ms: ${ artistDirs.length } artists, ${albumsFound} albums, ${audioAdded} songs, ${videoAdded} videos.`,
+      scanLogSubsystem,
+      `${isCustomImport ? 'Custom folder import' : 'Phased directory scan'} finished in ${Date.now() - start}ms: ${artistDirs.length} artists, ${albumsFound} albums, ${audioAdded} songs, ${videoAdded} videos.`,
       { artists: artistDirs.length, albumsFound, audioAdded, videoAdded },
       Date.now() - start
     );
@@ -960,9 +1054,15 @@ export async function runLibraryScan(
     // Rebuild 2D Subgenre Adjacency Matrix from updated artist tags
     rebuildGenreMatrix();
 
-    // Kick off gentle background metadata trickle if hybrid mode is enabled
-    if (settings.metadataHydrationMode === 'hybrid' && !cancelRequested) {
+    // Kick off gentle background metadata trickle if hybrid mode is enabled and not in remote client mode
+    const allowLocalTrickle = isServerProfile(settings.appMode) || settings.clientSource !== 'remote';
+    if (settings.metadataHydrationMode === 'hybrid' && !cancelRequested && allowLocalTrickle) {
       void startBackgroundMetadataTrickle();
+    }
+    if (allowLocalTrickle && !cancelRequested && (settings.sonicWorkerCount ?? 2) > 0) {
+      setTimeout(() => {
+        void runBackgroundSonicAnalysis({ continuous: true }).catch(() => {});
+      }, 1500);
     }
 
     return {
@@ -980,7 +1080,12 @@ export async function runLibraryScan(
       },
       true
     );
-    logger.error('INDEXER', 'Phased library scan error', err, Date.now() - start);
+    logger.error(
+      scanLogSubsystem,
+      isCustomImport ? 'Custom folder import error' : 'Phased library scan error',
+      err,
+      Date.now() - start
+    );
     throw err;
   }
 }
@@ -996,6 +1101,10 @@ export async function hydrateTrackMetadata(
   const db = getDb();
   const track = db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow | undefined;
   if (!track) return null;
+  const activeSettings = getSettings();
+  if (!isServerProfile(activeSettings.appMode) && activeSettings.clientSource === 'remote') {
+    return track;
+  }
   if (track.metadata_loaded === 1 && track.duration > 0) return track;
 
   const filePath = resolveReachableTrackPath(track);
@@ -1097,6 +1206,11 @@ export async function hydrateAlbumMetadata(artist: string, album: string): Promi
     .prepare('SELECT * FROM tracks WHERE artist = ? AND album = ? ORDER BY disc_num ASC, track_num ASC')
     .all(artist, album) as TrackRow[];
 
+  const activeSettings = getSettings();
+  if (!isServerProfile(activeSettings.appMode) && activeSettings.clientSource === 'remote') {
+    return albumTracks;
+  }
+
   let firstCoverExtracted = false;
   for (const t of albumTracks) {
     if (t.metadata_loaded === 0) {
@@ -1117,6 +1231,10 @@ export async function hydrateAlbumMetadata(artist: string, album: string): Promi
  */
 export async function startBackgroundMetadataTrickle(): Promise<void> {
   if (backgroundHydrationRunning || currentProgress.running) return;
+  const initialSettings = getSettings();
+  if (!isServerProfile(initialSettings.appMode) && initialSettings.clientSource === 'remote') {
+    return;
+  }
   backgroundHydrationRunning = true;
 
   const db = getDb();
@@ -1127,6 +1245,9 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
     while (backgroundHydrationRunning && !cancelRequested) {
       const settings = getSettings();
       if (settings.metadataHydrationMode === 'on_demand') {
+        break;
+      }
+      if (!isServerProfile(settings.appMode) && settings.clientSource === 'remote') {
         break;
       }
 
@@ -1255,7 +1376,7 @@ export async function syncListenBrainzPopularity(options: {
   let popularityUpdated = 0;
 
   const updateListenCountByMbid = db.prepare(
-    'UPDATE tracks SET global_listen_count = ? WHERE mbid_recording = ?'
+    'UPDATE tracks SET global_listen_count = ?, lb_unique_listeners = COALESCE(?, lb_unique_listeners) WHERE mbid_recording = ?'
   );
 
   // STEP 1: Immediately batch-query all tracks that already have mbid_recording in SQLite (100 MBIDs per request!)
@@ -1287,12 +1408,15 @@ export async function syncListenBrainzPopularity(options: {
           const popData = (await res.json()) as {
             recording_mbid: string;
             total_listen_count: number | null;
+            total_user_count?: number | null;
           }[];
 
           const tx = db.transaction(() => {
             for (const item of popData) {
               if (item.recording_mbid && typeof item.total_listen_count === 'number') {
-                const info = updateListenCountByMbid.run(item.total_listen_count, item.recording_mbid);
+                const listeners =
+                  typeof item.total_user_count === 'number' ? Math.max(0, Math.floor(item.total_user_count)) : null;
+                const info = updateListenCountByMbid.run(item.total_listen_count, listeners, item.recording_mbid);
                 popularityUpdated += info.changes;
               }
             }
@@ -1334,7 +1458,18 @@ export async function syncListenBrainzPopularity(options: {
     'SELECT id, title, mbid_recording, global_listen_count FROM tracks WHERE artist = ?'
   );
   const updateTrackPopAndMbid = db.prepare(
-    'UPDATE tracks SET global_listen_count = ?, mbid_recording = COALESCE(mbid_recording, ?), mbid_artist = COALESCE(mbid_artist, ?) WHERE id = ?'
+    `UPDATE tracks
+     SET global_listen_count = ?,
+         lb_unique_listeners = COALESCE(?, lb_unique_listeners),
+         mbid_recording = COALESCE(mbid_recording, ?),
+         mbid_artist = COALESCE(mbid_artist, ?)
+     WHERE id = ?`
+  );
+  const updateArtistTotalsStmt = db.prepare(
+    `UPDATE tracks
+     SET artist_top_track_plays = MAX(COALESCE(artist_top_track_plays, 0), ?),
+         artist_total_plays = MAX(COALESCE(artist_total_plays, 0), ?)
+     WHERE artist = ?`
   );
 
   for (let idx = 0; idx < artistsToSync.length; idx++) {
@@ -1388,19 +1523,29 @@ export async function syncListenBrainzPopularity(options: {
           recording_mbid?: string;
           recording_name?: string;
           total_listen_count?: number | null;
+          total_user_count?: number | null;
         }[];
 
         if (Array.isArray(recordings) && recordings.length > 0) {
-          const normMap = new Map<string, { mbid: string | null; count: number }>();
+          const normMap = new Map<string, { mbid: string | null; count: number; listeners: number | null }>();
+          let artistTopTrackPlays = 0;
+          let artistTotalPlays = 0;
           for (const rec of recordings) {
+            if (typeof rec.total_listen_count === 'number' && rec.total_listen_count >= 0) {
+              artistTopTrackPlays = Math.max(artistTopTrackPlays, rec.total_listen_count);
+              artistTotalPlays += rec.total_listen_count;
+            }
             if (!rec.recording_name || typeof rec.total_listen_count !== 'number') continue;
             const key = normalizeSongTitle(rec.recording_name);
             if (!key) continue;
             const existing = normMap.get(key);
+            const listeners =
+              typeof rec.total_user_count === 'number' ? Math.max(0, Math.floor(rec.total_user_count)) : null;
             if (!existing || rec.total_listen_count > existing.count) {
               normMap.set(key, {
                 mbid: rec.recording_mbid || null,
                 count: rec.total_listen_count,
+                listeners,
               });
             }
           }
@@ -1413,11 +1558,20 @@ export async function syncListenBrainzPopularity(options: {
           }[];
 
           const tx = db.transaction(() => {
+            if (artistTopTrackPlays > 0 || artistTotalPlays > 0) {
+              updateArtistTotalsStmt.run(artistTopTrackPlays, artistTotalPlays, artRow.artist);
+            }
             for (const lt of localTracks) {
               const normTitle = normalizeSongTitle(lt.title);
               const matched = normMap.get(normTitle);
               if (matched) {
-                updateTrackPopAndMbid.run(matched.count, matched.mbid, artistMbid, lt.id);
+                updateTrackPopAndMbid.run(
+                  matched.count,
+                  matched.listeners,
+                  matched.mbid,
+                  artistMbid,
+                  lt.id
+                );
                 popularityUpdated++;
                 if (!lt.mbid_recording && matched.mbid) mbidsResolved++;
               }
@@ -1443,18 +1597,19 @@ export async function syncListenBrainzPopularity(options: {
   const nowSec = Math.floor(Date.now() / 1000);
   const ttlCutoff = nowSec - 30 * 24 * 60 * 60;
   const trackBatchLimit = Math.max(1, Math.min(500, options.limit ?? 120));
-  const lastfmKey = settings.lastfmApiKey?.trim() || '';
-  const audiodbKey = settings.theAudioDbApiKey?.trim() || '2';
+  let lastfmKey = settings.lastfmApiKey?.trim() || '';
+  const audiodbKey = settings.theAudioDbApiKey?.trim() || '123';
+  let lastfmDisabledReasonLogged = false;
 
   const tracksToHydrate = db
     .prepare(
       options.force
-        ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays
+        ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
            FROM tracks
            WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
            ORDER BY artist_relative_popularity_score DESC, id ASC
            LIMIT ?`
-        : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays
+        : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
            FROM tracks
            WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
              AND COALESCE(popularity_updated_at, 0) < ?
@@ -1469,12 +1624,14 @@ export async function syncListenBrainzPopularity(options: {
       global_listen_count: number;
       lastfm_plays: number;
       audiodb_plays: number;
+      audiodb_listeners: number;
     }[];
 
   const updateMultiSourceStmt = db.prepare(`
     UPDATE tracks
     SET lastfm_plays = ?,
         audiodb_plays = ?,
+        audiodb_listeners = ?,
         combined_global_plays = COALESCE(global_listen_count, 0) + ? + ?,
         popularity_updated_at = ?
     WHERE id = ?
@@ -1488,6 +1645,7 @@ export async function syncListenBrainzPopularity(options: {
       chunk.map(async (tr) => {
         let lfmPlays = tr.lastfm_plays || 0;
         let adbPlays = tr.audiodb_plays || 0;
+        let adbListeners = tr.audiodb_listeners || 0;
 
         if (lastfmKey) {
           const lfmUrl = tr.mbid_recording
@@ -1499,29 +1657,60 @@ export async function syncListenBrainzPopularity(options: {
               )}&track=${encodeURIComponent(tr.title)}&autocorrect=1&api_key=${encodeURIComponent(
                 lastfmKey
               )}&format=json`;
-          const lfmData = await fetchJsonWithBackoff(lfmUrl);
-          const pc = Number(lfmData?.track?.playcount);
-          if (Number.isFinite(pc) && pc >= 0) {
-            lfmPlays = Math.floor(pc);
+          try {
+            const lfmRes = await fetch(lfmUrl, { headers: { Accept: 'application/json' } });
+            const lfmData = (await lfmRes.json().catch(() => null)) as any;
+            if (lfmRes.status === 403 || lfmData?.error === 33) {
+              lastfmKey = '';
+              if (!lastfmDisabledReasonLogged) {
+                lastfmDisabledReasonLogged = true;
+                logger.warn(
+                  'LISTENBRAINZ',
+                  'Last.fm API returned Error 33 (Pro Required); skipping Last.fm track lookups for this pass.'
+                );
+              }
+            } else if (lfmRes.ok) {
+              const pc = Number(lfmData?.track?.playcount);
+              if (Number.isFinite(pc) && pc >= 0) {
+                lfmPlays = Math.floor(pc);
+              }
+            }
+          } catch {
+            // ignore transient Last.fm error
           }
         }
 
-        const adbUrl = tr.mbid_recording
-          ? `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
+        let adbData: any = null;
+        if (tr.mbid_recording) {
+          adbData = await fetchJsonWithBackoff(
+            `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
               audiodbKey
             )}/track-mb.php?i=${encodeURIComponent(tr.mbid_recording)}`
-          : `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
+          );
+        }
+        if (!Array.isArray(adbData?.track) || adbData.track.length === 0) {
+          adbData = await fetchJsonWithBackoff(
+            `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
               audiodbKey
-            )}/searchtrack.php?s=${encodeURIComponent(tr.artist)}&t=${encodeURIComponent(tr.title)}`;
-        const adbData = await fetchJsonWithBackoff(adbUrl);
+            )}/searchtrack.php?s=${encodeURIComponent(tr.artist)}&t=${encodeURIComponent(tr.title)}`
+          );
+        }
         const adbTrack = Array.isArray(adbData?.track) ? adbData.track[0] : null;
         const adbCount = Number(adbTrack?.intTotalPlays);
         if (Number.isFinite(adbCount) && adbCount >= 0) {
           adbPlays = Math.floor(adbCount);
         }
+        const adbListCount = Number(adbTrack?.intTotalListeners);
+        if (Number.isFinite(adbListCount) && adbListCount >= 0) {
+          adbListeners = Math.floor(adbListCount);
+        }
 
-        updateMultiSourceStmt.run(lfmPlays, adbPlays, lfmPlays, adbPlays, nowSec, tr.id);
-        if (lfmPlays > (tr.lastfm_plays || 0) || adbPlays > (tr.audiodb_plays || 0)) {
+        updateMultiSourceStmt.run(lfmPlays, adbPlays, adbListeners, lfmPlays, adbPlays, nowSec, tr.id);
+        if (
+          lfmPlays > (tr.lastfm_plays || 0) ||
+          adbPlays > (tr.audiodb_plays || 0) ||
+          adbListeners > (tr.audiodb_listeners || 0)
+        ) {
           popularityUpdated++;
         }
       })
@@ -1574,7 +1763,7 @@ export async function syncListenBrainzPopularity(options: {
  * TVMaze API (for TV shows), or IMDb suggestion API (for Movies), caching locally.
  */
 export async function hydrateVideoArtwork(): Promise<number> {
-  const db = getDb();
+  const db = getVideoDb();
   const settings = getSettings();
   const artworkDir = path.join(settings.localCachePath, 'artwork');
   await fsp.mkdir(artworkDir, { recursive: true });
@@ -1756,7 +1945,8 @@ export async function cleanAndHydrateAllLibraryTitles(triggerTagSweep = true): P
   }
 
   // 2. Clean all Video rows & reclassify TV Specials/Extras
-  const allVideos = db
+  const videoDb = getVideoDb();
+  const allVideos = videoDb
     .prepare('SELECT id, remote_nfs_path, title, type, show_name, season, episode, year, tvdb_id FROM videos')
     .all() as {
     id: number;
@@ -1770,7 +1960,7 @@ export async function cleanAndHydrateAllLibraryTitles(triggerTagSweep = true): P
     tvdb_id: string | null;
   }[];
 
-  const updateVideoCleanStmt = db.prepare(`
+  const updateVideoCleanStmt = videoDb.prepare(`
     UPDATE videos
     SET title = ?,
         type = ?,
@@ -1785,7 +1975,7 @@ export async function cleanAndHydrateAllLibraryTitles(triggerTagSweep = true): P
   let videosCleaned = 0;
   let tvReclassified = 0;
 
-  const videoTx = db.transaction(() => {
+  const videoTx = videoDb.transaction(() => {
     for (const v of allVideos) {
       const parsed = parseVideoFilename(v.remote_nfs_path, settings.tvRootPath || settings.videoRootPath || '');
       const changed =
@@ -1854,7 +2044,7 @@ export async function scanExtendedMediaSections(): Promise<{
   photosAdded: number;
 }> {
   const settings = getSettings();
-  const db = getDb();
+  const db = getVideoDb();
   let musicVideosAdded = 0;
   let booksAdded = 0;
   let audiobooksAdded = 0;
@@ -1988,7 +2178,7 @@ export async function syncPlexAndAudiobookshelfProgress(): Promise<{
   audiobookshelfSynced: number;
 }> {
   const settings = getSettings();
-  const db = getDb();
+  const db = getVideoDb();
   let plexSynced = 0;
   let audiobookshelfSynced = 0;
 
@@ -2091,10 +2281,20 @@ export async function updateVideoPlaybackProgress(
   viewOffsetMs: number,
   watched: boolean
 ): Promise<void> {
-  const db = getDb();
+  const db = getVideoDb();
+  const safeOffset = Math.max(0, Math.round(viewOffsetMs));
+  const safeWatched = watched ? 1 : 0;
   db.prepare(
     'UPDATE videos SET view_offset_ms = ?, watched = ?, play_count = CASE WHEN ? = 1 AND watched = 0 THEN COALESCE(play_count, 0) + 1 ELSE play_count END WHERE id = ?'
-  ).run(Math.max(0, Math.round(viewOffsetMs)), watched ? 1 : 0, watched ? 1 : 0, videoId);
+  ).run(safeOffset, safeWatched, safeWatched, videoId);
+  db.prepare(
+    `INSERT INTO watch_progress (video_id, view_offset_ms, watched, updated_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(video_id) DO UPDATE SET
+       view_offset_ms = excluded.view_offset_ms,
+       watched = excluded.watched,
+       updated_at = datetime('now')`
+  ).run(videoId, safeOffset, safeWatched);
 }
 
 export async function updateAudiobookPlaybackProgress(
@@ -2102,7 +2302,7 @@ export async function updateAudiobookPlaybackProgress(
   currentTimeSec: number,
   isFinished: boolean
 ): Promise<void> {
-  const db = getDb();
+  const db = getVideoDb();
   db.prepare(
     'UPDATE audiobooks SET current_time_sec = ?, is_finished = ? WHERE id = ?'
   ).run(Math.max(0, currentTimeSec), isFinished ? 1 : 0, audiobookId);
@@ -2337,4 +2537,266 @@ export function deduplicateLibraryTracks(): DeduplicateResult {
   const totalAfter = (db.prepare('SELECT COUNT(*) as c FROM tracks').get() as { c: number }).c;
   logger.info('INDEXER', `Library deduplication complete: merged ${groupsMerged} groups, removed ${rowsRemoved} duplicate rows (${totalBefore} -> ${totalAfter}).`);
   return { totalBefore, groupsMerged, rowsRemoved, totalAfter };
+}
+
+export interface PruneOutOfScopeResult {
+  tracksRemoved: number;
+  tracksRehomed: number;
+  alternatesCleaned: number;
+  videosRemoved: number;
+  audioRoots: string[];
+  videoRoots: string[];
+  skippedTracksReason?: string;
+  skippedVideosReason?: string;
+}
+
+/**
+ * Removes indexed tracks and videos whose file paths fall outside the currently
+ * configured library root folders (for example, sibling directories like /media/SLSKD
+ * that were previously scanned via nfsSharePath).
+ * If an out-of-scope track has an in-scope alternate source path, it is safely rehomed
+ * instead of deleted.
+ */
+export function pruneOutOfScopeLibraryItems(): PruneOutOfScopeResult {
+  const start = Date.now();
+  const settings = getSettings();
+
+  const audioRoots: string[] = [];
+  if (settings.musicRootPath?.trim()) {
+    audioRoots.push(settings.musicRootPath.trim());
+  } else if (settings.nfsSharePath?.trim()) {
+    audioRoots.push(settings.nfsSharePath.trim());
+  }
+
+  const videoRoots: string[] = Array.from(
+    new Set(
+      [settings.videoRootPath, settings.tvRootPath, settings.musicVideosRootPath]
+        .map((p) => (p || '').trim())
+        .filter((p) => p.length > 0)
+    )
+  );
+  if (videoRoots.length === 0 && settings.nfsSharePath?.trim()) {
+    videoRoots.push(settings.nfsSharePath.trim());
+  }
+
+  let tracksRemoved = 0;
+  let tracksRehomed = 0;
+  let alternatesCleaned = 0;
+  let videosRemoved = 0;
+  let skippedTracksReason: string | undefined;
+  let skippedVideosReason: string | undefined;
+
+  if (audioRoots.length === 0) {
+    skippedTracksReason = 'No Music Library Root or Master Share Root is configured.';
+  } else {
+    const coreDb = getCoreDb();
+    const rows = coreDb
+      .prepare('SELECT id, remote_nfs_path, alternate_paths, format, bitrate, file_size FROM tracks')
+      .all() as {
+      id: number;
+      remote_nfs_path: string;
+      alternate_paths: string | null;
+      format: string;
+      bitrate: number;
+      file_size: number;
+    }[];
+
+    const claimedPaths = new Set<string>(rows.map((r) => normalizeRootComparisonPath(r.remote_nfs_path)));
+    const updateAltsStmt = coreDb.prepare('UPDATE tracks SET alternate_paths = ? WHERE id = ?');
+    const rehomeTrackStmt = coreDb.prepare(
+      'UPDATE tracks SET remote_nfs_path = ?, alternate_paths = ?, format = ?, bitrate = ?, file_size = ? WHERE id = ?'
+    );
+    const deletePlaylistTracksStmt = coreDb.prepare('DELETE FROM playlist_tracks WHERE track_id = ?');
+    const deleteExclusionsStmt = coreDb.prepare('DELETE FROM smart_playlist_exclusions WHERE track_id = ?');
+    const deleteDevicePlaysStmt = coreDb.prepare('DELETE FROM device_play_state WHERE track_id = ?');
+    const deleteTrackStmt = coreDb.prepare('DELETE FROM tracks WHERE id = ?');
+
+    const runTrackPrune = coreDb.transaction(() => {
+      for (const row of rows) {
+        const alts = parseAlternateSources(row.alternate_paths);
+        const inScopeAlts = alts.filter((a) => isPathWithinAnyRoot(a.path, audioRoots));
+
+        if (isPathWithinAnyRoot(row.remote_nfs_path, audioRoots)) {
+          if (inScopeAlts.length !== alts.length) {
+            updateAltsStmt.run(serializeAlternateSources(inScopeAlts, row.remote_nfs_path), row.id);
+            alternatesCleaned++;
+          }
+          continue;
+        }
+
+        const sortedCandidates = inScopeAlts.slice().sort((a, b) => {
+          const sa = scoreAudioQuality(a.format || '', a.bitrate || 0, a.file_size || 0);
+          const sb = scoreAudioQuality(b.format || '', b.bitrate || 0, b.file_size || 0);
+          return sb - sa;
+        });
+        const best = sortedCandidates.find(
+          (cand) => !claimedPaths.has(normalizeRootComparisonPath(cand.path))
+        );
+
+        if (best) {
+          claimedPaths.delete(normalizeRootComparisonPath(row.remote_nfs_path));
+          claimedPaths.add(normalizeRootComparisonPath(best.path));
+          const remaining = serializeAlternateSources(
+            inScopeAlts.filter((a) => a.path !== best.path),
+            best.path
+          );
+          rehomeTrackStmt.run(
+            best.path,
+            remaining,
+            best.format || row.format,
+            best.bitrate ?? row.bitrate,
+            best.file_size ?? row.file_size,
+            row.id
+          );
+          tracksRehomed++;
+        } else {
+          claimedPaths.delete(normalizeRootComparisonPath(row.remote_nfs_path));
+          deletePlaylistTracksStmt.run(row.id);
+          deleteExclusionsStmt.run(row.id);
+          deleteDevicePlaysStmt.run(row.id);
+          deleteTrackStmt.run(row.id);
+          tracksRemoved++;
+        }
+      }
+    });
+
+    runTrackPrune();
+  }
+
+  if (videoRoots.length === 0) {
+    skippedVideosReason = 'No Movies, TV Shows, Music Videos, or Master Share Root is configured.';
+  } else {
+    const videoDb = getVideoDb();
+    const videos = videoDb
+      .prepare('SELECT id, remote_nfs_path FROM videos')
+      .all() as { id: number; remote_nfs_path: string }[];
+    const deletePlaylistVideosStmt = videoDb.prepare('DELETE FROM playlist_videos WHERE video_id = ?');
+    const deleteVideoStmt = videoDb.prepare('DELETE FROM videos WHERE id = ?');
+
+    const runVideoPrune = videoDb.transaction(() => {
+      for (const v of videos) {
+        if (!isPathWithinAnyRoot(v.remote_nfs_path, videoRoots)) {
+          deletePlaylistVideosStmt.run(v.id);
+          deleteVideoStmt.run(v.id);
+          videosRemoved++;
+        }
+      }
+    });
+
+    runVideoPrune();
+  }
+
+  if (tracksRemoved > 0) {
+    recalculateArtistPopularityScores();
+  }
+  if (tracksRemoved > 0 || tracksRehomed > 0 || alternatesCleaned > 0 || videosRemoved > 0) {
+    broadcastBatchCommitted();
+  }
+
+  const result: PruneOutOfScopeResult = {
+    tracksRemoved,
+    tracksRehomed,
+    alternatesCleaned,
+    videosRemoved,
+    audioRoots,
+    videoRoots,
+    ...(skippedTracksReason ? { skippedTracksReason } : {}),
+    ...(skippedVideosReason ? { skippedVideosReason } : {}),
+  };
+
+  logger.info(
+    'INDEXER',
+    `Pruned out-of-scope library items: removed ${tracksRemoved} tracks, rehomed ${tracksRehomed} tracks, cleaned ${alternatesCleaned} alternate lists, removed ${videosRemoved} videos.`,
+    result,
+    Date.now() - start
+  );
+
+  return result;
+}
+
+const activeFsWatchers: fs.FSWatcher[] = [];
+let watcherDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let watcherInterval: ReturnType<typeof setInterval> | null = null;
+
+export function stopBackgroundWatchers(): void {
+  backgroundHydrationRunning = false;
+  if (watcherDebounceTimer) {
+    clearTimeout(watcherDebounceTimer);
+    watcherDebounceTimer = null;
+  }
+  if (watcherInterval) {
+    clearInterval(watcherInterval);
+    watcherInterval = null;
+  }
+  while (activeFsWatchers.length > 0) {
+    const w = activeFsWatchers.pop();
+    try {
+      w?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+export function reconcileBackgroundWatchers(appMode?: AppProfile): { active: boolean; watchedRoots: number } {
+  stopBackgroundWatchers();
+  const settings = getSettings();
+  const effectiveMode = appMode || settings.appMode;
+
+  if (!isServerProfile(effectiveMode) || settings.backgroundWatchers === false) {
+    logger.debug('INDEXER', 'Background FS watchers suppressed.', {
+      appMode: effectiveMode,
+      clientSource: settings.clientSource,
+      backgroundWatchers: settings.backgroundWatchers,
+    });
+    return { active: false, watchedRoots: 0 };
+  }
+
+  const candidateDirs = [
+    settings.musicRootPath,
+    settings.videoRootPath,
+    settings.tvRootPath,
+    settings.musicVideosRootPath,
+    settings.booksRootPath,
+    settings.audiobooksRootPath,
+    settings.photosRootPath,
+  ]
+    .map((p) => (p || '').trim())
+    .filter((p) => p.length > 0 && fs.existsSync(p));
+
+  const uniqueDirs = Array.from(new Set(candidateDirs));
+  const triggerDebouncedScan = () => {
+    if (watcherDebounceTimer) clearTimeout(watcherDebounceTimer);
+    watcherDebounceTimer = setTimeout(() => {
+      watcherDebounceTimer = null;
+      if (!currentProgress.running) {
+        void runLibraryScan();
+      }
+    }, 10_000);
+    if (watcherDebounceTimer.unref) watcherDebounceTimer.unref();
+  };
+
+  for (const dir of uniqueDirs) {
+    try {
+      const watcher = fs.watch(dir, { recursive: process.platform !== 'linux' }, triggerDebouncedScan);
+      watcher.on('error', () => {});
+      activeFsWatchers.push(watcher);
+    } catch (err) {
+      logger.warn('INDEXER', `Failed to watch media root: ${dir}`, { error: String(err) });
+    }
+  }
+
+  watcherInterval = setInterval(() => {
+    if (!currentProgress.running) {
+      void runLibraryScan();
+    }
+  }, 60 * 60 * 1000);
+  if (watcherInterval.unref) watcherInterval.unref();
+
+  logger.info('INDEXER', `Reconciled background server watchers (${activeFsWatchers.length} roots active).`, {
+    appMode: effectiveMode,
+    roots: uniqueDirs,
+  });
+
+  return { active: true, watchedRoots: activeFsWatchers.length };
 }

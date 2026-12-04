@@ -4,13 +4,14 @@ import path from 'path';
 import os from 'os';
 import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
-import { getSafeStorage } from '../runtimeBus';
+import { getAppDataPath, getSafeStorage } from '../runtimeBus';
+import { encryptSecret, decryptSecret, isEncryptedSecret } from '../auth/secretVault';
 import { PlatformDriver, ShareMountParams } from './types';
 
 const execFileAsync = promisify(execFile);
 
 function getFallbackSecretPath(service: string, account: string): string {
-  const dir = path.join(os.homedir(), '.config', 'RetroTunes', 'secrets');
+  const dir = path.join(getAppDataPath(), 'secrets');
   fs.mkdirSync(dir, { recursive: true });
   const safeName = `${service}_${account}`.replace(/[^a-zA-Z0-9._-]/g, '_');
   return path.join(dir, `${safeName}.bin`);
@@ -23,6 +24,9 @@ export const linuxDriver: PlatformDriver = {
   quitOnAllWindowsClosed: true,
 
   getDefaultCacheDir() {
+    if (process.env.RTUNES_DATA_DIR && process.env.RTUNES_DATA_DIR.trim()) {
+      return path.join(path.resolve(process.env.RTUNES_DATA_DIR.trim()), 'cache');
+    }
     return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'RetroTunes');
   },
 
@@ -48,7 +52,7 @@ export const linuxDriver: PlatformDriver = {
         if (safeStorage?.isEncryptionAvailable?.()) {
           fs.writeFileSync(secretFile, safeStorage.encryptString(secret));
         } else {
-          fs.writeFileSync(secretFile, Buffer.from(secret, 'utf8'), { mode: 0o600 });
+          fs.writeFileSync(secretFile, Buffer.from(encryptSecret(secret), 'utf8'), { mode: 0o600 });
         }
         return true;
       } catch {
@@ -71,11 +75,15 @@ export const linuxDriver: PlatformDriver = {
       const secretFile = getFallbackSecretPath(service, account);
       if (!fs.existsSync(secretFile)) return null;
       const buf = fs.readFileSync(secretFile);
+      const rawText = buf.toString('utf8');
+      if (isEncryptedSecret(rawText)) {
+        return decryptSecret(rawText);
+      }
       const safeStorage = getSafeStorage();
       if (safeStorage?.isEncryptionAvailable?.()) {
         return safeStorage.decryptString(buf);
       }
-      return buf.toString('utf8');
+      return decryptSecret(rawText);
     } catch {
       return null;
     }

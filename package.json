@@ -8,13 +8,17 @@
     "dev:vite": "vite --port 5173",
     "build:mtp": "node scripts/electron-tasks.mjs build-mtp",
     "build:electron": "tsc -p tsconfig.electron.json",
+    "build:server": "tsc -p tsconfig.electron.json",
+    "server": "node dist-electron/server.js",
     "dev:electron": "wait-on tcp:5173 && npm run build:electron && node scripts/electron-tasks.mjs launch dev",
     "dev": "concurrently -k \"npm run dev:vite\" \"npm run dev:electron\"",
     "build": "npm run build:mtp && npm run build:electron && vite build",
     "start": "npm run build && node scripts/electron-tasks.mjs launch prod",
     "postinstall": "node scripts/electron-tasks.mjs rebuild-native",
     "cli": "cross-env ELECTRON_RUN_AS_NODE=1 electron dist-electron/cli.js",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test:smoke": "node scripts/smoke-test.mjs",
+    "test:full": "node scripts/full-suite.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",

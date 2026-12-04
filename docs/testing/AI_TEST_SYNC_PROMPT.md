@@ -1,8 +1,15 @@
-Read `docs/agent/RUNTIME_AND_TESTING.md`, `scripts/smoke-test.mjs`, and `scripts/full-suite.mjs` (plus `docs/testing/HUMAN_QA_CHECKLIST.md`).
-1. Compare the current codebase and recent commits against both test suites.
-2. Add automated headless integration tests for any newly added RPCs, HTTP/OpenSubsonic endpoints, RBAC rules, or database migrations.
-3. Remove or update assertions for any deprecated/removed UI controls or endpoints so the suite stays lean and accurate.
-4. Update `docs/testing/HUMAN_QA_CHECKLIST.md` with any new visual, Aqua UI, or physical MTP/Mass Storage checks that cannot be verified headlessly.
-5. Run `npm run typecheck`, `npm run test:smoke`, and `npm run test:full`, inspecting all headless CLI boot logs, HTTP responses, and SQLite assertions:
-   - **Fix Immediately (High-Level / Obvious Bugs):** Directly fix clear runtime crashes, uncaught rejections, broken RPC/HTTP routes, RBAC permission leaks (`200` where `403` is expected), broken SQLite migrations, or obvious regressions surfaced by the suite—and re-run until green.
-   - **Report Only (Low-Level / Edge-Case Bugs):** Do **not** perform invasive refactors or architectural changes. Document any subtle edge cases, minor UI polish quirks, performance bottlenecks, or deeper structural issues in a concise **Low-Level Findings Report** at the end of your response so we can triage them cleanly.
+# AI Test-Sync & Headless Debug Prompt
+
+Use this prompt whenever landing a feature pass, bugfix, or refactor in RetroTunes:
+
+> Review the diff on the current branch (`dev`) and synchronize all automated and human test artifacts:
+> 1. **Keep Tests in Sync:**
+>    - Update `scripts/smoke-test.mjs` (`npm run test:smoke`) for fast pass-gate assertions on new RPCs, RBAC rules, or DB migrations.
+>    - Update `scripts/full-suite.mjs` (`npm run test:full`) for multi-mode CLI boot, indexing, streaming, OpenSubsonic, and security audits.
+>    - Update `docs/testing/HUMAN_QA_CHECKLIST.md` for any new visual, Aqua UI, or physical hardware workflows.
+> 2. **Run Headless Verification:**
+>    - Execute `npm run typecheck`, `npm run build:server`, `npx vite build`, `npm run test:smoke`, and `npm run test:full`.
+>    - Inspect CLI stdout/stderr logs for `uncaughtException`, `unhandledRejection`, SQLite lock errors, or RBAC leaks.
+> 3. **Triage & Fix:**
+>    - **Directly fix** high-level, obvious, or blocking bugs (crashes, broken IPC/RPCs, stale closures, RBAC 403/401 gaps, build failures).
+>    - **Report** low-level or non-blocking edge cases in `docs/testing/BUG_LOG.md` under `[LOW]` without invasive refactors.

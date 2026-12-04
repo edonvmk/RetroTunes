@@ -1,3 +1,5 @@
+import { execFile } from 'child_process';
+import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
@@ -85,7 +87,23 @@ export function getAppPath(): string {
       // fall through
     }
   }
-  return process.cwd();
+  const cwd = process.cwd();
+  if (fs.existsSync(path.join(cwd, 'dist', 'index.html'))) {
+    return cwd;
+  }
+  const candidates = [
+    path.resolve(__dirname, '..'),
+    path.resolve(__dirname, '..', '..'),
+  ];
+  for (const candidate of candidates) {
+    if (
+      fs.existsSync(path.join(candidate, 'dist', 'index.html')) ||
+      fs.existsSync(path.join(candidate, 'package.json'))
+    ) {
+      return candidate;
+    }
+  }
+  return cwd;
 }
 
 export function isPackaged(): boolean {
@@ -103,4 +121,30 @@ export function getSafeStorage(): {
 } | null {
   const electron = getElectronModule();
   return electron?.safeStorage || null;
+}
+
+export function openExternalUrl(url: string): boolean {
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl || (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://'))) {
+    return false;
+  }
+  const electron = getElectronModule();
+  if (electron?.shell?.openExternal) {
+    void electron.shell.openExternal(cleanUrl);
+    return true;
+  }
+  try {
+    if (process.platform === 'win32') {
+      execFile('cmd.exe', ['/c', 'start', '', cleanUrl], { windowsHide: true }, () => {});
+      return true;
+    }
+    if (process.platform === 'darwin') {
+      execFile('open', [cleanUrl], () => {});
+      return true;
+    }
+    execFile('xdg-open', [cleanUrl], () => {});
+    return true;
+  } catch {
+    return false;
+  }
 }

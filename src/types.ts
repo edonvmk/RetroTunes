@@ -1,5 +1,7 @@
 export interface TrackRow {
   id: number;
+  track_uid?: string | null;
+  sync_rev?: number;
   remote_nfs_path: string;
   alternate_paths?: string | null;
   local_cache_path: string | null;
@@ -27,14 +29,23 @@ export interface TrackRow {
   theaudiodb_id?: string | null;
   lidarr_id?: string | null;
   global_listen_count: number;
+  lb_unique_listeners?: number;
   lastfm_plays?: number;
   audiodb_plays?: number;
+  audiodb_listeners?: number;
   combined_global_plays?: number;
   popularity_updated_at?: number;
+  artist_top_track_plays?: number;
+  artist_total_plays?: number;
   artist_median_listen_count: number;
   artist_relative_popularity_score: number;
   artist_rarity_multiplier?: number;
   discovery_score?: number;
+  sonic_dna?: string;
+  sonic_zorder?: number | null;
+  sonic_features_json?: string;
+  csls_r_k?: number;
+  sonic_analyzed_at?: string | null;
   local_star_rating: number;
   is_loved: number;
   play_count: number;
@@ -42,6 +53,9 @@ export interface TrackRow {
   date_added: string;
   metadata_loaded?: number;
   exclude_from_smart_playlists?: number;
+  egenius_score?: number | null;
+  egenius_reason?: string | null;
+  egenius_breakdown_json?: string | null;
 }
 
 export interface VideoRow {
@@ -183,6 +197,7 @@ export interface PlaylistRow {
   egenius_seed_track_id?: number | null;
   egenius_mode?: 'hits' | 'balanced' | 'deep' | null;
   egenius_scene_threshold?: number | null;
+  egenius_profile_id?: number | null;
   created_at: string;
   trackCount?: number;
   audioCount?: number;
@@ -420,9 +435,20 @@ export interface CacheStats {
   jobs: CacheJobRow[];
 }
 
+export type StoreMediaType = 'album' | 'movie' | 'series' | 'audiobook' | 'book';
+
+export interface StoreServiceAvailability {
+  music: boolean;
+  movies: boolean;
+  series: boolean;
+  audiobooks: boolean;
+  books: boolean;
+  gateway: boolean;
+}
+
 export interface StoreCatalogItem {
   id: string;
-  mediaType: 'album' | 'movie' | 'series';
+  mediaType: StoreMediaType;
   title: string;
   subtitle: string;
   year: number | null;
@@ -438,17 +464,20 @@ export interface StoreCatalogItem {
 }
 
 export interface StoreHomeData {
+  availableStores: StoreServiceAvailability;
   featuredBanners: StoreCatalogItem[];
   recommendedForYou: StoreCatalogItem[];
   recommendationBasis: string[];
   topAlbums: StoreCatalogItem[];
   topMovies: StoreCatalogItem[];
   topSeries: StoreCatalogItem[];
+  topAudiobooks: StoreCatalogItem[];
+  topBooks: StoreCatalogItem[];
 }
 
 export interface ArrQueueItem {
   id: string;
-  service: 'lidarr' | 'radarr' | 'sonarr';
+  service: 'lidarr' | 'radarr' | 'sonarr' | 'chaptarr' | 'audiobookshelf';
   title: string;
   status: string;
   sizeBytes: number;
@@ -477,9 +506,115 @@ export interface ChartTrackItem {
   inLibrary?: boolean;
 }
 
+export type AppProfile = 'client' | 'headless-client' | 'desktop-server' | 'headless-server';
+export type ClientSource = 'local' | 'remote';
+export type AuthMode = 'standalone' | 'local-accounts' | 'authentik' | 'proxy-headers' | 'local-pin';
+export type TranscoderUpdateSchedule = 'off' | 'daily' | 'weekly';
+
+export type LibraryPermLevel = 0 | 1 | 2;
+export type FeaturePermLevel = 0 | 1 | 2;
+export type SwitchPerm = 0 | 1;
+
+export interface RolePermissions {
+  libMusic: LibraryPermLevel;
+  libMovies: LibraryPermLevel;
+  libTvShows: LibraryPermLevel;
+  libMusicVideos: LibraryPermLevel;
+  libBooks: LibraryPermLevel;
+  libAudiobooks: LibraryPermLevel;
+  libPhotos: LibraryPermLevel;
+  featEgenius: FeaturePermLevel;
+  featGenreMap: FeaturePermLevel;
+  featDevicesSync: SwitchPerm;
+  localCacheTier: 0 | 1 | 2;
+  localCacheLimitMb: number;
+  mediaUpload: 0 | 1 | 2;
+  storeRequest: 0 | 1 | 2;
+  playlists: 0 | 1 | 2;
+  approveUploads: SwitchPerm;
+  approveStore: SwitchPerm;
+  rescanLibrary: SwitchPerm;
+  rebuildDb: SwitchPerm;
+  manageApiKeys: SwitchPerm;
+  manageServerSettings: SwitchPerm;
+  viewServerLogs: SwitchPerm;
+  viewRemoteRbac: SwitchPerm;
+  manageUac: SwitchPerm;
+}
+
+export interface RoleRecord {
+  id: number;
+  name: string;
+  description: string;
+  color: string;
+  isSystem: boolean;
+  isSuperAdmin: boolean;
+  permissions: RolePermissions;
+  createdAt: string;
+}
+
+export interface UserRecord {
+  id: number;
+  username: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  authentikSub: string | null;
+  listenbrainzUsername: string;
+  hasListenbrainzToken: boolean;
+  status: 'active' | 'suspended';
+  createdAt: string;
+  lastSeenAt: string | null;
+  roles: RoleRecord[];
+  overrides: Partial<RolePermissions> | null;
+  effectivePermissions: RolePermissions;
+}
+
+export interface ServerSidebarVisibility {
+  music: boolean;
+  movies: boolean;
+  tvShows: boolean;
+  musicVideos: boolean;
+  audiobooks: boolean;
+  books: boolean;
+  photos: boolean;
+  store: boolean;
+  devices: boolean;
+  networkShares: boolean;
+  genreMap: boolean;
+}
+
+export interface RuntimeModeInfo {
+  appMode: AppProfile;
+  isModeLocked: boolean;
+  lockReason: 'docker' | 'cli' | null;
+  isDocker: boolean;
+  isHeadless: boolean;
+  isServerRole: boolean;
+  webUiEnabled: boolean;
+  autoOpenBrowserOnHeadless?: boolean;
+}
+
+export interface RemoteAuthInfo {
+  serverName: string;
+  version: string;
+  serverVersion?: string;
+  appMode: AppProfile;
+  needsSetup: boolean;
+  authGateEnabled: boolean;
+  authMode: AuthMode;
+  allowGuestRoadie: boolean;
+  authentikIssuerUrl?: string;
+  authentikClientId?: string;
+  authentikRedirectUri?: string;
+  trustedProxyHeader?: string;
+}
+
 export interface AppSettings {
-  backendMode?: 'standalone' | 'docker_server';
+  appMode: AppProfile;
+  clientSource: ClientSource;
   dockerServerUrl?: string;
+  remoteServerToken?: string;
 
   nfsSharePath: string;
   musicRootPath: string;
@@ -497,24 +632,60 @@ export interface AppSettings {
   cacheMaxSizeGb: number;
   autoEvictLru: boolean;
   autoCachePlayback: boolean;
-  hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'software';
+  enableClientLocalTranscoding: boolean;
+  serverTranscodeTempPath?: string;
+  serverTranscodeMaxGb?: number;
+  sonicWorkerCount?: number;
+  transcoderUpdateSchedule: TranscoderUpdateSchedule;
+  lastTranscoderUpdateCheckAt: number;
+  hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   tableColumnsJson: string;
+  playlistColumnsJson?: string;
+  egeniusPlaylistColumnsJson?: string;
+  lastUsedEgeniusProfileId?: number | null;
   showOfflineDevices?: boolean;
   lcdArtistClickBehavior?: 'jump' | 'filter';
   genreMapUseLastfm?: boolean;
   genreMapLastfmWeight?: number;
+  lanServerPort?: number;
+  apiPort?: number;
+  restrictUiToLan?: boolean;
+  transcoderEnabled?: boolean;
+  sonicEnabled?: boolean;
+  desktopServerWebUiEnabled?: boolean;
+  desktopServerAutoOpenWebUi?: boolean;
+  headlessAutoOpenBrowser?: boolean;
+  uiScale?: number;
+  serverSidebarVisibility: ServerSidebarVisibility;
+  backgroundWatchers: boolean;
 
-  authMode: 'standalone' | 'authentik';
+  authGateEnabled: boolean;
+  authMode: AuthMode;
+  allowGuestRoadie?: boolean;
+  allowWanGuestRoadie?: boolean;
+  openSubsonicEnabled?: boolean;
+  hasCompletedOnboarding?: boolean;
   authentikIssuerUrl: string;
   authentikClientId: string;
   authentikRedirectUri: string;
   homelabGatewayUrl: string;
+  trustedProxyHeader: string;
+  localPinHash?: string;
+  localPinPlaintext?: string;
+  hasLocalPin?: boolean;
 
   listenbrainzToken: string;
   listenbrainzUsername: string;
+  personalListenbrainzToken?: string;
+  personalListenbrainzUsername?: string;
   lastfmApiKey?: string;
   theAudioDbApiKey?: string;
+
+  autoStarOnLove?: number | null;
+  autoStarOnDislike?: number | null;
+  autoLoveOnStarMin?: number | null;
+  autoDislikeOnStarMax?: number | null;
 
   plexUrl?: string;
   plexToken?: string;
@@ -565,27 +736,26 @@ export interface SsoUserProfile {
 
 export interface AuthState {
   authenticated: boolean;
-  mode: 'standalone' | 'authentik';
+  mode: AuthMode;
   user: SsoUserProfile | null;
   accessToken: string | null;
   expiresAt: number | null;
+  remoteServerToken?: string | null;
 }
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
 export type LogSubsystem =
   | 'SYSTEM'
   | 'DB'
-  | 'INDEXER'
+  | 'LIBRARY'
+  | 'PLAYBACK'
   | 'CACHE'
   | 'TRANSCODE'
   | 'DEVICE_SYNC'
-  | 'SMART_PLAYLIST'
-  | 'LISTENBRAINZ'
-  | 'LRCLIB'
-  | 'ARR_STORE'
   | 'AUTH_OIDC'
-  | 'PLAYBACK'
-  | 'IPC';
+  | 'API'
+  | 'IPC'
+  | 'INTEGRATIONS';
 
 export interface LogEntry {
   id: number;
@@ -594,6 +764,7 @@ export interface LogEntry {
   sessionId?: string;
   level: LogLevel;
   subsystem: LogSubsystem;
+  component?: string;
   message: string;
   details?: unknown;
   durationMs?: number;
@@ -601,7 +772,7 @@ export interface LogEntry {
 
 export interface IndexProgress {
   running: boolean;
-  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'done' | 'error';
+  phase: 'artists' | 'albums' | 'songs' | 'video' | 'metadata' | 'popularity' | 'remote_sync' | 'idle' | 'done' | 'error';
   processed: number;
   total: number;
   currentFile: string;
@@ -610,4 +781,262 @@ export interface IndexProgress {
   audioAdded: number;
   videoAdded: number;
   metadataHydrated?: number;
+}
+
+export interface CallerMeResponse {
+  user: UserRecord | null;
+  username: string;
+  displayName: string;
+  roles: string[];
+  isGuest: boolean;
+  isSuperAdmin: boolean;
+  authSource: 'local-owner' | 'session' | 'authentik' | 'proxy-headers' | 'pin' | 'guest';
+  serverAuthMode?: AuthMode;
+  permissions: RolePermissions;
+  personalListenbrainzUsername?: string;
+  hasPersonalListenbrainzToken?: boolean;
+}
+
+export interface ScrobbleQueueStats {
+  pendingCount: number;
+  oldestPendingAt: number | null;
+  totalLogged: number;
+}
+
+export interface PendingUploadRow {
+  id: number;
+  media_type: string;
+  title: string;
+  destination_path: string;
+  file_count: number;
+  arr_triggered: number;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  requested_by_user_id: number | null;
+  requested_by_username: string;
+  staged_payload_json?: string;
+  reviewed_by_user_id?: number | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
+  uploaded_at?: string;
+  created_at?: string;
+}
+
+export interface PendingStoreRequestRow {
+  id: number;
+  media_type: string;
+  title: string;
+  subtitle: string;
+  foreign_id: string;
+  service: string;
+  status: string;
+  payload_json?: string;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  requested_by_user_id: number | null;
+  requested_by_username: string;
+  staged_payload_json?: string;
+  reviewed_by_user_id?: number | null;
+  reviewed_at?: string | null;
+  rejection_reason?: string | null;
+  requested_at?: string;
+  created_at?: string;
+}
+
+export interface PendingApprovalsPayload {
+  uploads: PendingUploadRow[];
+  storeRequests: PendingStoreRequestRow[];
+}
+
+export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
+  libMusic: 2,
+  libMovies: 2,
+  libTvShows: 2,
+  libMusicVideos: 2,
+  libBooks: 2,
+  libAudiobooks: 2,
+  libPhotos: 2,
+  featEgenius: 2,
+  featGenreMap: 2,
+  featDevicesSync: 1,
+  localCacheTier: 2,
+  localCacheLimitMb: 0,
+  mediaUpload: 2,
+  storeRequest: 2,
+  playlists: 2,
+  approveUploads: 1,
+  approveStore: 1,
+  rescanLibrary: 1,
+  rebuildDb: 1,
+  manageApiKeys: 1,
+  manageServerSettings: 1,
+  viewServerLogs: 1,
+  viewRemoteRbac: 1,
+  manageUac: 1,
+};
+
+export type EGeniusProfileTier = 'basic' | 'advanced' | 'formula' | 'script';
+export type EGeniusEngine = 'rtunes_hybrid' | 'bliss_acoustic' | 'listenbrainz_radio';
+export type BlissPathMode = 'seed_anchored' | 'chained_path';
+export type BlissDistanceMetric = 'cosine' | 'euclidean';
+export type ListenBrainzRadioMode = 'easy' | 'medium' | 'hard';
+
+export interface EGeniusBasicConfig {
+  sonicSimilarity: number;
+  genreCohesion: number;
+  sceneDiscovery: number;
+  popularityBias: number;
+  eraProximity: number;
+  personalTaste: number;
+}
+
+export interface EGeniusAdvancedConfig {
+  wSonic: number;
+  wGenre: number;
+  wScene: number;
+  wPopularity: number;
+  wEra: number;
+  wTaste: number;
+  wVariant: number;
+  alpha: number;
+  useCsls: boolean;
+  genreMode?: 'raw' | 'pmi' | 'asym_cosine';
+  popMode: 'linear' | 'log_ratio';
+  normalization: 'relative' | 'absolute';
+  minArtistGap: number;
+  maxPerAlbum: number;
+  excludeLive?: boolean;
+  excludeInstrumental?: boolean;
+}
+
+export interface EGeniusFormulaConfig {
+  filter?: string;
+  score: string;
+  minArtistGap?: number;
+  maxPerAlbum?: number;
+}
+
+export interface EGeniusScriptConfig {
+  code: string;
+  includeDisliked?: boolean;
+  minArtistGap?: number;
+  maxPerAlbum?: number;
+}
+
+export interface EGeniusProfileConfig {
+  tier: EGeniusProfileTier;
+  engine?: EGeniusEngine;
+  blissMode?: BlissPathMode;
+  blissMetric?: BlissDistanceMetric;
+  lbRadioMode?: ListenBrainzRadioMode;
+  limit?: number;
+  basic?: EGeniusBasicConfig;
+  advanced?: EGeniusAdvancedConfig;
+  formula?: EGeniusFormulaConfig;
+  script?: EGeniusScriptConfig;
+}
+
+export interface EGeniusProfileRecord {
+  id: number;
+  userId: number;
+  name: string;
+  description: string;
+  tier: EGeniusProfileTier;
+  config: EGeniusProfileConfig;
+  isDefault: boolean;
+  isBuiltIn?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScoreContributions {
+  sonic: number;
+  genre: number;
+  scene: number;
+  popularity: number;
+  era: number;
+  taste: number;
+}
+
+export interface ScoreBreakdown {
+  graphScore: number;
+  tagScore: number;
+  eraScore: number;
+  relDepthScore: number;
+  variantScore: number;
+  sonicScore: number;
+  tasteScore: number;
+  contributions: ScoreContributions;
+  compositeScore: number;
+  hopLevel: 0 | 1 | 2;
+  variantType: string;
+  reasons: string[];
+}
+
+export interface TrackExplanation {
+  seedTrack: TrackRow;
+  candidateTrack: TrackRow;
+  breakdown: ScoreBreakdown;
+}
+
+export interface SonicActiveTrack {
+  workerId: number;
+  trackId: number;
+  title: string;
+  artist: string;
+  album: string;
+  startedAt: number;
+}
+
+export interface SonicAnalysisStats {
+  binaryPath: string | null;
+  binaryAvailable: boolean;
+  running: boolean;
+  workerLimit: number;
+  maxWorkers: number;
+  totalCpus: number;
+  activeWorkers: number;
+  tracksPerMin?: number;
+  activeTracks?: SonicActiveTrack[];
+  totalTracks: number;
+  analyzedTracks: number;
+  pendingTracks: number;
+  failedTracks?: number;
+  cslsComputedTracks: number;
+}
+
+export interface SonicProgressEvent extends SonicAnalysisStats {
+  sessionAnalyzed: number;
+  sessionFailed: number;
+  pausedByLimit?: boolean;
+}
+
+export interface SonicAnalysisRunResult {
+  ok: boolean;
+  skipped?: boolean;
+  started?: boolean;
+  binaryAvailable: boolean;
+  analyzed: number;
+  failed: number;
+  remaining: number;
+  cslsUpdated: number;
+}
+
+export interface EGeniusPreviewResult {
+  ok: boolean;
+  seedTrack?: TrackRow;
+  engine?: EGeniusEngine;
+  tracks: TrackRow[];
+  scored: { track: TrackRow; breakdown: ScoreBreakdown }[];
+  validationError?: string;
+  elapsedMs: number;
+}
+
+export interface UserApiKeyRecord {
+  id: string;
+  userId: number;
+  label: string;
+  keyPrefix: string;
+  scopes: string[];
+  createdAt: number;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
 }

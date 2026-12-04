@@ -188,6 +188,7 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavSelection>({ kind: 'music' });
   const [viewMode, setViewMode] = useState<'coverflow' | 'list' | 'grid'>('coverflow');
   const [searchQuery, setSearchQuery] = useState('');
+  const [libraryAvailabilityFilter, setLibraryAvailabilityFilter] = useState<'all' | 'cached'>('all');
   const searchQueryRef = useRef('');
   searchQueryRef.current = searchQuery;
   const [tracks, setTracks] = useState<TrackRow[]>([]);
@@ -1415,10 +1416,13 @@ export const App: React.FC = () => {
   }, [videos]);
 
   const filteredTracks = useMemo(() => {
-    let list = baseTrackList;
+    let list =
+      libraryAvailabilityFilter === 'cached'
+        ? baseTrackList.filter((t) => Boolean(t.local_cache_path && t.local_cache_path.trim()))
+        : baseTrackList;
     if (viewMode === 'list') {
       if (selectedGenre !== 'All' || selectedArtist !== 'All' || selectedAlbum !== 'All') {
-        list = baseTrackList.filter(
+        list = list.filter(
           (t) =>
             (selectedGenre === 'All' || t.genre === selectedGenre) &&
             (selectedArtist === 'All' || t.artist === selectedArtist) &&
@@ -2091,7 +2095,22 @@ export const App: React.FC = () => {
               return (
                 <>
                   {/* LIBRARY */}
-                  <div className="source-section-header">LIBRARY</div>
+                  <div
+                    className="source-section-header"
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
+                  >
+                    <span>LIBRARY</span>
+                    <select
+                      className="aqua-input"
+                      aria-label="Library Availability Filter"
+                      style={{ fontSize: 10, padding: '1px 4px', height: 18 }}
+                      value={libraryAvailabilityFilter}
+                      onChange={(e) => setLibraryAvailabilityFilter(e.target.value as 'all' | 'cached')}
+                    >
+                      <option value="all">All Media</option>
+                      <option value="cached">Local Cache Only</option>
+                    </select>
+                  </div>
                   {showMusic && (
                     <div
                       className={`source-item ${nav.kind === 'music' ? 'selected' : ''}`}
@@ -2101,7 +2120,11 @@ export const App: React.FC = () => {
                         <Music size={14} color={nav.kind === 'music' ? '#fff' : '#2563eb'} />
                         <span className="source-item-label">Music</span>
                       </div>
-                      <span className="source-badge">{tracks.length}</span>
+                      <span className="source-badge">
+                        {libraryAvailabilityFilter === 'cached'
+                          ? tracks.filter((t) => Boolean(t.local_cache_path && t.local_cache_path.trim())).length
+                          : tracks.length}
+                      </span>
                     </div>
                   )}
 
@@ -2114,7 +2137,11 @@ export const App: React.FC = () => {
                         <Film size={14} color={nav.kind === 'movies' ? '#fff' : '#7c3aed'} />
                         <span className="source-item-label">Movies</span>
                       </div>
-                      <span className="source-badge">{movieCount}</span>
+                      <span className="source-badge">
+                        {libraryAvailabilityFilter === 'cached'
+                          ? videos.filter((v) => Boolean(v.is_transcoded)).length
+                          : movieCount}
+                      </span>
                     </div>
                   )}
 

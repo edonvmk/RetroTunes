@@ -21,6 +21,47 @@ import {
 } from '../sonicAnalyzer';
 import { invalidateUserTasteProfile } from '../egenius/tasteProfile';
 
+const recentScrobbleWindow = new Map<string, number>();
+const SCROBBLE_DEDUPE_WINDOW_MS = 120_000;
+
+function wasRecentlyScrobbled(userId: number | null, trackId: number): boolean {
+  const key = `${userId ?? 0}:${trackId}`;
+  const last = recentScrobbleWindow.get(key);
+  return Boolean(last && Date.now() - last < SCROBBLE_DEDUPE_WINDOW_MS);
+}
+
+function recordCompletedScrobble(
+  db: ReturnType<typeof getCoreDb>,
+  caller: CallerContext,
+  row: TrackRow,
+  playedMs: number
+): number {
+  const userId = caller.userId;
+  const sqliteUtc = new Date(playedMs).toISOString().replace('T', ' ').slice(0, 19);
+  let updatedRows = 0;
+
+  if (userId !== null && row.track_uid) {
+    const resUts = db
+      .prepare(
+        `INSERT INTO user_track_state (user_id, track_uid, play_count, last_played_at)
+         VALUES (?, ?, 1, ?)
+         ON CONFLICT(user_id, track_uid) DO UPDATE SET
+           play_count = user_track_state.play_count + 1,
+           last_played_at = excluded.last_played_at`
+      )
+      .run(userId, row.track_uid, sqliteUtc);
+    updatedRows += resUts.changes;
+  }
+  const resTrack = db
+    .prepare('UPDATE tracks SET play_count = play_count + 1, last_played = ? WHERE id = ?')
+    .run(sqliteUtc, row.id);
+  updatedRows += resTrack.changes;
+
+  recentScrobbleWindow.set(`${userId ?? 0}:${row.id}`, Date.now());
+  void recordUserPlay(caller, row);
+  return updatedRows;
+}
+
 const SUBSONIC_VERSION = '1.16.1';
 const SERVER_TYPE = 'RetroTunes';
 const SERVER_VERSION = '0.3.0';
@@ -1028,26 +1069,10 @@ export async function handleOpenSubsonicRequest(
             ? rawTimeNum
             : rawTimeNum * 1000
           : Date.now();
-      const sqliteUtc = new Date(playedMs).toISOString().replace('T', ' ').slice(0, 19);
 
-      if (userId !== null && row.track_uid) {
-        const resUts = db
-          .prepare(
-            `INSERT INTO user_track_state (user_id, track_uid, play_count, last_played_at)
-             VALUES (?, ?, 1, ?)
-             ON CONFLICT(user_id, track_uid) DO UPDATE SET
-               play_count = user_track_state.play_count + 1,
-               last_played_at = excluded.last_played_at`
-          )
-          .run(userId, row.track_uid, sqliteUtc);
-        updatedRows += resUts.changes;
+      if (!wasRecentlyScrobbled(userId, tid)) {
+        updatedRows += recordCompletedScrobble(db, caller, row, playedMs);
       }
-      const resTrack = db
-        .prepare('UPDATE tracks SET play_count = play_count + 1, last_played = ? WHERE id = ?')
-        .run(sqliteUtc, tid);
-      updatedRows += resTrack.changes;
-
-      void recordUserPlay(caller, row);
     }
 
     logger.info('OPENSUBSONIC', `scrobble processed (submission=${isSubmission})`, {
@@ -1056,6 +1081,106 @@ export async function handleOpenSubsonicRequest(
       submission: isSubmission,
       updatedRows,
     });
+    sendSubsonicResponse(res, format, {});
+    return true;
+  }
+
+  // OpenSubsonic Bookmarks + Symfonium Completed-Play Scrobble Inference
+  if (endpoint === 'createBookmark') {
+    const tid = parseNumericTrackId(params.get('id') || '');
+    if (!tid) {
+      sendSubsonicError(res, format, 10, 'Missing song id.');
+      return true;
+    }
+    const positionMs = Math.max(0, Math.round(Number(params.get('position')) || 0));
+    const comment = (params.get('comment') || '').slice(0, 500);
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO user_bookmarks (user_id, track_id, position_ms, comment, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, track_id) DO UPDATE SET
+         position_ms = excluded.position_ms,
+         comment = excluded.comment,
+         updated_at = excluded.updated_at`
+    ).run(userId ?? 0, tid, positionMs, comment, now, now);
+    sendSubsonicResponse(res, format, {});
+    return true;
+  }
+
+  if (endpoint === 'getBookmarks') {
+    const rows = db
+      .prepare(
+        `SELECT b.position_ms, b.comment, b.created_at, b.updated_at, t.*,
+         COALESCE(uts.loved, 0) as user_loved,
+         COALESCE(uts.rating, 0) as user_rating,
+         COALESCE(uts.play_count, 0) as user_play_count
+         FROM user_bookmarks b
+         INNER JOIN tracks t ON t.id = b.track_id
+         LEFT JOIN user_track_state uts ON uts.track_uid = t.track_uid AND uts.user_id = ?
+         WHERE b.user_id = ?
+         ORDER BY b.updated_at DESC`
+      )
+      .all(userId ?? 0, userId ?? 0) as Array<
+      TrackRow & {
+        position_ms: number;
+        comment: string | null;
+        created_at: number;
+        updated_at: number;
+        user_loved?: number;
+        user_rating?: number;
+        user_play_count?: number;
+      }
+    >;
+    sendSubsonicResponse(res, format, {
+      bookmarks: {
+        bookmark: rows.map((r) => ({
+          position: r.position_ms,
+          username: caller.username,
+          comment: r.comment || '',
+          created: new Date(r.created_at).toISOString(),
+          changed: new Date(r.updated_at).toISOString(),
+          entry: mapTrackToSubsonicSong(r),
+        })),
+      },
+    });
+    return true;
+  }
+
+  if (endpoint === 'deleteBookmark') {
+    const tid = parseNumericTrackId(params.get('id') || '');
+    if (!tid) {
+      sendSubsonicError(res, format, 10, 'Missing song id.');
+      return true;
+    }
+    const existing = db
+      .prepare('SELECT position_ms FROM user_bookmarks WHERE user_id = ? AND track_id = ?')
+      .get(userId ?? 0, tid) as { position_ms: number } | undefined;
+    db.prepare('DELETE FROM user_bookmarks WHERE user_id = ? AND track_id = ?').run(userId ?? 0, tid);
+
+    const track = db
+      .prepare('SELECT * FROM tracks WHERE id = ?')
+      .get(tid) as TrackRow | undefined;
+    const durationMs = Math.max(0, Math.round(Number(track?.duration || 0) * 1000));
+    const positionMs = existing?.position_ms ?? 0;
+
+    let inferredScrobble = false;
+    if (
+      existing &&
+      track &&
+      (positionMs >= Math.min(30_000, durationMs * 0.5) || positionMs >= durationMs * 0.5) &&
+      !wasRecentlyScrobbled(userId, tid)
+    ) {
+      recordCompletedScrobble(db, caller, track, Date.now());
+      inferredScrobble = true;
+    }
+
+    logger.info(
+      'API',
+      'deleteBookmark processed',
+      { userId, trackId: tid, positionMs, durationMs, inferredScrobble },
+      undefined,
+      'opensubsonic'
+    );
     sendSubsonicResponse(res, format, {});
     return true;
   }

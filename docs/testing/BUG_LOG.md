@@ -14,6 +14,7 @@
 ---
 
 ## [FIXED] Archive
+- **[FIXED - Pass 9B]** *Background metadata hydration not starting on boot/watcher reconcile & Store/Lidarr false "In Library" for 0-file entries* (`electron/indexer.ts`, `electron/storeArr.ts`): Triggered `startBackgroundMetadataTrickle()` from `reconcileBackgroundWatchers()` with `LIBRARY [hydration]` logging, and required `trackFileCount > 0` (Lidarr), `hasFile` (Radarr), or `episodeFileCount > 0` (Sonarr) before marking `alreadyInLibrary: true`.
 - **[FIXED - Pass 9A]** *Symfonium cached/provider streams using `createBookmark`/`deleteBookmark` instead of `scrobble.view`* (`electron/db.ts`, `electron/api/openSubsonicRouter.ts`): Added `user_bookmarks` persistence and inferred completed-play scrobbling on `deleteBookmark` (with 120s dedupe window).
 - **[FIXED - Pass 8B]** *Symfonium `/rest/scrobble` not updating `last_played` / Smart Playlist "Last Played" rules* (`electron/api/openSubsonicRouter.ts`, `electron/smartPlaylists.ts`): Added multi-`id`/`time` parsing, Unix ms/sec normalization, `tracks.last_played` + `user_track_state.last_played_at` updates, and per-user `user_track_state.last_played_at` resolution in `smartPlaylists.ts`.
 -**[LOW] [Search]** When searching, after a period of time or scrolling and DB reloads Filter is cleared but search box stays populated. (Expected: Filter should stay applied until box is cleared or more has been typed) `[FIXED - 73994a9]`

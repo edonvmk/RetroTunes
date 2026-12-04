@@ -892,7 +892,11 @@ export async function searchStoreCatalog(
                   posterUrl: cover?.remoteUrl || cover?.url || null,
                   foreignId: String(it.foreignAlbumId || ''),
                   artistMbid: artistObj?.foreignArtistId,
-                  alreadyInLibrary: Boolean(it.id && Number(it.id) > 0) || checkIfAlbumInLocalDb(artistName, title),
+                  monitored: Boolean(it.monitored),
+                  trackFileCount: Number((it.statistics as { trackFileCount?: number } | undefined)?.trackFileCount || 0),
+                  alreadyInLibrary:
+                    Number((it.statistics as { trackFileCount?: number } | undefined)?.trackFileCount || 0) > 0 ||
+                    checkIfAlbumInLocalDb(artistName, title),
                   rawPayload: it,
                 };
               });
@@ -966,7 +970,8 @@ export async function searchStoreCatalog(
                   overview: String(it.overview || ''),
                   posterUrl: poster?.remoteUrl || (typeof it.remotePoster === 'string' ? it.remotePoster : null),
                   foreignId: String(it.tmdbId || ''),
-                  alreadyInLibrary: Boolean(it.id && Number(it.id) > 0),
+                  monitored: Boolean(it.monitored),
+                  alreadyInLibrary: Boolean(it.hasFile) || Number((it.movieFile as { id?: number } | undefined)?.id || 0) > 0,
                   rawPayload: it,
                 };
               });
@@ -1008,7 +1013,8 @@ export async function searchStoreCatalog(
                   overview: String(it.overview || ''),
                   posterUrl: poster?.remoteUrl || (typeof it.remotePoster === 'string' ? it.remotePoster : null),
                   foreignId: String(it.tvdbId || ''),
-                  alreadyInLibrary: Boolean(it.id && Number(it.id) > 0),
+                  monitored: Boolean(it.monitored),
+                  alreadyInLibrary: Number((it.statistics as { episodeFileCount?: number } | undefined)?.episodeFileCount || 0) > 0,
                   rawPayload: it,
                 };
               });

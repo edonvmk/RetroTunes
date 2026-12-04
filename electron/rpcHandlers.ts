@@ -177,6 +177,11 @@ import { logger, LogLevel, LogSubsystem } from './logger';
 import { platformDriver } from './platform';
 import { reexportSyncedPlaylistM3u8 } from './deviceSync';
 import { remoteServerProvider } from './providers/remoteServer';
+import {
+  getMetadataProviders,
+  saveMetadataProviders,
+  MetadataProviderConfig,
+} from './metadataProviders';
 
 export type RpcHandlerFn = (...args: any[]) => Promise<any> | any;
 export type RpcRegisterFn = (channel: string, fn: RpcHandlerFn) => void;
@@ -2007,6 +2012,18 @@ export function registerCoreRpcHandlers(
     }
     return revokeAllUserSessionsAndKeys(Number(userId));
   });
+
+  registerChannel('metadata:getProviders', () => getMetadataProviders());
+  registerChannel(
+    'metadata:saveProviders',
+    (providers: Array<Partial<MetadataProviderConfig> & { id: string }>) => {
+      const caller = getCallerContext();
+      if (!caller.isSuperAdmin && caller.permissions.manageServerSettings < 1) {
+        throw new ForbiddenError('Permission denied: requires manageServerSettings permission.');
+      }
+      return saveMetadataProviders(Array.isArray(providers) ? providers : []);
+    }
+  );
 
   registerChannel('apikeys:listMine', () => {
     const caller = getCallerContext();

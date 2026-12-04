@@ -82,6 +82,7 @@ import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { UploadMediaWizardModal } from './components/UploadMediaWizardModal';
 import { AiPlaylistModal } from './components/AiPlaylistModal';
 import { EGeniusStudioModal } from './components/EGeniusStudioModal';
+import { AquaSelect } from './components/AquaPrimitives';
 import {
   ClientOnboardingModal,
   ServerSetupModal,
@@ -2100,16 +2101,15 @@ export const App: React.FC = () => {
                     style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
                   >
                     <span>LIBRARY</span>
-                    <select
-                      className="aqua-input"
+                    <AquaSelect
+                      compact
                       aria-label="Library Availability Filter"
-                      style={{ fontSize: 10, padding: '1px 4px', height: 18 }}
                       value={libraryAvailabilityFilter}
                       onChange={(e) => setLibraryAvailabilityFilter(e.target.value as 'all' | 'cached')}
                     >
                       <option value="all">All Media</option>
                       <option value="cached">Local Cache Only</option>
-                    </select>
+                    </AquaSelect>
                   </div>
                   {showMusic && (
                     <div

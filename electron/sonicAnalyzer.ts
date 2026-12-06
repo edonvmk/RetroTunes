@@ -149,11 +149,12 @@ export function normalizeVector(v: number[]): number[] {
 
 export function resolveSonicBinaryPath(): string | null {
   const exeSuffix = process.platform === 'win32' ? '.exe' : '';
+  const appRoot = getAppPath().replace('app.asar', 'app.asar.unpacked');
   const candidates = [
     process.env.RTUNES_SONIC_BIN?.trim() || '',
     '/usr/local/bin/rtunes-sonic',
-    path.join(getAppPath(), '.toolchain', 'bin', `rtunes-sonic${exeSuffix}`),
-    path.join(getAppPath(), 'native', 'bliss-analyzer', 'target', 'release', `rtunes-sonic${exeSuffix}`),
+    path.join(appRoot, '.toolchain', 'bin', `rtunes-sonic${exeSuffix}`),
+    path.join(appRoot, 'native', 'bliss-analyzer', 'target', 'release', `rtunes-sonic${exeSuffix}`),
     path.join(process.cwd(), '.toolchain', 'bin', `rtunes-sonic${exeSuffix}`),
     path.join(process.cwd(), 'native', 'bliss-analyzer', 'target', 'release', `rtunes-sonic${exeSuffix}`),
   ].filter(Boolean);

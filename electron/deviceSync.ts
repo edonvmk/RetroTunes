@@ -211,7 +211,9 @@ let mtpPollerTimer: NodeJS.Timeout | null = null;
 
 export function getRtunesMtpBinaryPath(): string {
   const binName = platformDriver.getMtpBinaryName();
+  const unpackedDir = __dirname.replace('app.asar', 'app.asar.unpacked');
   const candidates = [
+    path.join(unpackedDir, '..', '.toolchain', 'bin', binName),
     path.join(process.cwd(), '.toolchain', 'bin', binName),
     path.join(__dirname, '..', '..', '.toolchain', 'bin', binName),
   ];

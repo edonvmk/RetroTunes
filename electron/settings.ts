@@ -14,7 +14,7 @@ let bundledFfmpegPath = '';
 let bundledFfprobePath = '';
 try {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  bundledFfmpegPath = require('ffmpeg-static') || '';
+  bundledFfmpegPath = (require('ffmpeg-static') || '').replace('app.asar', 'app.asar.unpacked');
 } catch {
   bundledFfmpegPath = '';
 }

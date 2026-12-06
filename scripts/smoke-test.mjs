@@ -1044,7 +1044,18 @@ async function main() {
   const sonicDisabledRun = await rpc(serverUrl, 'indexer:analyzeSonic', [{ continuous: true, workerCount: 1 }], labelToken);
   assert.strictEqual(sonicDisabledRun.data?.skipped, true, 'indexer:analyzeSonic must skip when sonicEnabled=false');
   await rpc(serverUrl, 'settings:save', [{ transcoderEnabled: true, sonicEnabled: true }], labelToken);
-  logPass('12. Pass 6D/8A manageServerSettings RBAC 403s, scratch decoupling, & transcoder/sonic toggles');
+
+  // Pass 9B: metadata:getProviders & metadata:saveProviders RBAC
+  const provList = await rpc(serverUrl, 'metadata:getProviders', [], labelToken);
+  assert.strictEqual(provList.ok, true, 'metadata:getProviders failed');
+  assert.ok((provList.data || []).length >= 6, 'Expected default metadata providers');
+  const provBandSave = await rpc(serverUrl, 'metadata:saveProviders', [[{ id: 'lastfm', enabled: false }]], bandToken);
+  assert.strictEqual(provBandSave.status, 403, 'Band must get 403 on metadata:saveProviders');
+  const provLabelSave = await rpc(serverUrl, 'metadata:saveProviders', [[{ id: 'lastfm', enabled: false }]], labelToken);
+  assert.strictEqual(provLabelSave.ok, true, 'Label saving metadata:saveProviders failed');
+  await rpc(serverUrl, 'metadata:saveProviders', [[{ id: 'lastfm', enabled: true }]], labelToken);
+
+  logPass('12. Pass 6D/8A/9B manageServerSettings RBAC 403s, scratch decoupling, & transcoder/sonic/metadata toggles');
 
   // 13. Pass 7A Scoped App API Keys & OpenSubsonic /rest/* Adapter
   const mintedKeyRes = await rpc(

@@ -1233,9 +1233,15 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
   if (backgroundHydrationRunning || currentProgress.running) return;
   const initialSettings = getSettings();
   if (!isServerProfile(initialSettings.appMode) && initialSettings.clientSource === 'remote') {
+    logger.info('LIBRARY', 'Background metadata hydration skipped (remote client mode).', { reason: 'client-remote' }, undefined, 'hydration');
+    return;
+  }
+  if (initialSettings.metadataHydrationMode === 'on_demand') {
+    logger.info('LIBRARY', 'Background metadata hydration paused (on_demand mode).', { reason: 'on_demand' }, undefined, 'hydration');
     return;
   }
   backgroundHydrationRunning = true;
+  logger.info('LIBRARY', 'Background metadata hydration worker started.', { mode: initialSettings.metadataHydrationMode }, undefined, 'hydration');
 
   const db = getDb();
   let hydratedCount = 0;
@@ -1245,6 +1251,7 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
     while (backgroundHydrationRunning && !cancelRequested) {
       const settings = getSettings();
       if (settings.metadataHydrationMode === 'on_demand') {
+        logger.info('LIBRARY', 'Background metadata hydration paused (switched to on_demand).', { hydratedCount }, undefined, 'hydration');
         break;
       }
       if (!isServerProfile(settings.appMode) && settings.clientSource === 'remote') {
@@ -1269,6 +1276,7 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
               .all() as { id: number; artist: string; album: string }[]);
 
       if (targetBatch.length === 0) {
+        logger.info('LIBRARY', 'Background metadata hydration complete (0 unhydrated tracks remaining).', { hydratedCount }, undefined, 'hydration');
         break;
       }
 
@@ -2793,10 +2801,16 @@ export function reconcileBackgroundWatchers(appMode?: AppProfile): { active: boo
   }, 60 * 60 * 1000);
   if (watcherInterval.unref) watcherInterval.unref();
 
-  logger.info('INDEXER', `Reconciled background server watchers (${activeFsWatchers.length} roots active).`, {
+  logger.info('LIBRARY', `Reconciled background server watchers (${activeFsWatchers.length} roots active).`, {
     appMode: effectiveMode,
     roots: uniqueDirs,
-  });
+  }, undefined, 'watcher');
+
+  if (settings.metadataHydrationMode === 'hybrid' && !cancelRequested) {
+    setTimeout(() => {
+      void startBackgroundMetadataTrickle().catch(() => {});
+    }, 2000).unref();
+  }
 
   return { active: true, watchedRoots: activeFsWatchers.length };
 }

@@ -188,6 +188,8 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavSelection>({ kind: 'music' });
   const [viewMode, setViewMode] = useState<'coverflow' | 'list' | 'grid'>('coverflow');
   const [searchQuery, setSearchQuery] = useState('');
+  const [libraryAvailabilityFilter, setLibraryAvailabilityFilter] = useState<'all' | 'cached'>('all');
+  const [expandedLocalCache, setExpandedLocalCache] = useState<boolean>(false);
   const searchQueryRef = useRef('');
   searchQueryRef.current = searchQuery;
   const [tracks, setTracks] = useState<TrackRow[]>([]);
@@ -1392,6 +1394,7 @@ export const App: React.FC = () => {
     >();
     for (const v of videos) {
       if (v.type !== 'tv') continue;
+      if (libraryAvailabilityFilter === 'cached' && !v.is_transcoded) continue;
       const cleanShow = (v.show_name || 'Unknown Show').replace(/^Star Wars\s*-\s*/i, '').trim();
       let entry = map.get(cleanShow);
       if (!entry) {
@@ -1415,10 +1418,13 @@ export const App: React.FC = () => {
   }, [videos]);
 
   const filteredTracks = useMemo(() => {
-    let list = baseTrackList;
+    let list =
+      libraryAvailabilityFilter === 'cached'
+        ? baseTrackList.filter((t) => Boolean(t.local_cache_path && t.local_cache_path.trim()))
+        : baseTrackList;
     if (viewMode === 'list') {
       if (selectedGenre !== 'All' || selectedArtist !== 'All' || selectedAlbum !== 'All') {
-        list = baseTrackList.filter(
+        list = list.filter(
           (t) =>
             (selectedGenre === 'All' || t.genre === selectedGenre) &&
             (selectedArtist === 'All' || t.artist === selectedArtist) &&
@@ -2094,11 +2100,14 @@ export const App: React.FC = () => {
                   <div className="source-section-header">LIBRARY</div>
                   {showMusic && (
                     <div
-                      className={`source-item ${nav.kind === 'music' ? 'selected' : ''}`}
-                      onClick={() => setNav({ kind: 'music' })}
+                      className={`source-item ${nav.kind === 'music' && libraryAvailabilityFilter === 'all' ? 'selected' : ''}`}
+                      onClick={() => {
+                        setLibraryAvailabilityFilter('all');
+                        setNav({ kind: 'music' });
+                      }}
                     >
                       <div className="source-item-left">
-                        <Music size={14} color={nav.kind === 'music' ? '#fff' : '#2563eb'} />
+                        <Music size={14} color={nav.kind === 'music' && libraryAvailabilityFilter === 'all' ? '#fff' : '#2563eb'} />
                         <span className="source-item-label">Music</span>
                       </div>
                       <span className="source-badge">{tracks.length}</span>
@@ -2107,11 +2116,14 @@ export const App: React.FC = () => {
 
                   {showMovies && (
                     <div
-                      className={`source-item ${nav.kind === 'movies' ? 'selected' : ''}`}
-                      onClick={() => setNav({ kind: 'movies' })}
+                      className={`source-item ${nav.kind === 'movies' && libraryAvailabilityFilter === 'all' ? 'selected' : ''}`}
+                      onClick={() => {
+                        setLibraryAvailabilityFilter('all');
+                        setNav({ kind: 'movies' });
+                      }}
                     >
                       <div className="source-item-left">
-                        <Film size={14} color={nav.kind === 'movies' ? '#fff' : '#7c3aed'} />
+                        <Film size={14} color={nav.kind === 'movies' && libraryAvailabilityFilter === 'all' ? '#fff' : '#7c3aed'} />
                         <span className="source-item-label">Movies</span>
                       </div>
                       <span className="source-badge">{movieCount}</span>
@@ -2184,18 +2196,104 @@ export const App: React.FC = () => {
                   )}
 
                   {showLocalCache && (
-                    <div
-                      className={`source-item ${nav.kind === 'cache' ? 'selected' : ''}`}
-                      onClick={() => setNav({ kind: 'cache' })}
-                    >
-                      <div className="source-item-left">
-                        <HardDrive size={14} color={nav.kind === 'cache' ? '#fff' : '#d97706'} />
-                        <span className="source-item-label">Local Cache</span>
+                    <>
+                      <div
+                        className={`source-item ${nav.kind === 'cache' ? 'selected' : ''}`}
+                        onClick={() => setNav({ kind: 'cache' })}
+                      >
+                        <div className="source-item-left">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedLocalCache((prev) => !prev);
+                            }}
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              padding: '0 2px',
+                              marginRight: 2,
+                              cursor: 'pointer',
+                              color: 'inherit',
+                              fontSize: 10,
+                              lineHeight: 1,
+                            }}
+                            title={expandedLocalCache ? 'Collapse Local Cache' : 'Expand Local Cache'}
+                          >
+                            {expandedLocalCache ? '▼' : '▶'}
+                          </button>
+                          <HardDrive size={14} color={nav.kind === 'cache' ? '#fff' : '#d97706'} />
+                          <span className="source-item-label">Local Cache</span>
+                        </div>
+                        <span className="source-badge">
+                          {cacheStats ? `${cacheStats.audioCount + cacheStats.videoCount}` : 0}
+                        </span>
                       </div>
-                      <span className="source-badge">
-                        {cacheStats ? `${cacheStats.audioCount + cacheStats.videoCount}` : 0}
-                      </span>
-                    </div>
+                      {expandedLocalCache && (
+                        <div style={{ paddingLeft: 16 }}>
+                          {[
+                            {
+                              kind: 'music' as const,
+                              label: 'Music',
+                              count: tracks.filter((t) => Boolean(t.local_cache_path && t.local_cache_path.trim())).length,
+                              show: showMusic,
+                            },
+                            {
+                              kind: 'movies' as const,
+                              label: 'Movies',
+                              count: videos.filter((v) => v.type === 'movie' && Boolean(v.is_transcoded)).length,
+                              show: showMovies,
+                            },
+                            {
+                              kind: 'tv' as const,
+                              label: 'TV Shows',
+                              count: videos.filter((v) => v.type === 'tv' && Boolean(v.is_transcoded)).length,
+                              show: showTvShows,
+                            },
+                            {
+                              kind: 'music_videos' as const,
+                              label: 'Music Videos',
+                              count: videos.filter((v) => v.type === 'music_video' && Boolean(v.is_transcoded)).length,
+                              show: showMusicVideos,
+                            },
+                            {
+                              kind: 'audiobooks' as const,
+                              label: 'Audiobooks',
+                              count: 0,
+                              show: showAudiobooks,
+                            },
+                            {
+                              kind: 'books' as const,
+                              label: 'Books',
+                              count: 0,
+                              show: showBooks,
+                            },
+                            {
+                              kind: 'photos' as const,
+                              label: 'Photos',
+                              count: 0,
+                              show: showPhotos,
+                            },
+                          ]
+                            .filter((sub) => sub.show)
+                            .map((sub) => (
+                              <div
+                                key={sub.kind}
+                                className={`source-item ${nav.kind === sub.kind && libraryAvailabilityFilter === 'cached' ? 'selected' : ''}`}
+                                onClick={() => {
+                                  setLibraryAvailabilityFilter('cached');
+                                  setNav({ kind: sub.kind });
+                                }}
+                              >
+                                <div className="source-item-left">
+                                  <span className="source-item-label" style={{ fontSize: 11.5 }}>{sub.label}</span>
+                                </div>
+                                <span className="source-badge">{sub.count}</span>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {/* STORE */}

@@ -513,6 +513,25 @@ async function main() {
     'API [opensubsonic] logs must be emitted and redact rawApiKey'
   );
 
+  // Pass 9A: OpenSubsonic Bookmarks & Symfonium Completed-Play Scrobble Inference + Dedupe
+  const secondTrack = scannedTracks[1];
+  assert.strictEqual((await osGet('createBookmark.view', `&id=${secondTrack.id}&position=120000&comment=symfonium`)).sub?.status, 'ok');
+  const bmList = await osGet('getBookmarks.view');
+  assert.strictEqual(bmList.sub?.status, 'ok');
+  assert.ok((bmList.sub?.bookmarks?.bookmark || []).some((b) => String(b.entry?.id) === String(secondTrack.id)), 'Expected bookmark in getBookmarks.view');
+  assert.strictEqual((await osGet('deleteBookmark.view', `&id=${secondTrack.id}`)).sub?.status, 'ok');
+
+  // Verify inferred scrobble incremented play_count and appears in recentPlId Smart Playlist
+  await rpc(serverUrl, 'playlists:regenerate', [recentPlId], bandToken);
+  const recentAfterBm = await rpc(serverUrl, 'playlists:getTracks', [recentPlId], bandToken);
+  assert.ok((recentAfterBm.data || []).some((t) => t.id === secondTrack.id), 'Inferred scrobble from deleteBookmark must appear in recent-plays Smart Playlist');
+
+  // Duplicate scrobble within 120s dedupe window must NOT double-count
+  const songBeforeDup = (await osGet('getSong', `&id=${secondTrack.id}`)).sub?.song;
+  assert.strictEqual((await osGet('scrobble.view', `&id=${secondTrack.id}&submission=true`)).sub?.status, 'ok');
+  const songAfterDup = (await osGet('getSong', `&id=${secondTrack.id}`)).sub?.song;
+  assert.strictEqual(songAfterDup?.playCount, songBeforeDup?.playCount, 'Duplicate scrobble within dedupe window must not double-count');
+
   const osStream = await fetch(`${serverUrl}/rest/stream?id=${firstTrack.id}&apiKey=${encodeURIComponent(rawApiKey)}`, {
     headers: { Range: 'bytes=0-31' },
   });

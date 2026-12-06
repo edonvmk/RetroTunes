@@ -659,6 +659,16 @@ export function initDatabase(customPath?: string): Database.Database {
       last_played_at TEXT,
       PRIMARY KEY (user_id, track_uid)
     );
+
+    CREATE TABLE IF NOT EXISTS user_bookmarks (
+      user_id INTEGER NOT NULL,
+      track_id INTEGER NOT NULL,
+      position_ms INTEGER NOT NULL DEFAULT 0,
+      comment TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, track_id)
+    );
   `);
 
   // Safe migration for existing core.sqlite databases

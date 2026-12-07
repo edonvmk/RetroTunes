@@ -13,7 +13,7 @@
 ---
 
 ## 2. Boot Order & Code Minimalism Contracts
-- **Strict 4-Phase Boot Order:** Preserve `UI/UX First -> Server Connection -> Database -> Everything Else` per [`BOOT_ORDER_MAP.md`](../../BOOT_ORDER_MAP.md). Update `BOOT_ORDER_MAP.md` whenever changing startup flow, background watchers, or renderer mount loading.
+- **Strict 4-Phase Boot Order:** Preserve `UI/UX First -> Server Connection -> Database -> Everything Else` per [`docs/architecture/BOOT_ORDER_MAP.md`](../architecture/BOOT_ORDER_MAP.md). Update `docs/architecture/BOOT_ORDER_MAP.md` whenever changing startup flow, background watchers, or renderer mount loading.
 - **Structured Logging (`electron/logger.ts`):** All background workers must emit structured logs (`SYSTEM`, `DB`, `INDEXER`, `IMPORT`, `TRANSCODE`, `CACHE`, `DEVICE_SYNC`, `SMART_PLAYLIST`, `LISTENBRAINZ`, `LRCLIB`, `ARR_STORE`, `AUTH_OIDC`, `PLAYBACK`, `IPC`) compatible with `DiagnosticsModal.tsx` (`> Logs`) and JSON export.
 - **Code Minimalism:** Avoid speculative abstractions/classes for single implementations, prefer early returns (shallow nesting <= 2), trust internal TypeScript contracts (validate only at external I/O boundaries), and never duplicate logic across backend modules or UI cards.
 

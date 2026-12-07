@@ -1,8 +1,8 @@
 # RetroTunes (rTunes) — AI Development Rules & Context Router
 
-> **Module Map Rule:** Before creating any new file, helper, or IPC channel, consult [`MODULE_MAP.md`](MODULE_MAP.md). Whenever you add, delete, or wire new connections between modules, **update [`MODULE_MAP.md`](MODULE_MAP.md)** in the same change.
+> **Module Map Rule:** Before creating any new file, helper, or IPC channel, consult [`docs/architecture/MODULE_MAP.md`](docs/architecture/MODULE_MAP.md). Whenever you add, delete, or wire new connections between modules, **update [`docs/architecture/MODULE_MAP.md`](docs/architecture/MODULE_MAP.md)** in the same change.
 >
-> **Boot Order Rule:** Startup must preserve the 4-phase order (`UI/UX First -> Server Connection -> Database -> Everything Else`). Update [`BOOT_ORDER_MAP.md`](BOOT_ORDER_MAP.md) whenever modifying startup flow or background boot timers.
+> **Boot Order Rule:** Startup must preserve the 4-phase order (`UI/UX First -> Server Connection -> Database -> Everything Else`). Update [`docs/architecture/BOOT_ORDER_MAP.md`](docs/architecture/BOOT_ORDER_MAP.md) whenever modifying startup flow or background boot timers.
 
 ---
 
@@ -12,7 +12,7 @@
 3. **Zero Hardcoding:** Never hardcode LAN IPs, NAS hostnames, mount paths, user directories, or API keys in source code. Persist secrets via `secretVault.ts` / `safeStorage` and config in `AppSettings` (`electron/settings.ts`).
 4. **MTP / Portable Player First-Class Target:** Portable ePod / MTP / UMS / Rockbox / Y2 players are a core product pillar. Never sideline or bury `Devices` UI, delta `.scrobbler.log` sync, or device safety locks.
 5. **Late-2000s Snow Leopard Aqua UI & Brand Purity:** Follow 2009 Mac OS X Aqua & Brushed Metal styling (`src/styles/rtunes.css`). Strictly forbid flat Tailwind dark cards, inline row pill clutter, or legacy trademarked names anywhere in code/UI — always use **RetroTunes**, **rTunes**, **rTunes Store**, and **ePod**.
-6. **Mandatory FOSS Credits Rule:** Any commit adding an `npm` package, external CLI sidecar, protocol library, or external API integration must update [`CREDITS.md`](CREDITS.md) and `src/components/AboutCreditsModal.tsx`.
+6. **Mandatory FOSS Credits Rule:** Any commit adding an `npm` package, external CLI sidecar, protocol library, or external API integration must update [`docs/CREDITS.md`](docs/CREDITS.md) and `src/components/AboutCreditsModal.tsx`.
 7. **Verification Gate:** Before committing/pushing, verify `npm run typecheck`, `npm run build:server`, `npx vite build`, and `npm run test:smoke` all exit `0`.
 8. **Mandatory Structured Logging Rule:** Every new background process, RPC handler, API route, or engine **must** emit structured logs via `electron/logger.ts` with redacted credentials and actionable state transitions, mapped to the 11 consolidated `LogSubsystem` categories (`SYSTEM`, `DB`, `LIBRARY`, `PLAYBACK`, `CACHE`, `TRANSCODE`, `DEVICE_SYNC`, `AUTH_OIDC`, `API`, `IPC`, `INTEGRATIONS`) plus a lowercase `component` sub-tag (e.g., `API` + `opensubsonic`, `LIBRARY` + `sonic`).
 9. **Versioning & Release Governance (`main`-Only Version Bumps):**

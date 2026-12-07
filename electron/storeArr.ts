@@ -4,6 +4,11 @@ import { getAuthState } from './authOidc';
 import { CallerContext, ForbiddenError, getCallerContext } from './auth/callerContext';
 import { resolvePersonalListenBrainzCredentials } from './auth/rbac';
 import { logger } from './logger';
+import {
+  getStoreConfiguratorState,
+  resolveCallerStoreRoleKey,
+  checkUserStoreQuota,
+} from './servarrEngine';
 
 export type StoreMediaType = 'album' | 'movie' | 'series' | 'audiobook' | 'book';
 
@@ -1499,6 +1504,21 @@ export async function requestStoreItem(item: StoreCatalogItem): Promise<{
   const storeLevel = caller.isSuperAdmin ? 2 : caller.permissions.storeRequest;
   if (storeLevel < 1) {
     throw new ForbiddenError('Your role does not allow requesting media from the Store.');
+  }
+
+  const serviceKey =
+    item.mediaType === 'album' ? 'lidarr' : item.mediaType === 'movie' ? 'radarr' : item.mediaType === 'series' ? 'sonarr' : null;
+  if (serviceKey && caller.userId !== null) {
+    const roleKey = resolveCallerStoreRoleKey(caller);
+    const binding = getStoreConfiguratorState()[serviceKey].roleBindings[roleKey];
+    const quota = checkUserStoreQuota(caller.userId, binding);
+    if (!quota.allowed) {
+      throw new ForbiddenError(
+        quota.limit === 0
+          ? `Store requests for ${serviceKey} are disabled for your role.`
+          : `Request quota reached (${quota.used}/${quota.limit} per ${quota.period}).`
+      );
+    }
   }
 
   try {

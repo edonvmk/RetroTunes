@@ -41,6 +41,9 @@
 - **Database, Store, Devices, & Playlists:**
   - `db <stats|scan|rebuild|update-popularity|deduplicate|prune-out-of-scope|rebuild-genre-matrix>`
   - `store queue`
+  - `store config status [--json]` — Print connected services, active root folders/profiles, and any schema drift warnings
+  - `store config pull [--service lidarr|radarr|sonarr|all] [--json]` — Pull live `*arr` metadata and run schema drift validation
+  - `store dry-run --service <lidarr|radarr|sonarr> --role <label|manager|band|roadie> --foreign-id <id> [--json]` — Print exact redacted outbound API payload
   - `device <list|sync>`
   - `playlist egenius --track-id <id> [--limit 5..500] [--mode hits|balanced|deep] [--profile-id <id>] [--offline] [--explain] [--json]`
 

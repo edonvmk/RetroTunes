@@ -1293,6 +1293,7 @@ export function initDatabase(customPath?: string): Database.Database {
       ['reviewed_at', 'TEXT'],
       ['rejection_reason', 'TEXT'],
       ['staged_payload_json', 'TEXT'],
+      ['dismissed_by_requester', 'INTEGER DEFAULT 0'],
     ] as const) {
       if (!existingCols.some((c) => c.name === col)) {
         storeDb.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);

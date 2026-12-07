@@ -104,7 +104,8 @@ Shared Core (electron/, Electron-free via runtimeBus.ts) ───────�
 | `electron/ai/llamaService.ts` | `node-llama-cpp` GGUF downloader/loader (`0–50%` / `50–100%`), `models-manifest.json` cache, 5-tool agent loop | `runtimeBus.ts`, `db.ts`, `settings.ts`, `egenius/affinityCache.ts`, `egenius/genreMatrix.ts` |
 | `electron/deviceSync.ts` | Unified MTP (`rtunes-mtp`) & UMS sync, dynamic multi-drive placement, `.retrotunes_catalog.json` manifest & reconciliation, `.scrobbler.log` delta sync, `deleteRegisteredDevice`, `reexportSyncedPlaylistM3u8` | `db.ts`, `smartPlaylists.ts`, `platform/`, `runtimeBus.ts` |
 | `electron/shareManager.ts` | Direct NFS/SMB share persistence, mount/unmount, auto-detect | `db.ts`, `settings.ts`, `platform/`, `authOidc.ts` |
-| `electron/storeArr.ts` | rTunes Storefront catalog & `getAvailableStores`, multi-source Top Charts, Lidarr/Radarr/Sonarr/Audiobookshelf/Chaptarr requests, approval staging & live queue | `settings.ts`, `db.ts`, `auth/callerContext.ts`, `auth/rbac.ts`, `logger.ts` |
+| `electron/storeArr.ts` | rTunes Storefront catalog & `getAvailableStores`, multi-source Top Charts, Lidarr/Radarr/Sonarr/Audiobookshelf/Chaptarr requests, approval staging & live queue | `settings.ts`, `db.ts`, `servarrEngine.ts`, `auth/callerContext.ts`, `auth/rbac.ts`, `logger.ts` |
+| `electron/servarrEngine.ts` | Unified ServarrEngine (`Lidarr`/`Radarr`/`Sonarr`): live metadata pull (`pullServiceMetadata`), `validateServiceSchema`, single-album `albumsToMonitor` scoping, `checkUserStoreQuota`, `buildOutboundPayload` dry-run | `db.ts`, `settings.ts`, `logger.ts`, `auth/callerContext.ts` |
 | `electron/uploadWizard.ts` | Metadata lookup, `*arr` naming preview, file copy, scan trigger | `settings.ts`, `db.ts`, `logger.ts` |
 
 ---

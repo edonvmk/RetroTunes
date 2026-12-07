@@ -1055,7 +1055,19 @@ async function main() {
   assert.strictEqual(provLabelSave.ok, true, 'Label saving metadata:saveProviders failed');
   await rpc(serverUrl, 'metadata:saveProviders', [[{ id: 'lastfm', enabled: true }]], labelToken);
 
-  logPass('12. Pass 6D/8A/9B manageServerSettings RBAC 403s, scratch decoupling, & transcoder/sonic/metadata toggles');
+  // Pass 9D: ServarrEngine dry-run, single-album albumsToMonitor, & Store Configurator RBAC isolation
+  const bandStoreCfg = await rpc(serverUrl, 'store:getConfig', [], bandToken);
+  assert.strictEqual(bandStoreCfg.status, 403, 'Band (manageApiKeys=0, manageServerSettings=0) must get 403 on store:getConfig');
+  const labelStoreCfg = await rpc(serverUrl, 'store:getConfig', [], labelToken);
+  assert.strictEqual(labelStoreCfg.ok, true, 'Label store:getConfig failed');
+  const dryRunRes = await rpc(serverUrl, 'store:dryRun', [{ service: 'lidarr', roleKey: 'band', foreignId: 'alb-999' }], labelToken);
+  assert.strictEqual(dryRunRes.ok, true, 'store:dryRun failed');
+  assert.strictEqual(dryRunRes.data?.headers?.['X-Api-Key'], '<REDACTED>', 'store:dryRun must redact X-Api-Key');
+  assert.deepStrictEqual(dryRunRes.data?.body?.addOptions?.albumsToMonitor, ['alb-999'], 'Lidarr dry-run must scope albumsToMonitor');
+  const bandMyReqs = await rpc(serverUrl, 'store:listMyRequests', [], bandToken);
+  assert.strictEqual(bandMyReqs.ok, true, 'Band store:listMyRequests failed');
+
+  logPass('12. Pass 6D/8A/9B/9D manageServerSettings RBAC 403s, scratch decoupling, & ServarrEngine/Store Configurator');
 
   // 13. Pass 7A Scoped App API Keys & OpenSubsonic /rest/* Adapter
   const mintedKeyRes = await rpc(

@@ -35,6 +35,14 @@ import {
   getArrLiveQueue,
   rejectPendingStoreRequest,
 } from './storeArr';
+import {
+  buildOutboundPayload,
+  getCachedServiceMetadata,
+  getStoreConfiguratorState,
+  pullServiceMetadata,
+  ServarrServiceId,
+  StoreRoleKey,
+} from './servarrEngine';
 import { approvePendingUpload, rejectPendingUpload } from './uploadWizard';
 import { standaloneLocalProvider } from './providers/standaloneLocal';
 import { remoteServerProvider } from './providers/remoteServer';
@@ -980,6 +988,44 @@ async function main() {
     }
     if (group === 'store' && sub === 'queue') {
       process.exitCode = await cmdStoreQueue(asJson);
+      return;
+    }
+    if (group === 'store' && sub === 'config') {
+      initDatabase();
+      const action = restPositional[0] || 'status';
+      if (action === 'pull') {
+        const svcFlag = String(flags.service || 'all').toLowerCase();
+        const targets: ServarrServiceId[] =
+          svcFlag === 'lidarr' || svcFlag === 'radarr' || svcFlag === 'sonarr'
+            ? [svcFlag]
+            : ['lidarr', 'radarr', 'sonarr'];
+        const results: Record<string, unknown> = {};
+        for (const s of targets) {
+          try {
+            results[s] = await pullServiceMetadata(s);
+          } catch (err) {
+            results[s] = { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+        out({ ok: true, results }, asJson);
+        return;
+      }
+      const cfg = getStoreConfiguratorState();
+      const cached = {
+        lidarr: getCachedServiceMetadata('lidarr'),
+        radarr: getCachedServiceMetadata('radarr'),
+        sonarr: getCachedServiceMetadata('sonarr'),
+      };
+      out({ ok: true, config: cfg, cached }, asJson);
+      return;
+    }
+    if (group === 'store' && sub === 'dry-run') {
+      initDatabase();
+      const service = String(flags.service || 'lidarr').toLowerCase() as ServarrServiceId;
+      const roleKey = String(flags.role || 'band').toLowerCase() as StoreRoleKey;
+      const foreignId = String(flags['foreign-id'] || flags.foreignId || 'sample-id-123');
+      const payload = buildOutboundPayload(service, roleKey, foreignId, null);
+      out(payload, asJson);
       return;
     }
     if ((group === 'playlist' && sub === 'egenius') || group === 'egenius') {

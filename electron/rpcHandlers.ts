@@ -182,6 +182,16 @@ import {
   saveMetadataProviders,
   MetadataProviderConfig,
 } from './metadataProviders';
+import {
+  getStoreConfiguratorState,
+  saveStoreConfiguratorState,
+  pullServiceMetadata,
+  getCachedServiceMetadata,
+  buildOutboundPayload,
+  ServarrServiceId,
+  StoreRoleKey,
+  StoreConfiguratorState,
+} from './servarrEngine';
 
 export type RpcHandlerFn = (...args: any[]) => Promise<any> | any;
 export type RpcRegisterFn = (channel: string, fn: RpcHandlerFn) => void;
@@ -2014,16 +2024,115 @@ export function registerCoreRpcHandlers(
   });
 
   registerChannel('metadata:getProviders', () => getMetadataProviders());
+  registerChannel('metadata:saveProviders', (providers: Array<Partial<MetadataProviderConfig> & { id: string }>) => {
+    const caller = getCallerContext();
+    if (!caller.isSuperAdmin && caller.permissions.manageServerSettings < 1) {
+      throw new ForbiddenError('Permission denied: requires manageServerSettings permission.');
+    }
+    return saveMetadataProviders(Array.isArray(providers) ? providers : []);
+  });
+
+  const assertStoreConfiguratorAdmin = () => {
+    const caller = getCallerContext();
+    if (
+      !caller.isSuperAdmin &&
+      caller.permissions.manageApiKeys < 1 &&
+      caller.permissions.manageServerSettings < 1
+    ) {
+      throw new ForbiddenError('Permission denied: Store Configurator requires manageApiKeys or manageServerSettings.');
+    }
+    return caller;
+  };
+
+  registerChannel('store:getConfig', () => {
+    assertStoreConfiguratorAdmin();
+    return {
+      config: getStoreConfiguratorState(),
+      cached: {
+        lidarr: getCachedServiceMetadata('lidarr'),
+        radarr: getCachedServiceMetadata('radarr'),
+        sonarr: getCachedServiceMetadata('sonarr'),
+      },
+    };
+  });
+
+  registerChannel('store:saveConfig', (patch: Partial<StoreConfiguratorState>) => {
+    assertStoreConfiguratorAdmin();
+    return saveStoreConfiguratorState(patch || {});
+  });
+
+  registerChannel('store:pullProfiles', async (service: ServarrServiceId) => {
+    assertStoreConfiguratorAdmin();
+    return await pullServiceMetadata(service);
+  });
+
   registerChannel(
-    'metadata:saveProviders',
-    (providers: Array<Partial<MetadataProviderConfig> & { id: string }>) => {
-      const caller = getCallerContext();
-      if (!caller.isSuperAdmin && caller.permissions.manageServerSettings < 1) {
-        throw new ForbiddenError('Permission denied: requires manageServerSettings permission.');
-      }
-      return saveMetadataProviders(Array.isArray(providers) ? providers : []);
+    'store:dryRun',
+    (input: { service: ServarrServiceId; roleKey: StoreRoleKey; foreignId: string }) => {
+      const caller = assertStoreConfiguratorAdmin();
+      return buildOutboundPayload(
+        input.service,
+        input.roleKey,
+        String(input.foreignId || 'sample-id-123'),
+        caller.userId
+      );
     }
   );
+
+  registerChannel('store:listMyRequests', () => {
+    const caller = getCallerContext();
+    if (!caller.isSuperAdmin && caller.permissions.storeRequest < 1) {
+      throw new ForbiddenError('Permission denied: storeRequest < 1.');
+    }
+    const storeDb = getStoreDb();
+    const showReasons = getStoreConfiguratorState().visibility.showRejectionReasons;
+    const rows = (
+      caller.userId !== null
+        ? storeDb
+            .prepare(
+              `SELECT id, media_type, title, subtitle, foreign_id, service, status, approval_status,
+                      rejection_reason, reviewed_at, created_at, COALESCE(dismissed_by_requester, 0) as dismissed_by_requester
+               FROM store_requests
+               WHERE requested_by_user_id = ? AND COALESCE(dismissed_by_requester, 0) = 0
+               ORDER BY id DESC LIMIT 100`
+            )
+            .all(caller.userId)
+        : storeDb
+            .prepare(
+              `SELECT id, media_type, title, subtitle, foreign_id, service, status, approval_status,
+                      rejection_reason, reviewed_at, created_at, COALESCE(dismissed_by_requester, 0) as dismissed_by_requester
+               FROM store_requests
+               WHERE COALESCE(dismissed_by_requester, 0) = 0
+               ORDER BY id DESC LIMIT 100`
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      ...r,
+      rejection_reason: showReasons ? r.rejection_reason : null,
+    }));
+  });
+
+  registerChannel('store:dismissRejection', (requestId: number) => {
+    const caller = getCallerContext();
+    if (!caller.isSuperAdmin && caller.permissions.storeRequest < 1) {
+      throw new ForbiddenError('Permission denied: storeRequest < 1.');
+    }
+    const storeDb = getStoreDb();
+    if (caller.userId !== null && !caller.isSuperAdmin) {
+      storeDb
+        .prepare(
+          'UPDATE store_requests SET dismissed_by_requester = 1 WHERE id = ? AND requested_by_user_id = ?'
+        )
+        .run(Number(requestId), caller.userId);
+    } else {
+      storeDb
+        .prepare('UPDATE store_requests SET dismissed_by_requester = 1 WHERE id = ?')
+        .run(Number(requestId));
+    }
+    return { ok: true };
+  });
 
   registerChannel('apikeys:listMine', () => {
     const caller = getCallerContext();

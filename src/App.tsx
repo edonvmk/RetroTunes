@@ -82,6 +82,8 @@ import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { UploadMediaWizardModal } from './components/UploadMediaWizardModal';
 import { AiPlaylistModal } from './components/AiPlaylistModal';
 import { EGeniusStudioModal } from './components/EGeniusStudioModal';
+import { StoreConfiguratorView } from './components/StoreConfiguratorView';
+import { StoreApprovalsView } from './components/StoreApprovalsView';
 import {
   ClientOnboardingModal,
   ServerSetupModal,
@@ -164,6 +166,8 @@ type NavSelection =
   | { kind: 'photos' }
   | { kind: 'cache' }
   | { kind: 'store' }
+  | { kind: 'store_approvals' }
+  | { kind: 'store_config' }
   | { kind: 'downloads' }
   | { kind: 'device'; uuid: string; category?: DeviceCatalogCategory }
   | { kind: 'playlist'; id: number }
@@ -2331,9 +2335,36 @@ export const App: React.FC = () => {
                         >
                           <div className="source-item-left">
                             <Download size={14} color={nav.kind === 'downloads' ? '#fff' : '#2563eb'} />
-                            <span className="source-item-label">Downloads</span>
+                            <span className="source-item-label">Downloads &amp; Requests</span>
                           </div>
                           {arrQueue.length > 0 && <span className="source-badge">{arrQueue.length}</span>}
+                        </div>
+                      )}
+                      {settings?.appMode !== 'client' && effectivePerms.approveStore >= 1 && (
+                        <div
+                          className={`source-item ${nav.kind === 'store_approvals' ? 'selected' : ''}`}
+                          onClick={() => setNav({ kind: 'store_approvals' })}
+                        >
+                          <div className="source-item-left">
+                            <ShieldCheck size={14} color={nav.kind === 'store_approvals' ? '#fff' : '#d97706'} />
+                            <span className="source-item-label">Approvals Queue</span>
+                          </div>
+                          {pendingApprovalCount > 0 && (
+                            <span className="source-badge">{pendingApprovalCount}</span>
+                          )}
+                        </div>
+                      )}
+                      {(settings?.appMode === 'client' ||
+                        effectivePerms.manageApiKeys >= 1 ||
+                        effectivePerms.manageServerSettings >= 1) && (
+                        <div
+                          className={`source-item ${nav.kind === 'store_config' ? 'selected' : ''}`}
+                          onClick={() => setNav({ kind: 'store_config' })}
+                        >
+                          <div className="source-item-left">
+                            <Settings size={14} color={nav.kind === 'store_config' ? '#fff' : '#475569'} />
+                            <span className="source-item-label">Store Configurator</span>
+                          </div>
                         </div>
                       )}
                     </>
@@ -4714,6 +4745,17 @@ export const App: React.FC = () => {
               )}
               approvalRequired={effectivePerms.storeRequest === 1}
               onSettingsUpdated={(updated) => setSettings(updated)}
+            />
+          )}
+
+          {nav.kind === 'store_approvals' && (
+            <StoreApprovalsView onCountChanged={(c) => setPendingApprovalCount(c)} />
+          )}
+
+          {nav.kind === 'store_config' && (
+            <StoreConfiguratorView
+              isStandalone={settings?.appMode === 'client' && settings?.clientSource !== 'remote'}
+              onStatus={(msg) => showToast(msg)}
             />
           )}
 

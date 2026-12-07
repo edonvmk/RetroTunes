@@ -537,6 +537,7 @@ export interface RolePermissions {
   rebuildDb: SwitchPerm;
   manageApiKeys: SwitchPerm;
   manageServerSettings: SwitchPerm;
+  manageStoreConfig: SwitchPerm;
   viewServerLogs: SwitchPerm;
   viewRemoteRbac: SwitchPerm;
   manageUac: SwitchPerm;
@@ -664,6 +665,8 @@ export interface AppSettings {
   authMode: AuthMode;
   allowGuestRoadie?: boolean;
   allowWanGuestRoadie?: boolean;
+  guestRoleId?: number | null;
+  guestRoleName?: string;
   openSubsonicEnabled?: boolean;
   hasCompletedOnboarding?: boolean;
   authentikIssuerUrl: string;
@@ -868,6 +871,7 @@ export const DEFAULT_LOCAL_OWNER_PERMISSIONS: RolePermissions = {
   rebuildDb: 1,
   manageApiKeys: 1,
   manageServerSettings: 1,
+  manageStoreConfig: 1,
   viewServerLogs: 1,
   viewRemoteRbac: 1,
   manageUac: 1,

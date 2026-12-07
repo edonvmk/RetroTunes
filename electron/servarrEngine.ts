@@ -15,7 +15,7 @@ import { logger } from './logger';
 import { CallerContext } from './auth/callerContext';
 
 export type ServarrServiceId = 'lidarr' | 'radarr' | 'sonarr';
-export type StoreRoleKey = 'label' | 'manager' | 'band' | 'roadie';
+export type StoreRoleKey = string;
 export type ApprovalPolicy = 'auto_all' | 'auto_existing' | 'queue_all' | 'disabled';
 export type QuotaPeriod = 'day' | 'week' | 'month';
 export type RTunesQualityTier = 'lossless_max' | 'standard_balanced' | 'compact_mobile' | 'ignore' | 'NEEDS_MAPPING';
@@ -35,9 +35,10 @@ export interface ServarrServiceConfig {
   metadataProfileId: number;
   scopeSingleAlbum: boolean;
   autoTag: string;
+  appendRoleTag?: boolean;
   profileTierMap: Record<string, RTunesQualityTier>;
   schemaDriftOverrides: Record<string, SchemaDriftResolution>;
-  roleBindings: Record<StoreRoleKey, RoleAcquisitionBinding>;
+  roleBindings: Record<string, RoleAcquisitionBinding>;
 }
 
 export interface NonServarrServiceConfig {
@@ -118,7 +119,8 @@ export function getDefaultStoreConfiguratorState(): StoreConfiguratorState {
       rootFolderPath: '',
       metadataProfileId: 1,
       scopeSingleAlbum: true,
-      autoTag: 'retrotunes',
+      autoTag: 'rtunes',
+      appendRoleTag: false,
       profileTierMap: {},
       schemaDriftOverrides: {},
       roleBindings: defaultRoleBindings(1),
@@ -128,7 +130,8 @@ export function getDefaultStoreConfiguratorState(): StoreConfiguratorState {
       rootFolderPath: '',
       metadataProfileId: 1,
       scopeSingleAlbum: true,
-      autoTag: 'retrotunes',
+      autoTag: 'rtunes',
+      appendRoleTag: false,
       profileTierMap: {},
       schemaDriftOverrides: {},
       roleBindings: defaultRoleBindings(1),
@@ -138,7 +141,8 @@ export function getDefaultStoreConfiguratorState(): StoreConfiguratorState {
       rootFolderPath: '',
       metadataProfileId: 1,
       scopeSingleAlbum: true,
-      autoTag: 'retrotunes',
+      autoTag: 'rtunes',
+      appendRoleTag: false,
       profileTierMap: {},
       schemaDriftOverrides: {},
       roleBindings: defaultRoleBindings(1),
@@ -373,17 +377,77 @@ export function getCachedServiceMetadata(service: ServarrServiceId): PulledServi
 }
 
 /**
- * Resolves the caller's primary StoreRoleKey (`label` | `manager` | `band` | `roadie`).
+ * Resolves the caller's matching StoreRoleKey from dynamic `roleBindings`, matching assigned roles
+ * first and falling back by RBAC permission flags rather than hardcoded role names.
  * @param caller Active `CallerContext`.
- * @returns `StoreRoleKey`
+ * @param roleBindings Optional `roleBindings` map from `ServarrServiceConfig`.
+ * @returns Matching role binding key (or `'band'`/`'roadie'` fallback).
+ * @calledBy `storeArr.ts` (`requestStoreItem`), `servarrEngine.ts` (`buildOutboundPayload`)
  */
-export function resolveCallerStoreRoleKey(caller: CallerContext): StoreRoleKey {
-  if (caller.isSuperAdmin) return 'label';
-  const lowerRoles = caller.roles.map((r) => r.toLowerCase());
-  if (lowerRoles.includes('label')) return 'label';
-  if (lowerRoles.includes('manager')) return 'manager';
-  if (lowerRoles.includes('band')) return 'band';
+export function resolveCallerStoreRoleKey(
+  caller: CallerContext,
+  roleBindings?: Record<string, RoleAcquisitionBinding>
+): StoreRoleKey {
+  if (roleBindings) {
+    for (const roleName of caller.roles) {
+      const key = roleName.trim().toLowerCase();
+      if (key && roleBindings[key]) return key;
+    }
+  }
+  if (caller.isSuperAdmin || caller.permissions.manageStoreConfig >= 1) return 'label';
+  if (caller.permissions.approveStore >= 1) return 'manager';
+  if (caller.permissions.storeRequest >= 1) return 'band';
   return 'roadie';
+}
+
+/**
+ * Resolves or creates *arr tag IDs via `GET /api/{ver}/tag` and `POST /api/{ver}/tag`.
+ * @param service Target Servarr service (`lidarr` | `radarr` | `sonarr`).
+ * @param tagLabels List of tag labels (e.g. `['rtunes', 'rtunes-band']`).
+ * @returns Array of numeric tag IDs created/matched in the *arr instance.
+ * @calledBy `storeArr.ts` (`dispatchStoreRequestExternal`)
+ * @calls `getServarrConnection()`
+ */
+export async function resolveOrCreateServarrTagIds(
+  service: ServarrServiceId,
+  tagLabels: string[]
+): Promise<number[]> {
+  const { baseUrl, apiKey, apiVer } = getServarrConnection(service);
+  if (!baseUrl || !apiKey) return [];
+  const cleaned = Array.from(
+    new Set(tagLabels.map((t) => t.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')).filter(Boolean))
+  );
+  if (cleaned.length === 0) return [];
+
+  const headers = { 'X-Api-Key': apiKey, 'Content-Type': 'application/json', Accept: 'application/json' };
+  try {
+    const res = await fetch(`${baseUrl}/api/${apiVer}/tag`, { headers, signal: AbortSignal.timeout(5000) });
+    const existing = res.ok ? ((await res.json()) as Array<{ id: number; label: string }>) : [];
+    const byLabel = new Map<string, number>();
+    for (const t of Array.isArray(existing) ? existing : []) {
+      if (t.label) byLabel.set(t.label.toLowerCase(), Number(t.id));
+    }
+    const ids: number[] = [];
+    for (const label of cleaned) {
+      let id = byLabel.get(label);
+      if (!id) {
+        const createRes = await fetch(`${baseUrl}/api/${apiVer}/tag`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ label }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (createRes.ok) {
+          const created = (await createRes.json()) as { id?: number };
+          if (created?.id) id = Number(created.id);
+        }
+      }
+      if (id) ids.push(id);
+    }
+    return ids;
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -450,6 +514,10 @@ export function buildOutboundPayload(
   const rootFolderPath = cfg.rootFolderPath || cached?.rootFolders[0]?.path || (service === 'lidarr' ? '/music' : service === 'radarr' ? '/movies' : '/tv');
   const qualityProfileId = binding.qualityProfileId || cached?.qualityProfiles[0]?.id || 1;
   const quotaStatus = checkUserStoreQuota(callerUserId, binding);
+  const tagLabels = [
+    cfg.autoTag || 'rtunes',
+    ...(cfg.appendRoleTag ? [`${cfg.autoTag || 'rtunes'}-${roleKey}`] : []),
+  ].filter(Boolean);
 
   let endpoint = `${baseUrl || `http://${service}.local`}/api/${apiVer}`;
   let body: Record<string, unknown> = {};
@@ -467,6 +535,7 @@ export function buildOutboundPayload(
         metadataProfileId: cfg.metadataProfileId || 1,
         rootFolderPath,
         monitored: true,
+        tags: tagLabels,
       },
     };
   } else if (service === 'radarr') {
@@ -476,6 +545,7 @@ export function buildOutboundPayload(
       qualityProfileId,
       rootFolderPath,
       monitored: true,
+      tags: tagLabels,
       addOptions: { searchForMovie: true },
     };
   } else {
@@ -488,6 +558,7 @@ export function buildOutboundPayload(
       rootFolderPath,
       monitored: true,
       seasonFolder: true,
+      tags: tagLabels,
       addOptions: { searchForMissingEpisodes: true },
     };
   }

@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { invokeRpc } from '../bridge';
+import { AquaSelect } from './AquaPrimitives';
 import {
   CallerMeResponse,
   PendingApprovalsPayload,
@@ -240,9 +241,10 @@ const PERMISSION_FIELDS: PermissionFieldDef[] = [
   { key: 'rebuildDb', category: 'admin', label: 'Rebuild Database', description: 'Reconstruct FTS5 & domain library indexes', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'manageApiKeys', category: 'admin', label: 'Manage API Keys & *arr', description: 'View/edit Store & Third-Party API keys tab', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'manageServerSettings', category: 'admin', label: 'Manage Server & Host Settings', description: 'Configure host media paths, NFS/SMB shares, transcoder scratch disk, binaries, and sonic analysis', kind: 'levels', options: SWITCH_OPTIONS },
+  { key: 'manageStoreConfig', category: 'admin', label: 'Configure rTunes Store', description: 'Configure *arr downloaders, quality profiles, quotas, and Store visibility', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'viewServerLogs', category: 'admin', label: 'View Server Diagnostics', description: 'Open Diagnostics logs viewer and JSON export', kind: 'levels', options: SWITCH_OPTIONS },
   { key: 'viewRemoteRbac', category: 'admin', label: 'View RBAC in Remote Sessions', description: 'View Access Control roles & users when connected remotely (default: Label only)', kind: 'levels', options: SWITCH_OPTIONS },
-  { key: 'manageUac', category: 'admin', label: 'Manage Users & Roles', description: 'Full Access Control admin (Users, Roles, Auth Gate)', kind: 'levels', options: SWITCH_OPTIONS },
+  { key: 'manageUac', category: 'admin', label: 'Manage Access Control (UAC)', description: 'Full Access Control admin (Users, Roles, Auth Gate)', kind: 'levels', options: SWITCH_OPTIONS },
 ];
 
 type AllUserColKey = 'username' | 'displayName' | 'roles' | 'status' | 'authSource' | 'email' | 'listenbrainz' | 'lastSeen';
@@ -364,13 +366,22 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
   const [addMemberUserId, setAddMemberUserId] = useState<string>('');
   const [guestRoadieEnabled, setGuestRoadieEnabled] = useState<boolean>(false);
   const [wanGuestRoadieEnabled, setWanGuestRoadieEnabled] = useState<boolean>(false);
+  const [guestRoleId, setGuestRoleId] = useState<number | null>(null);
+  const [guestRoleName, setGuestRoleName] = useState<string>('Roadie');
 
   useEffect(() => {
-    void invokeRpc<{ allowGuestRoadie?: boolean; allowWanGuestRoadie?: boolean }>('settings:get')
+    void invokeRpc<{
+      allowGuestRoadie?: boolean;
+      allowWanGuestRoadie?: boolean;
+      guestRoleId?: number | null;
+      guestRoleName?: string;
+    }>('settings:get')
       .then((cfg) => {
         if (!cfg) return;
         setGuestRoadieEnabled(Boolean(cfg.allowGuestRoadie));
         setWanGuestRoadieEnabled(Boolean(cfg.allowWanGuestRoadie));
+        setGuestRoleId(cfg.guestRoleId ?? null);
+        setGuestRoleName(cfg.guestRoleName || 'Roadie');
       })
       .catch(() => {});
   }, []);
@@ -890,40 +901,9 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
                 ? activeRole.description || 'Scaled RBAC Role Policy'
                 : selection.kind === 'uac_approvals'
                   ? `${totalPendingCount} awaiting Label / Moderator review`
-                  : `${users.length} local & SSO account(s) · Highest Access Wins`}
+                  : `${users.length + 1} local, SSO & system account(s) · Highest Access Wins`}
             </div>
           </div>
-
-          {canManageUac && (
-            <div className="segmented-group" style={{ marginLeft: 8 }}>
-              <button
-                type="button"
-                className={`segmented-btn ${selection.kind === 'uac_role' ? 'active' : ''}`}
-                onClick={() =>
-                  onSelectView({
-                    kind: 'uac_role',
-                    roleId: activeRole?.id || roles[0]?.id || 1,
-                  })
-                }
-              >
-                Roles
-              </button>
-              <button
-                type="button"
-                className={`segmented-btn ${selection.kind === 'uac_all_users' ? 'active' : ''}`}
-                onClick={() => onSelectView({ kind: 'uac_all_users' })}
-              >
-                All Users
-              </button>
-              <button
-                type="button"
-                className={`segmented-btn ${selection.kind === 'uac_approvals' ? 'active' : ''}`}
-                onClick={() => onSelectView({ kind: 'uac_approvals' })}
-              >
-                Pending Approvals{totalPendingCount > 0 ? ` (${totalPendingCount})` : ''}
-              </button>
-            </div>
-          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -1005,117 +985,18 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
       {/* VIEW 1: ROLE POLICY + MEMBERS */}
       {selection.kind === 'uac_role' && activeRole && (
         <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          {/* Passwordless Guest Access (Roadie) Control Card */}
-          <div
-            style={{
-              padding: '8px 12px',
-              background: '#eef2f7',
-              borderBottom: '1px solid #c3cbd7',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 700, cursor: canManageUac ? 'pointer' : 'not-allowed' }}>
-                <input
-                  type="checkbox"
-                  disabled={!canManageUac}
-                  checked={guestRoadieEnabled}
-                  onChange={async (e) => {
-                    const next = e.target.checked;
-                    setGuestRoadieEnabled(next);
-                    try {
-                      await invokeRpc('settings:save', { allowGuestRoadie: next });
-                      setStatusBanner({
-                        ok: true,
-                        text: next
-                          ? 'Enabled Passwordless Guest Access (Roadie) for LAN clients.'
-                          : 'Disabled Passwordless Guest Access (Roadie).',
-                      });
-                    } catch (err) {
-                      setGuestRoadieEnabled(!next);
-                      setStatusBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
-                    }
-                  }}
-                />
-                <span>Enable Passwordless Guest Access (<code>Roadie</code>)</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 600, cursor: canManageUac && guestRoadieEnabled ? 'pointer' : 'not-allowed', opacity: guestRoadieEnabled ? 1 : 0.55 }}>
-                <input
-                  type="checkbox"
-                  disabled={!canManageUac || !guestRoadieEnabled}
-                  checked={wanGuestRoadieEnabled}
-                  onChange={async (e) => {
-                    const next = e.target.checked;
-                    setWanGuestRoadieEnabled(next);
-                    try {
-                      await invokeRpc('settings:save', { allowWanGuestRoadie: next });
-                      setStatusBanner({
-                        ok: true,
-                        text: next
-                          ? 'WAN Passwordless Guest Access enabled (unauthenticated external IPs map to Roadie).'
-                          : 'Restricted Passwordless Guest Access to LAN / Private / Tailscale IPs only.',
-                      });
-                    } catch (err) {
-                      setWanGuestRoadieEnabled(!next);
-                      setStatusBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
-                    }
-                  }}
-                />
-                <span>Allow WAN Guest Access (outside LAN/Tailscale)</span>
-              </label>
-            </div>
-            <div style={{ fontSize: 10.5, color: '#475569' }}>
-              Maps unauthenticated LAN clients directly to the <strong>Roadie</strong> role matrix below (zero password or host OS account). Every permission in the <code>Roadie</code> role controls what passwordless guests can see and do.
-            </div>
-            {guestRoadieEnabled && wanGuestRoadieEnabled && (
-              <div className="aqua-banner warn" style={{ padding: '4px 8px', fontSize: 10.5 }}>
-                Warning: WAN Guest Access is enabled — unauthenticated external IPs can browse/stream using Roadie permissions.
-              </div>
-            )}
-          </div>
-
-          {/* Role strip */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '5px 12px',
-              background: '#f5f7fa',
-              borderBottom: '1px solid #c3cbd7',
-              gap: 8,
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              {roles.map((r) => {
-                const isSelected = r.id === activeRole.id;
-                return (
-                  <button
-                    key={r.id}
-                    type="button"
-                    onClick={() => onSelectView({ kind: 'uac_role', roleId: r.id })}
-                    className={`aqua-btn ${isSelected ? 'primary' : ''}`}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                  >
-                    <span
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: '50%',
-                        background: r.color || '#5a8dee',
-                        border: '1px solid rgba(0,0,0,0.25)',
-                      }}
-                    />
-                    {r.name}
-                    {r.isSuperAdmin && <Lock size={10} />}
-                  </button>
-                );
-              })}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {(activeRole.isSuperAdmin || (!activeRole.isSystem && canManageUac)) && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                padding: '4px 12px',
+                background: '#f5f7fa',
+                borderBottom: '1px solid #c3cbd7',
+                gap: 8,
+              }}
+            >
               {activeRole.isSuperAdmin ? (
                 <span
                   style={{
@@ -1147,7 +1028,7 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
                 )
               )}
             </div>
-          </div>
+          )}
 
           {/* Card Flow Stage */}
           {roleViewMode === 'coverflow' ? (
@@ -1701,6 +1582,161 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
+                  {(!queryLower ||
+                    '@guest anonymous system lan wan'.includes(queryLower) ||
+                    guestRoleName.toLowerCase().includes(queryLower)) && (
+                    <tr
+                      key="__guest__"
+                      style={{ background: '#f8fafc', cursor: 'default' }}
+                    >
+                      {visibleUserCols.has('username') && (
+                        <td>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <span>@guest</span>
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                                padding: '1px 6px',
+                                borderRadius: 999,
+                                background: '#e2e8f0',
+                                color: '#334155',
+                                border: '1px solid #cbd5e1',
+                              }}
+                            >
+                              System
+                            </span>
+                          </div>
+                        </td>
+                      )}
+                      {visibleUserCols.has('displayName') && (
+                        <td>Anonymous Guest (Passwordless)</td>
+                      )}
+                      {visibleUserCols.has('roles') && (
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <AquaSelect
+                            aria-label="Guest Assigned Role"
+                            disabled={!canManageUac}
+                            value={String(
+                              roles.find((r) => r.id === guestRoleId)?.id ||
+                                roles.find((r) => r.name.toLowerCase() === guestRoleName.toLowerCase())?.id ||
+                                roles[0]?.id ||
+                                ''
+                            )}
+                            onChange={async (e) => {
+                              const nextRoleId = Number(e.target.value);
+                              const chosen = roles.find((r) => r.id === nextRoleId);
+                              if (!chosen) return;
+                              const prevId = guestRoleId;
+                              const prevName = guestRoleName;
+                              setGuestRoleId(chosen.id);
+                              setGuestRoleName(chosen.name);
+                              try {
+                                await invokeRpc('settings:save', {
+                                  guestRoleId: chosen.id,
+                                  guestRoleName: chosen.name,
+                                });
+                                setStatusBanner({
+                                  ok: true,
+                                  text: `@guest role updated to "${chosen.name}".`,
+                                });
+                              } catch (err) {
+                                setGuestRoleId(prevId);
+                                setGuestRoleName(prevName);
+                                setStatusBanner({
+                                  ok: false,
+                                  text: err instanceof Error ? err.message : String(err),
+                                });
+                              }
+                            }}
+                            style={{ minWidth: 118, height: 22, fontSize: 11 }}
+                          >
+                            {roles.map((r) => (
+                              <option key={r.id} value={String(r.id)}>
+                                {r.name}
+                              </option>
+                            ))}
+                          </AquaSelect>
+                        </td>
+                      )}
+                      {visibleUserCols.has('status') && (
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <label
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              fontWeight: 700,
+                              cursor: canManageUac ? 'pointer' : 'not-allowed',
+                              color: guestRoadieEnabled ? '#15803d' : '#64748b',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              aria-label="Enable @guest Access"
+                              disabled={!canManageUac}
+                              checked={guestRoadieEnabled}
+                              onChange={async (e) => {
+                                const next = e.target.checked;
+                                setGuestRoadieEnabled(next);
+                                try {
+                                  await invokeRpc('settings:save', { allowGuestRoadie: next });
+                                  setStatusBanner({
+                                    ok: true,
+                                    text: next
+                                      ? `@guest access enabled using "${guestRoleName}" permissions.`
+                                      : '@guest access disabled.',
+                                  });
+                                } catch (err) {
+                                  setGuestRoadieEnabled(!next);
+                                  setStatusBanner({
+                                    ok: false,
+                                    text: err instanceof Error ? err.message : String(err),
+                                  });
+                                }
+                              }}
+                            />
+                            {guestRoadieEnabled ? 'Enabled' : 'Disabled'}
+                          </label>
+                        </td>
+                      )}
+                      {visibleUserCols.has('authSource') && (
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <AquaSelect
+                            aria-label="Guest Network Scope"
+                            disabled={!canManageUac || !guestRoadieEnabled}
+                            value={wanGuestRoadieEnabled ? 'wan' : 'lan'}
+                            onChange={async (e) => {
+                              const nextWan = e.target.value === 'wan';
+                              setWanGuestRoadieEnabled(nextWan);
+                              try {
+                                await invokeRpc('settings:save', { allowWanGuestRoadie: nextWan });
+                                setStatusBanner({
+                                  ok: true,
+                                  text: nextWan
+                                    ? '@guest network scope set to LAN + WAN.'
+                                    : '@guest network scope restricted to LAN / Private / Tailscale.',
+                                });
+                              } catch (err) {
+                                setWanGuestRoadieEnabled(!nextWan);
+                                setStatusBanner({
+                                  ok: false,
+                                  text: err instanceof Error ? err.message : String(err),
+                                });
+                              }
+                            }}
+                            style={{ minWidth: 112, height: 22, fontSize: 11 }}
+                          >
+                            <option value="lan">LAN Only</option>
+                            <option value="wan">LAN + WAN</option>
+                          </AquaSelect>
+                        </td>
+                      )}
+                      {visibleUserCols.has('email') && <td>—</td>}
+                      {visibleUserCols.has('listenbrainz') && <td>—</td>}
+                      {visibleUserCols.has('lastSeen') && <td>Passwordless</td>}
+                    </tr>
+                  )}
                   {filteredUsers.map((u) => {
                     const isSelected = selectedUser?.id === u.id;
                     return (

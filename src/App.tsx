@@ -17,7 +17,6 @@ import {
   Shield,
   ShieldCheck,
   Users,
-  Clock,
   Disc,
   X,
   Upload,
@@ -2340,7 +2339,8 @@ export const App: React.FC = () => {
                           {arrQueue.length > 0 && <span className="source-badge">{arrQueue.length}</span>}
                         </div>
                       )}
-                      {settings?.appMode !== 'client' && effectivePerms.approveStore >= 1 && (
+                      {!(settings?.appMode === 'client' && settings?.clientSource !== 'remote') &&
+                        (effectivePerms.approveStore >= 1 || callerMe.isSuperAdmin) && (
                         <div
                           className={`source-item ${nav.kind === 'store_approvals' ? 'selected' : ''}`}
                           onClick={() => setNav({ kind: 'store_approvals' })}
@@ -2354,9 +2354,9 @@ export const App: React.FC = () => {
                           )}
                         </div>
                       )}
-                      {(settings?.appMode === 'client' ||
-                        effectivePerms.manageApiKeys >= 1 ||
-                        effectivePerms.manageServerSettings >= 1) && (
+                      {((settings?.appMode === 'client' && settings?.clientSource !== 'remote') ||
+                        effectivePerms.manageStoreConfig >= 1 ||
+                        callerMe.isSuperAdmin) && (
                         <div
                           className={`source-item ${nav.kind === 'store_config' ? 'selected' : ''}`}
                           onClick={() => setNav({ kind: 'store_config' })}
@@ -2838,42 +2838,7 @@ export const App: React.FC = () => {
                         <Users size={14} color={nav.kind === 'uac_all_users' ? '#fff' : '#334155'} />
                         <span className="source-item-label">All Users</span>
                       </div>
-                      <span className="source-badge">{uacUsers.length}</span>
-                    </div>
-                  )}
-
-                  {(canEditRbac ||
-                    effectivePerms.approveUploads > 0 ||
-                    effectivePerms.approveStore > 0) && (
-                    <div
-                      className={`source-item ${nav.kind === 'uac_approvals' ? 'selected' : ''}`}
-                      onClick={() => setNav({ kind: 'uac_approvals' })}
-                    >
-                      <div className="source-item-left">
-                        <Clock
-                          size={14}
-                          color={
-                            nav.kind === 'uac_approvals'
-                              ? '#fff'
-                              : pendingApprovalCount > 0
-                                ? '#d97706'
-                                : '#475569'
-                          }
-                        />
-                        <span className="source-item-label">Pending Approvals</span>
-                      </div>
-                      {pendingApprovalCount > 0 && (
-                        <span
-                          className="source-badge"
-                          style={
-                            nav.kind === 'uac_approvals'
-                              ? undefined
-                              : { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
-                          }
-                        >
-                          {pendingApprovalCount}
-                        </span>
-                      )}
+                      <span className="source-badge">{uacUsers.length + 1}</span>
                     </div>
                   )}
                 </>
@@ -5291,6 +5256,11 @@ export const App: React.FC = () => {
             setShowPreferences(false);
             setPrefsInitialTab('general');
             setNav({ kind: 'uac_all_users' });
+          }}
+          onOpenStoreConfigurator={() => {
+            setShowPreferences(false);
+            setPrefsInitialTab('general');
+            setNav({ kind: 'store_config' });
           }}
           onProfileUpdated={() => {
             void refreshUacState();

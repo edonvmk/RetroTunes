@@ -1,5 +1,6 @@
 import fs from 'fs';
 import os from 'os';
+import path from 'path';
 import { emitRendererEvent, openExternalUrl } from './runtimeBus';
 import {
   getDb,
@@ -643,6 +644,8 @@ export function registerCoreRpcHandlers(
     'authMode',
     'allowGuestRoadie',
     'allowWanGuestRoadie',
+    'guestRoleId',
+    'guestRoleName',
     'openSubsonicEnabled',
     'authentikIssuerUrl',
     'authentikClientId',
@@ -2036,23 +2039,88 @@ export function registerCoreRpcHandlers(
     const caller = getCallerContext();
     if (
       !caller.isSuperAdmin &&
+      caller.permissions.manageStoreConfig < 1 &&
       caller.permissions.manageApiKeys < 1 &&
       caller.permissions.manageServerSettings < 1
     ) {
-      throw new ForbiddenError('Permission denied: Store Configurator requires manageApiKeys or manageServerSettings.');
+      throw new ForbiddenError(
+        'Permission denied: Store Configurator requires manageStoreConfig, manageApiKeys, or manageServerSettings.'
+      );
     }
     return caller;
   };
 
   registerChannel('store:getConfig', () => {
     assertStoreConfiguratorAdmin();
+    const s = getSettings();
     return {
       config: getStoreConfiguratorState(),
+      roles: listRoles().map((r) => ({
+        id: r.id,
+        name: r.name,
+        key: r.name.toLowerCase(),
+        isSuperAdmin: r.isSuperAdmin,
+        permissions: r.permissions,
+      })),
+      connections: {
+        lidarrUrl: s.lidarrUrl || '',
+        hasLidarrKey: Boolean(s.lidarrApiKey),
+        hasLastfmKey: Boolean(s.lastfmApiKey),
+        hasTheAudioDbKey: Boolean(s.theAudioDbApiKey),
+        radarrUrl: s.radarrUrl || '',
+        hasRadarrKey: Boolean(s.radarrApiKey),
+        hasTmdbKey: Boolean(s.tmdbApiKey),
+        sonarrUrl: s.sonarrUrl || '',
+        hasSonarrKey: Boolean(s.sonarrApiKey),
+        hasTvdbKey: Boolean(s.tvdbApiKey),
+        audiobookshelfUrl: s.audiobookshelfUrl || '',
+        hasAudiobookshelfToken: Boolean(s.audiobookshelfToken),
+        chaptarrUrl: s.chaptarrUrl || '',
+        hasChaptarrKey: Boolean(s.chaptarrApiKey),
+      },
       cached: {
         lidarr: getCachedServiceMetadata('lidarr'),
         radarr: getCachedServiceMetadata('radarr'),
         sonarr: getCachedServiceMetadata('sonarr'),
       },
+    };
+  });
+
+  /**
+   * Lists subdirectories on the host/server filesystem for the Aqua Folder Picker modal.
+   * @param dirPath Optional directory path (defaults to `RTUNES_MEDIA_DIR` or home/root).
+   * @returns `{ currentPath, parentPath, directories }`.
+   * @calledBy `DirectoryPickerModal.tsx`, `PreferencesModal.tsx`, `StoreConfiguratorView.tsx`
+   */
+  registerChannel('fs:browseDirectory', async (dirPath?: string) => {
+    const caller = getCallerContext();
+    if (
+      !caller.isSuperAdmin &&
+      caller.permissions.manageServerSettings < 1 &&
+      caller.permissions.manageStoreConfig < 1
+    ) {
+      throw new ForbiddenError('Permission denied: requires manageServerSettings or manageStoreConfig.');
+    }
+
+    let target = (dirPath || '').trim();
+    if (!target) {
+      const envMedia = (process.env.RTUNES_MEDIA_DIR || '').trim();
+      target = envMedia && fs.existsSync(envMedia) ? envMedia : os.homedir() || '/';
+    }
+    const resolved = path.resolve(target);
+    const parentCandidate = path.dirname(resolved);
+    const parentPath = parentCandidate !== resolved ? parentCandidate : null;
+
+    const dirents = await fs.promises.readdir(resolved, { withFileTypes: true });
+    const directories = dirents
+      .filter((d) => d.isDirectory())
+      .map((d) => ({ name: d.name, path: path.join(resolved, d.name) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    return {
+      currentPath: resolved,
+      parentPath,
+      directories,
     };
   });
 

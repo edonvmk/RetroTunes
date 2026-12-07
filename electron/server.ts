@@ -52,6 +52,7 @@ import {
   getUserCount,
   hashToken,
   provisionExternalUser,
+  resolveGuestRoleContext,
   resolveSessionToken,
   revokeSessionToken,
 } from './auth/rbac';
@@ -254,7 +255,8 @@ async function resolveRequestCaller(
 
   if (settings.allowGuestRoadie && getUserCount() > 0) {
     if (settings.allowWanGuestRoadie || isPrivateOrLanIp(req)) {
-      return createGuestCallerContext();
+      const g = resolveGuestRoleContext(settings.guestRoleId, settings.guestRoleName);
+      return createGuestCallerContext(g.permissions, g.roleName);
     }
     return null;
   }
@@ -269,7 +271,8 @@ async function resolveRequestCaller(
 
   if (settings.authGateEnabled && settings.allowGuestRoadie) {
     if (settings.allowWanGuestRoadie || isPrivateOrLanIp(req)) {
-      return createGuestCallerContext();
+      const g = resolveGuestRoleContext(settings.guestRoleId, settings.guestRoleName);
+      return createGuestCallerContext(g.permissions, g.roleName);
     }
     return null;
   }

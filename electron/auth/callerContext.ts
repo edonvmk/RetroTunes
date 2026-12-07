@@ -26,6 +26,7 @@ export interface RolePermissions {
   rebuildDb: SwitchPerm;
   manageApiKeys: SwitchPerm;
   manageServerSettings: SwitchPerm;
+  manageStoreConfig: SwitchPerm;
   viewServerLogs: SwitchPerm;
   viewRemoteRbac: SwitchPerm;
   manageUac: SwitchPerm;
@@ -53,6 +54,7 @@ export const ROADIE_PERMISSIONS: RolePermissions = {
   rebuildDb: 0,
   manageApiKeys: 0,
   manageServerSettings: 0,
+  manageStoreConfig: 0,
   viewServerLogs: 0,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -80,6 +82,7 @@ export const BAND_PERMISSIONS: RolePermissions = {
   rebuildDb: 0,
   manageApiKeys: 0,
   manageServerSettings: 0,
+  manageStoreConfig: 0,
   viewServerLogs: 0,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -107,6 +110,7 @@ export const MANAGER_PERMISSIONS: RolePermissions = {
   rebuildDb: 0,
   manageApiKeys: 0,
   manageServerSettings: 0,
+  manageStoreConfig: 0,
   viewServerLogs: 1,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -134,6 +138,7 @@ export const LABEL_PERMISSIONS: RolePermissions = {
   rebuildDb: 1,
   manageApiKeys: 1,
   manageServerSettings: 1,
+  manageStoreConfig: 1,
   viewServerLogs: 1,
   viewRemoteRbac: 1,
   manageUac: 1,
@@ -181,17 +186,27 @@ export function createLocalOwnerCallerContext(): CallerContext {
   };
 }
 
-export function createGuestCallerContext(): CallerContext {
+/**
+ * Builds a guest CallerContext using dynamically resolved permissions from the configured guest role.
+ * @param rolePermissions Resolved RolePermissions from `users.sqlite -> roles`.
+ * @param roleName Display name of the assigned role (defaults to `'Roadie'`).
+ * @returns Scoped guest CallerContext.
+ * @calledBy `electron/server.ts` (`resolveRequestCaller`)
+ */
+export function createGuestCallerContext(
+  rolePermissions: RolePermissions = ROADIE_PERMISSIONS,
+  roleName = 'Roadie'
+): CallerContext {
   return {
     userId: null,
     username: 'guest',
-    displayName: 'Guest (Roadie)',
-    roles: ['Roadie'],
+    displayName: `Guest (${roleName})`,
+    roles: [roleName],
     isSuperAdmin: false,
     isGuest: true,
     isRemoteSession: true,
     authSource: 'guest',
-    permissions: { ...ROADIE_PERMISSIONS },
+    permissions: { ...rolePermissions },
   };
 }
 

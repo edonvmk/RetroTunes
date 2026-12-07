@@ -269,6 +269,8 @@ export interface AppSettings {
   authMode: AuthMode;
   allowGuestRoadie: boolean;
   allowWanGuestRoadie?: boolean;
+  guestRoleId?: number | null;
+  guestRoleName?: string;
   openSubsonicEnabled: boolean;
   hasCompletedOnboarding: boolean;
   authentikIssuerUrl: string;
@@ -463,6 +465,8 @@ export function getDefaultSettings(): AppSettings {
     authMode: 'standalone',
     allowGuestRoadie: false,
     allowWanGuestRoadie: false,
+    guestRoleId: null,
+    guestRoleName: 'Roadie',
     openSubsonicEnabled: isServerProfile(runtime.appMode),
     hasCompletedOnboarding: false,
     authentikIssuerUrl: '',

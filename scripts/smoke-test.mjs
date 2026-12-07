@@ -1067,7 +1067,57 @@ async function main() {
   const bandMyReqs = await rpc(serverUrl, 'store:listMyRequests', [], bandToken);
   assert.strictEqual(bandMyReqs.ok, true, 'Band store:listMyRequests failed');
 
-  logPass('12. Pass 6D/8A/9B/9D manageServerSettings RBAC 403s, scratch decoupling, & ServarrEngine/Store Configurator');
+  // Pass 9E: manageStoreConfig, dynamic @guest role, & fs:browseDirectory RBAC
+  assert.strictEqual(rByName.Label?.permissions?.manageStoreConfig, 1, 'Label must default manageStoreConfig=1');
+  assert.strictEqual(rByName.Manager?.permissions?.manageStoreConfig, 0, 'Manager must default manageStoreConfig=0');
+  assert.strictEqual(rByName.Band?.permissions?.manageStoreConfig, 0, 'Band must default manageStoreConfig=0');
+  assert.strictEqual(rByName.Roadie?.permissions?.manageStoreConfig, 0, 'Roadie must default manageStoreConfig=0');
+  assert.ok(Array.isArray(labelStoreCfg.data?.roles) && labelStoreCfg.data.roles.length >= 4, 'store:getConfig must return dynamic roles');
+  assert.strictEqual(typeof labelStoreCfg.data?.connections?.hasLidarrKey, 'boolean', 'store:getConfig must return masked connections');
+
+  const bandBrowseRes = await rpc(serverUrl, 'fs:browseDirectory', [], bandToken);
+  assert.strictEqual(bandBrowseRes.status, 403, 'Band (no manageServerSettings/manageStoreConfig) must get 403 on fs:browseDirectory');
+  const labelBrowseRes = await rpc(serverUrl, 'fs:browseDirectory', [], labelToken);
+  assert.strictEqual(labelBrowseRes.ok, true, 'Label fs:browseDirectory failed');
+  assert.ok(typeof labelBrowseRes.data?.currentPath === 'string' && Array.isArray(labelBrowseRes.data?.directories), 'fs:browseDirectory must return currentPath and directories[]');
+
+  const vipRoleRes = await rpc(
+    serverUrl,
+    'uac:createRole',
+    [{ name: 'VIP', description: 'Pass 9E Custom Role', permissions: { storeRequest: 2, manageStoreConfig: 1 } }],
+    labelToken
+  );
+  assert.strictEqual(vipRoleRes.ok, true, 'uac:createRole VIP failed');
+  const vipDryRun = await rpc(
+    serverUrl,
+    'store:dryRun',
+    [{ service: 'lidarr', roleKey: 'vip', foreignId: 'vip-alb-1' }],
+    labelToken
+  );
+  assert.strictEqual(vipDryRun.ok, true, 'store:dryRun for custom role vip failed');
+  await rpc(serverUrl, 'uac:deleteRole', [vipRoleRes.data.id], labelToken);
+
+  const guestEnableRes = await rpc(
+    serverUrl,
+    'settings:save',
+    [{ allowGuestRoadie: true, guestRoleId: rByName.Band.id, guestRoleName: 'Band', allowWanGuestRoadie: false }],
+    labelToken
+  );
+  assert.strictEqual(guestEnableRes.ok, true, 'Failed enabling @guest with Band role');
+  const guestMeRes = await fetch(`${serverUrl}/api/auth/me`);
+  assert.strictEqual(guestMeRes.status, 200, 'Guest LAN GET /api/auth/me must return 200 when allowGuestRoadie=true');
+  const guestMeJson = await guestMeRes.json();
+  assert.strictEqual(guestMeJson.isGuest, true, 'Expected isGuest=true on unauthenticated LAN request');
+  assert.ok(Array.isArray(guestMeJson.roles) && guestMeJson.roles.includes('Band'), 'Expected @guest to dynamically inherit assigned Band role');
+  assert.strictEqual(guestMeJson.permissions?.storeRequest, rByName.Band.permissions.storeRequest, 'Expected @guest permissions to match assigned role');
+  await rpc(
+    serverUrl,
+    'settings:save',
+    [{ allowGuestRoadie: false, guestRoleId: null, guestRoleName: 'Roadie', allowWanGuestRoadie: false }],
+    labelToken
+  );
+
+  logPass('12. Pass 6D/8A/9B/9D/9E manageServerSettings, manageStoreConfig, @guest Dynamic Role, fs:browseDirectory, & ServarrEngine');
 
   // 13. Pass 7A Scoped App API Keys & OpenSubsonic /rest/* Adapter
   const mintedKeyRes = await rpc(

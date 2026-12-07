@@ -54,6 +54,7 @@ import {
   ServerSystemSubTabId,
 } from '../config/preferencesRegistry';
 import { GenreMapTab } from './GenreMapTab';
+import { DirectoryPickerModal } from './DirectoryPickerModal';
 import {
   DEFAULT_EGENIUS_COLUMNS,
   DEFAULT_LIBRARY_COLUMNS,
@@ -77,6 +78,7 @@ interface PreferencesModalProps {
   onRescanLibrary?: () => void;
   onDevicesChanged?: () => void;
   onOpenUac?: () => void;
+  onOpenStoreConfigurator?: () => void;
   onProfileUpdated?: () => void;
   onSignedOut?: () => void;
   onRequestSignIn?: (serverUrl?: string, authInfo?: RemoteAuthInfo | null) => void;
@@ -87,29 +89,8 @@ interface PreferencesModalProps {
 const API_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'listenbrainzToken',
   'listenbrainzUsername',
-  'lidarrUrl',
-  'lidarrApiKey',
-  'lidarrQualityProfileId',
-  'lidarrMetadataProfileId',
-  'lidarrRootFolderPath',
-  'radarrUrl',
-  'radarrApiKey',
-  'radarrQualityProfileId',
-  'radarrRootFolderPath',
-  'sonarrUrl',
-  'sonarrApiKey',
-  'sonarrQualityProfileId',
-  'sonarrRootFolderPath',
-  'tmdbApiKey',
-  'tvdbApiKey',
-  'lastfmApiKey',
-  'theAudioDbApiKey',
   'plexUrl',
   'plexToken',
-  'audiobookshelfUrl',
-  'audiobookshelfToken',
-  'chaptarrUrl',
-  'chaptarrApiKey',
   'immichUrl',
   'immichApiKey',
 ];
@@ -147,6 +128,9 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'authGateEnabled',
   'authMode',
   'allowGuestRoadie',
+  'allowWanGuestRoadie',
+  'guestRoleId',
+  'guestRoleName',
   'openSubsonicEnabled',
   'authentikIssuerUrl',
   'authentikClientId',
@@ -189,6 +173,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   onRescanLibrary,
   onDevicesChanged,
   onOpenUac,
+  onOpenStoreConfigurator,
   onProfileUpdated,
   onSignedOut,
   onRequestSignIn,
@@ -199,6 +184,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [devicesSubTab, setDevicesSubTab] = useState<DevicesSubTabId>('connectedPlayers');
   const [librarySubTab, setLibrarySubTab] = useState<LibraryCacheSubTabId>('pathsShares');
   const [serverSubTab, setServerSubTab] = useState<ServerSystemSubTabId>('hostMedia');
+  const [dirPicker, setDirPicker] = useState<{
+    field: keyof AppSettings;
+    title: string;
+    target: 'local' | 'serverHost';
+    initialPath: string;
+  } | null>(null);
 
   const [registeredDevices, setRegisteredDevices] = useState<any[]>([]);
   const [binaryStatus, setBinaryStatus] = useState<any>(null);
@@ -686,6 +677,14 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     title: string,
     target: 'local' | 'serverHost' = 'local'
   ) => {
+    const initialPath =
+      target === 'serverHost'
+        ? String((serverHostForm as any)[field] || '')
+        : String((form as any)[field] || '');
+    if (!hasElectronBridge || (isRemoteClient && target === 'serverHost')) {
+      setDirPicker({ field, title, target, initialPath });
+      return;
+    }
     const selected = await invokeRpc<string | null>('dialog:selectDirectory', title);
     if (!selected) return;
     if (target === 'serverHost') {
@@ -907,15 +906,13 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 placeholder={row.placeholder}
                 onChange={(e) => onChangeField(row.key, e.target.value as any)}
               />
-              {!useRemoteRpc && (
-                <button
-                  type="button"
-                  className="aqua-btn"
-                  onClick={() => void browseDirectory(row.key, `Select ${row.label}`, scope)}
-                >
-                  Browse...
-                </button>
-              )}
+              <button
+                type="button"
+                className="aqua-btn"
+                onClick={() => void browseDirectory(row.key, `Select ${row.label}`, scope)}
+              >
+                Browse...
+              </button>
             </div>
           </div>
         ))}
@@ -3062,152 +3059,27 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 {renderTestBadge('listenbrainz')}
               </div>
 
-              {[
-                {
-                  id: 'lidarr' as const,
-                  title: 'Lidarr (Music Store Request Gateway)',
-                  urlKey: 'lidarrUrl' as const,
-                  apiKey: 'lidarrApiKey' as const,
-                  profileKey: 'lidarrQualityProfileId' as const,
-                  rootKey: 'lidarrRootFolderPath' as const,
-                },
-                {
-                  id: 'radarr' as const,
-                  title: 'Radarr (Movie Store Request Gateway)',
-                  urlKey: 'radarrUrl' as const,
-                  apiKey: 'radarrApiKey' as const,
-                  profileKey: 'radarrQualityProfileId' as const,
-                  rootKey: 'radarrRootFolderPath' as const,
-                },
-                {
-                  id: 'sonarr' as const,
-                  title: 'Sonarr (TV Series Store Request Gateway)',
-                  urlKey: 'sonarrUrl' as const,
-                  apiKey: 'sonarrApiKey' as const,
-                  profileKey: 'sonarrQualityProfileId' as const,
-                  rootKey: 'sonarrRootFolderPath' as const,
-                },
-              ].map((srv) => (
-                <div key={srv.id} className="aqua-group-box">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <strong>{srv.title}</strong>
-                    <button type="button" className="aqua-btn" onClick={() => void runTest(srv.id)}>
-                      <Activity size={13} /> Test Connection
-                    </button>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1.3fr 0.6fr 1fr', gap: 8 }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Server URL:</label>
-                      <input
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={apiForm[srv.urlKey]}
-                        onChange={(e) => updateApiField(srv.urlKey, e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>API Key:</label>
-                      <input
-                        type="password"
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={apiForm[srv.apiKey]}
-                        onChange={(e) => updateApiField(srv.apiKey, e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Quality ID:</label>
-                      <input
-                        type="number"
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={apiForm[srv.profileKey]}
-                        onChange={(e) => updateApiField(srv.profileKey, Number(e.target.value))}
-                      />
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600 }}>Root Folder:</label>
-                      <input
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        placeholder="Auto-detected"
-                        value={apiForm[srv.rootKey]}
-                        onChange={(e) => updateApiField(srv.rootKey, e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  {renderTestBadge(srv.id)}
-                </div>
-              ))}
-
               <div className="aqua-group-box">
-                <strong style={{ display: 'block', marginBottom: 8 }}>
-                  Chart &amp; Discovery APIs (TMDB, TVDB, Last.fm, TheAudioDB)
-                </strong>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 10 }}>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <label style={{ fontSize: 11, fontWeight: 600 }}>TMDB API Key:</label>
-                      <button type="button" className="aqua-btn" style={{ padding: '1px 6px' }} onClick={() => void runTest('tmdb')}>
-                        Test TMDB
-                      </button>
-                    </div>
-                    <input
-                      type="password"
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      value={apiForm.tmdbApiKey}
-                      onChange={(e) => updateApiField('tmdbApiKey', e.target.value)}
-                    />
-                    {renderTestBadge('tmdb')}
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <label style={{ fontSize: 11, fontWeight: 600 }}>TVDB v4 API Key:</label>
-                      <button type="button" className="aqua-btn" style={{ padding: '1px 6px' }} onClick={() => void runTest('tvdb')}>
-                        Test TVDB
-                      </button>
-                    </div>
-                    <input
-                      type="password"
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      value={apiForm.tvdbApiKey}
-                      onChange={(e) => updateApiField('tvdbApiKey', e.target.value)}
-                    />
-                    {renderTestBadge('tvdb')}
-                  </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+                  <strong>rTunes Store Acquisition &amp; Discovery Gateways</strong>
+                  {onOpenStoreConfigurator && (
+                    <button
+                      type="button"
+                      className="aqua-btn primary"
+                      onClick={() => onOpenStoreConfigurator()}
+                    >
+                      Open Store Configurator →
+                    </button>
+                  )}
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      Last.fm API Key (Multi-Source Charts &amp; Play Counts):
-                    </label>
-                    <input
-                      type="password"
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      value={apiForm.lastfmApiKey || ''}
-                      onChange={(e) => updateApiField('lastfmApiKey', e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      TheAudioDB API Key (Default public tier: 123):
-                    </label>
-                    <input
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      value={apiForm.theAudioDbApiKey || '123'}
-                      onChange={(e) => updateApiField('theAudioDbApiKey', e.target.value)}
-                    />
-                  </div>
-                </div>
+                <p style={{ margin: 0, fontSize: 11, color: '#475569' }}>
+                  Lidarr, Radarr, Sonarr, Audiobookshelf, Chaptarr, and discovery chart API keys (TMDB, TVDB, Last.fm, TheAudioDB) are managed alongside role quotas and root folders in <strong>Store Configurator</strong>.
+                </p>
               </div>
 
               <div className="aqua-group-box">
                 <strong style={{ display: 'block', marginBottom: 8 }}>
-                  Homelab Media &amp; Store Servers (Audiobookshelf, Chaptarr, Plex, Immich)
+                  Homelab Media Servers (Plex, Immich)
                 </strong>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div>
@@ -3228,62 +3100,6 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       style={{ width: '100%' }}
                       value={apiForm.plexToken || ''}
                       onChange={(e) => updateApiField('plexToken', e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 3 }}>
-                      <label style={{ fontSize: 11, fontWeight: 600 }}>Audiobookshelf URL:</label>
-                      <button type="button" className="aqua-btn" style={{ padding: '1px 6px' }} onClick={() => void runTest('audiobookshelf')}>
-                        Test ABS
-                      </button>
-                    </div>
-                    <input
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      placeholder="http://192.168.1.50:13378"
-                      value={apiForm.audiobookshelfUrl || ''}
-                      onChange={(e) => updateApiField('audiobookshelfUrl', e.target.value)}
-                    />
-                    {renderTestBadge('audiobookshelf')}
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
-                      Audiobookshelf API Token:
-                    </label>
-                    <input
-                      type="password"
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      value={apiForm.audiobookshelfToken || ''}
-                      onChange={(e) => updateApiField('audiobookshelfToken', e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 3 }}>
-                      <label style={{ fontSize: 11, fontWeight: 600 }}>Chaptarr / eBooks URL:</label>
-                      <button type="button" className="aqua-btn" style={{ padding: '1px 6px' }} onClick={() => void runTest('chaptarr')}>
-                        Test Chaptarr
-                      </button>
-                    </div>
-                    <input
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      placeholder="http://192.168.1.50:8787"
-                      value={apiForm.chaptarrUrl || ''}
-                      onChange={(e) => updateApiField('chaptarrUrl', e.target.value)}
-                    />
-                    {renderTestBadge('chaptarr')}
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
-                      Chaptarr API Key:
-                    </label>
-                    <input
-                      type="password"
-                      className="aqua-input"
-                      style={{ width: '100%' }}
-                      value={apiForm.chaptarrApiKey || ''}
-                      onChange={(e) => updateApiField('chaptarrApiKey', e.target.value)}
                     />
                   </div>
                   <div>
@@ -3581,7 +3397,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                       {canManageUac && onOpenUac && (
                         <button type="button" className="aqua-btn primary" onClick={() => onOpenUac()}>
-                          Manage Users, Roles &amp; Approvals...
+                          Manage Users &amp; Roles...
                         </button>
                       )}
                       {serverHostForm.authMode === 'authentik' && (
@@ -3621,21 +3437,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                       onChange={(e) => updateServerHostField('authMode', e.target.value as AuthMode)}
                     >
                       <option value="standalone">Standalone / Open (No login gate)</option>
-                      <option value="local-accounts">Multi-User Local Accounts (Label / Manager / Band / Roadie + Roles)</option>
+                      <option value="local-accounts">Multi-User Local Accounts (Dynamic Roles + @guest)</option>
                       <option value="local-pin">Local Access PIN (Salted scrypt + Bearer Token)</option>
                       <option value="authentik">Authentik SSO + Homelab Gateway (OAuth2 PKCE JWT)</option>
                       <option value="proxy-headers">Reverse Proxy Trusted Header (Traefik / Nginx / Authentik ForwardAuth)</option>
                     </select>
                   </div>
-
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginBottom: 8 }}>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(serverHostForm.allowGuestRoadie)}
-                      onChange={(e) => updateServerHostField('allowGuestRoadie', e.target.checked)}
-                    />
-                    <span>Allow unauthenticated Guest LAN playback with Roadie (read-only) permissions</span>
-                  </label>
 
                   <div style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 6, background: 'rgba(255,255,255,0.6)', border: '1px solid #c3ccd9' }}>
                     <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginBottom: 6 }}>
@@ -3676,7 +3483,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
                   {serverHostForm.authMode === 'local-accounts' && (
                     <div className="aqua-banner info">
-                      Multi-user local accounts, roles, and pending upload/store approvals are managed in <strong>Access Control</strong>.
+                      Multi-user local accounts, roles, and the built-in <code>@guest</code> system user are managed in <strong>Access Control</strong>.
                     </div>
                   )}
 
@@ -4012,6 +3819,22 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           </div>
         </div>
       </div>
+      {dirPicker && (
+        <DirectoryPickerModal
+          title={dirPicker.title}
+          initialPath={dirPicker.initialPath}
+          useRemoteRpc={isRemoteClient && dirPicker.target === 'serverHost' && hasElectronBridge}
+          onClose={() => setDirPicker(null)}
+          onSelect={(selectedPath) => {
+            if (dirPicker.target === 'serverHost') {
+              updateServerHostField(dirPicker.field, selectedPath as any);
+            } else {
+              updateField(dirPicker.field, selectedPath as any);
+            }
+            setDirPicker(null);
+          }}
+        />
+      )}
     </div>
   );
 };

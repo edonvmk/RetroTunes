@@ -2,12 +2,13 @@ import { emitPendingApprovalsUpdate, getCoreDb, getStoreDb, getVideoDb } from '.
 import { AppSettings, getSettings } from './settings';
 import { getAuthState } from './authOidc';
 import { CallerContext, ForbiddenError, getCallerContext } from './auth/callerContext';
-import { resolvePersonalListenBrainzCredentials } from './auth/rbac';
+import { getUserById, resolvePersonalListenBrainzCredentials } from './auth/rbac';
 import { logger } from './logger';
 import {
   getStoreConfiguratorState,
   resolveCallerStoreRoleKey,
   checkUserStoreQuota,
+  resolveOrCreateServarrTagIds,
 } from './servarrEngine';
 
 export type StoreMediaType = 'album' | 'movie' | 'series' | 'audiobook' | 'book';
@@ -1077,10 +1078,12 @@ export async function searchStoreCatalog(
 }
 
 async function dispatchStoreRequestExternal(
-  item: StoreCatalogItem
+  item: StoreCatalogItem,
+  requesterRoleKey = 'label'
 ): Promise<{ service: string; payloadJson: string; message: string }> {
   const settings = getSettings();
   const auth = getAuthState();
+  const cfgAll = getStoreConfiguratorState();
 
   if (settings.authMode === 'authentik' && settings.homelabGatewayUrl && auth.accessToken) {
     const gwBase = settings.homelabGatewayUrl.replace(/\/+$/, '');
@@ -1134,17 +1137,31 @@ async function dispatchStoreRequestExternal(
       throw new Error(`Could not find matching release metadata for "${item.title}" by ${item.subtitle}.`);
     }
 
+    const svcCfg = cfgAll.lidarr;
+    const binding = svcCfg.roleBindings[requesterRoleKey] || svcCfg.roleBindings.band;
+    const resolvedRoot = rootFolder || svcCfg.rootFolderPath || '/music';
+    const qualityId = binding?.qualityProfileId || settings.lidarrQualityProfileId || 1;
+    const metaId = svcCfg.metadataProfileId || settings.lidarrMetadataProfileId || 1;
+    const tagLabels = [
+      svcCfg.autoTag || 'rtunes',
+      ...(svcCfg.appendRoleTag ? [`${svcCfg.autoTag || 'rtunes'}-${requesterRoleKey}`] : []),
+    ].filter(Boolean);
+    const tagIds = await resolveOrCreateServarrTagIds('lidarr', tagLabels);
+
     const artistPayload = (basePayload.artist as Record<string, unknown>) || {};
     const postBody = {
       ...basePayload,
       monitored: true,
-      addOptions: { searchForNewAlbum: true },
+      addOptions: svcCfg.scopeSingleAlbum && item.foreignId
+        ? { monitor: 'none', albumsToMonitor: [item.foreignId], searchForMissingAlbums: true }
+        : { searchForNewAlbum: true },
       artist: {
         ...artistPayload,
-        qualityProfileId: settings.lidarrQualityProfileId || 1,
-        metadataProfileId: settings.lidarrMetadataProfileId || 1,
-        rootFolderPath: rootFolder,
+        qualityProfileId: qualityId,
+        metadataProfileId: metaId,
+        rootFolderPath: resolvedRoot,
         monitored: true,
+        ...(tagIds.length > 0 ? { tags: tagIds } : {}),
       },
     };
 
@@ -1226,12 +1243,23 @@ async function dispatchStoreRequestExternal(
       throw new Error(`Could not resolve movie "${item.title}" in catalog.`);
     }
 
+    const svcCfg = cfgAll.radarr;
+    const binding = svcCfg.roleBindings[requesterRoleKey] || svcCfg.roleBindings.band;
+    const resolvedRoot = rootFolder || svcCfg.rootFolderPath || '/movies';
+    const qualityId = binding?.qualityProfileId || settings.radarrQualityProfileId || 1;
+    const tagLabels = [
+      svcCfg.autoTag || 'rtunes',
+      ...(svcCfg.appendRoleTag ? [`${svcCfg.autoTag || 'rtunes'}-${requesterRoleKey}`] : []),
+    ].filter(Boolean);
+    const tagIds = await resolveOrCreateServarrTagIds('radarr', tagLabels);
+
     const postBody = {
       ...basePayload,
-      qualityProfileId: settings.radarrQualityProfileId || 1,
-      rootFolderPath: rootFolder,
+      qualityProfileId: qualityId,
+      rootFolderPath: resolvedRoot,
       monitored: true,
       addOptions: { searchForMovie: true },
+      ...(tagIds.length > 0 ? { tags: tagIds } : {}),
     };
 
     const postRes = await fetch(`${base}/api/v3/movie`, {
@@ -1313,14 +1341,25 @@ async function dispatchStoreRequestExternal(
       throw new Error(`Could not resolve series "${item.title}" in catalog.`);
     }
 
+    const svcCfg = cfgAll.sonarr;
+    const binding = svcCfg.roleBindings[requesterRoleKey] || svcCfg.roleBindings.band;
+    const resolvedRoot = rootFolder || svcCfg.rootFolderPath || '/tv';
+    const qualityId = binding?.qualityProfileId || settings.sonarrQualityProfileId || 1;
+    const tagLabels = [
+      svcCfg.autoTag || 'rtunes',
+      ...(svcCfg.appendRoleTag ? [`${svcCfg.autoTag || 'rtunes'}-${requesterRoleKey}`] : []),
+    ].filter(Boolean);
+    const tagIds = await resolveOrCreateServarrTagIds('sonarr', tagLabels);
+
     const postBody = {
       ...basePayload,
-      qualityProfileId: settings.sonarrQualityProfileId || 1,
+      qualityProfileId: qualityId,
       languageProfileId: 1,
-      rootFolderPath: rootFolder,
+      rootFolderPath: resolvedRoot,
       monitored: true,
       seasonFolder: true,
       addOptions: { searchForMissingEpisodes: true },
+      ...(tagIds.length > 0 ? { tags: tagIds } : {}),
     };
 
     const postRes = await fetch(`${base}/api/v3/series`, {
@@ -1508,9 +1547,10 @@ export async function requestStoreItem(item: StoreCatalogItem): Promise<{
 
   const serviceKey =
     item.mediaType === 'album' ? 'lidarr' : item.mediaType === 'movie' ? 'radarr' : item.mediaType === 'series' ? 'sonarr' : null;
-  if (serviceKey && caller.userId !== null) {
-    const roleKey = resolveCallerStoreRoleKey(caller);
-    const binding = getStoreConfiguratorState()[serviceKey].roleBindings[roleKey];
+  const serviceBindings = serviceKey ? getStoreConfiguratorState()[serviceKey].roleBindings : undefined;
+  const callerRoleKey = resolveCallerStoreRoleKey(caller, serviceBindings);
+  if (serviceKey && serviceBindings && caller.userId !== null) {
+    const binding = serviceBindings[callerRoleKey] || serviceBindings.band;
     const quota = checkUserStoreQuota(caller.userId, binding);
     if (!quota.allowed) {
       throw new ForbiddenError(
@@ -1559,7 +1599,7 @@ export async function requestStoreItem(item: StoreCatalogItem): Promise<{
       return { ok: true, queuedForApproval: true, requestId, message: msg };
     }
 
-    const dispatched = await dispatchStoreRequestExternal(item);
+    const dispatched = await dispatchStoreRequestExternal(item, callerRoleKey);
     getStoreDb()
       .prepare(
         `INSERT INTO store_requests (
@@ -1601,7 +1641,26 @@ export async function approvePendingStoreRequest(
   if (!item?.mediaType || !item?.title) {
     throw new Error(`Store request #${id} is missing staged request item payload.`);
   }
-  const dispatched = await dispatchStoreRequestExternal(item);
+  let requesterRoleKey = 'band';
+  const reqUser = row.requested_by_user_id ? getUserById(Number(row.requested_by_user_id)) : null;
+  if (reqUser) {
+    const svcKey = item.mediaType === 'album' ? 'lidarr' : item.mediaType === 'movie' ? 'radarr' : item.mediaType === 'series' ? 'sonarr' : null;
+    const bindings = svcKey ? getStoreConfiguratorState()[svcKey].roleBindings : undefined;
+    requesterRoleKey = resolveCallerStoreRoleKey(
+      {
+        userId: reqUser.id,
+        username: reqUser.username,
+        displayName: reqUser.displayName,
+        roles: reqUser.roles.map((r) => r.name),
+        isSuperAdmin: reqUser.roles.some((r) => r.isSuperAdmin),
+        isGuest: false,
+        authSource: 'local',
+        permissions: reqUser.effectivePermissions,
+      },
+      bindings
+    );
+  }
+  const dispatched = await dispatchStoreRequestExternal(item, requesterRoleKey);
   db.prepare(
     `UPDATE store_requests SET
        status = 'requested',

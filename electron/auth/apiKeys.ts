@@ -75,15 +75,24 @@ function parseScopesJson(raw: string | null | undefined): ApiKeyScope[] {
   }
 }
 
+/**
+ * Filters requested API key scopes against the caller's live permissions.
+ * @param requested Requested scopes array from client.
+ * @param caller Resolved CallerContext for the token owner.
+ * @returns Sanitized subset of allowed scopes.
+ * @calledBy `rpcHandlers.ts` (`apikeys:createMine`)
+ */
 export function sanitizeRequestedScopes(
   requested: string[] | undefined,
   caller: CallerContext
 ): ApiKeyScope[] {
-  const isRoadieOnly =
+  const isReadOnlyRole =
     !caller.isSuperAdmin &&
-    caller.roles.length > 0 &&
-    caller.roles.every((r) => r.toLowerCase() === 'roadie');
-  const allowedPool = isRoadieOnly ? ROADIE_ALLOWED_SCOPES : ALL_API_KEY_SCOPES;
+    caller.permissions.manageApiKeys < 1 &&
+    caller.permissions.storeRequest < 1 &&
+    caller.permissions.mediaUpload < 1 &&
+    caller.permissions.playlists < 1;
+  const allowedPool = isReadOnlyRole ? ROADIE_ALLOWED_SCOPES : ALL_API_KEY_SCOPES;
   const source =
     Array.isArray(requested) && requested.length > 0
       ? requested

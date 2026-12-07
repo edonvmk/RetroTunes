@@ -100,7 +100,7 @@ export const PREFERENCES_REGISTRY: PreferencesTabSpec[] = [
   },
   {
     id: 'storeApis',
-    label: 'Store & APIs',
+    label: 'Integrations',
     scope: 'server_admin',
     allowedModes: ['standalone', 'remote-client', 'desktop-server', 'headless-server'],
     requiredPermission: 'manageApiKeys',

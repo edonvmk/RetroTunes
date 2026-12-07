@@ -64,6 +64,7 @@ const ZERO_PERMISSIONS: RolePermissions = {
   rebuildDb: 0,
   manageApiKeys: 0,
   manageServerSettings: 0,
+  manageStoreConfig: 0,
   viewServerLogs: 0,
   viewRemoteRbac: 0,
   manageUac: 0,
@@ -422,6 +423,19 @@ export function updateRole(
     ? { ...LABEL_PERMISSIONS }
     : normalizePermissions(patch.permissions ? { ...existing.permissions, ...patch.permissions } : existing.permissions, existing.permissions);
 
+  if (!existing.isSuperAdmin && existing.permissions.manageUac >= 1 && nextPerms.manageUac < 1) {
+    const admins = listUsers().filter((u) => {
+      if (u.status !== 'active') return false;
+      if (u.roles.some((r) => r.isSuperAdmin)) return true;
+      const otherUac = u.roles.some((r) => r.id !== roleId && r.permissions.manageUac >= 1);
+      const overrideUac = Number(u.overrides?.manageUac || 0) >= 1;
+      return otherUac || overrideUac;
+    });
+    if (admins.length === 0) {
+      throw new ForbiddenError('Cannot revoke Manage Access Control (UAC) from the last active role with UAC admin access.');
+    }
+  }
+
   db.prepare(
     'UPDATE roles SET name = ?, description = ?, color = ?, permissions_json = ? WHERE id = ?'
   ).run(nextName, nextDesc, nextColor, JSON.stringify(nextPerms), roleId);
@@ -607,12 +621,61 @@ export async function updateUser(
   return getUserById(userId)!;
 }
 
+function countOtherActiveUacAdmins(excludeUserId?: number): number {
+  const users = listUsers();
+  let count = 0;
+  for (const u of users) {
+    if (u.status !== 'active') continue;
+    if (excludeUserId !== undefined && u.id === excludeUserId) continue;
+    const isAdmin = u.roles.some((r) => r.isSuperAdmin) || u.effectivePermissions.manageUac >= 1;
+    if (isAdmin) count++;
+  }
+  return count;
+}
+
+/**
+ * Resolves the active role permissions and role name for passwordless `@guest` sessions.
+ * @param guestRoleId Optional explicit role ID from settings.
+ * @param guestRoleName Optional role name fallback (defaults to `'Roadie'`).
+ * @returns Effective `{ permissions, roleName }` from `users.sqlite -> roles`, falling back to `ROADIE_PERMISSIONS`.
+ * @calledBy `electron/server.ts` (`resolveRequestCaller`)
+ * @calls `getUsersDb()`, `mapRoleRow()`
+ */
+export function resolveGuestRoleContext(
+  guestRoleId?: number | null,
+  guestRoleName?: string
+): { permissions: RolePermissions; roleName: string } {
+  try {
+    ensureRbacSeeded();
+    const db = getUsersDb();
+    let row = guestRoleId
+      ? db.prepare('SELECT * FROM roles WHERE id = ?').get(guestRoleId)
+      : undefined;
+    if (!row) {
+      const targetName = (guestRoleName || 'Roadie').trim() || 'Roadie';
+      row = db
+        .prepare('SELECT * FROM roles WHERE LOWER(name) = LOWER(?)')
+        .get(targetName);
+    }
+    if (row) {
+      const mapped = mapRoleRow(row);
+      return { permissions: mapped.permissions, roleName: mapped.name };
+    }
+  } catch {
+    // Fallback safely to read-only Roadie permissions
+  }
+  return { permissions: { ...ROADIE_PERMISSIONS }, roleName: 'Roadie' };
+}
+
 export function deleteUser(userId: number): { ok: boolean } {
   const db = getUsersDb();
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
   if (!existing) throw new Error(`User #${userId} not found.`);
   if (existing.status === 'active' && isUserSuperAdmin(userId) && countActiveSuperAdminUsers(userId) === 0) {
     throw new ForbiddenError('Cannot delete the last active Label super-admin user.');
+  }
+  if (existing.status === 'active' && countOtherActiveUacAdmins(userId) === 0) {
+    throw new ForbiddenError('Cannot delete the last active Manage Access Control (UAC) administrator.');
   }
   db.transaction(() => {
     db.prepare('DELETE FROM user_play_history WHERE user_id = ?').run(userId);
@@ -645,6 +708,24 @@ export function setUserRoles(userId: number, roleIds: number[]): UserRecord {
     throw new ForbiddenError('Cannot remove the Label role from the last active super-admin user.');
   }
 
+  const keepsUacAdmin = Boolean(
+    keepsSuperAdmin ||
+      (
+        db
+          .prepare(`SELECT permissions_json FROM roles WHERE id IN (${superAdminPlaceholders})`)
+          .all(...roleIds) as Array<{ permissions_json: string }>
+      ).some((r) => {
+        try {
+          return Number(JSON.parse(r.permissions_json)?.manageUac || 0) >= 1;
+        } catch {
+          return false;
+        }
+      })
+  );
+  if (existing.status === 'active' && !keepsUacAdmin && countOtherActiveUacAdmins(userId) === 0) {
+    throw new ForbiddenError('Cannot remove Manage Access Control (UAC) from the last active UAC administrator.');
+  }
+
   db.transaction(() => {
     db.prepare('DELETE FROM user_roles WHERE user_id = ?').run(userId);
     const ins = db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)');
@@ -661,8 +742,18 @@ export function setUserOverrides(
   overrides: Partial<RolePermissions> | null
 ): UserRecord {
   const db = getUsersDb();
-  const existing = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
-  if (!existing) throw new Error(`User #${userId} not found.`);
+  const existingUser = getUserById(userId);
+  if (!existingUser) throw new Error(`User #${userId} not found.`);
+
+  if (existingUser.status === 'active' && !isUserSuperAdmin(userId)) {
+    const baseManageUac = existingUser.roles.some((r) => Number(r.permissions.manageUac || 0) >= 1) ? 1 : 0;
+    const nextManageUac =
+      overrides && overrides.manageUac !== undefined ? Number(overrides.manageUac || 0) : baseManageUac;
+    if (nextManageUac < 1 && countOtherActiveUacAdmins(userId) === 0) {
+      throw new ForbiddenError('Cannot remove Manage Access Control (UAC) from the last active UAC administrator.');
+    }
+  }
+
   if (!overrides || Object.keys(overrides).length === 0) {
     db.prepare('DELETE FROM user_permission_overrides WHERE user_id = ?').run(userId);
     return getUserById(userId)!;

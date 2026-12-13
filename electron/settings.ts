@@ -13,14 +13,16 @@ let bundledFfmpegPath = '';
 let bundledFfprobePath = '';
 try {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  bundledFfmpegPath = require('ffmpeg-static') || '';
+  const candidate = require('ffmpeg-static') || '';
+  bundledFfmpegPath = candidate && fs.existsSync(candidate) ? candidate : '';
 } catch {
   bundledFfmpegPath = '';
 }
 try {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const ffprobeStatic = require('ffprobe-static');
-  bundledFfprobePath = ffprobeStatic?.path || '';
+  const candidate = ffprobeStatic?.path || '';
+  bundledFfprobePath = candidate && fs.existsSync(candidate) ? candidate : '';
 } catch {
   bundledFfprobePath = '';
 }

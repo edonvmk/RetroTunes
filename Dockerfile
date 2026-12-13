@@ -5,18 +5,23 @@ FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+# Unique cache IDs prevent cross-stage apt lock contention with runner;
+# --force-unsafe-io skips per-file dpkg fsync() calls inside ephemeral build layers (crucial on ZFS HDDs).
+RUN --mount=type=cache,id=apt-cache-builder,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-builder,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
+    -o Dpkg::Options::="--force-unsafe-io" \
     python3 \
     make \
     g++
 
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 
+# Skip desktop postinstall/sidecar binary downloads (electron, ffmpeg-static, ffprobe-static);
+# only rebuild better-sqlite3 native bindings so edits to scripts/ never bust the npm ci layer.
 COPY package.json package-lock.json ./
-COPY scripts ./scripts
-RUN --mount=type=cache,target=/root/.npm npm ci
+RUN --mount=type=cache,id=npm-cache-builder,target=/root/.npm \
+    npm ci --ignore-scripts && npm rebuild better-sqlite3
 
 COPY tsconfig.json tsconfig.electron.json vite.config.ts index.html ./
 COPY src ./src
@@ -29,18 +34,22 @@ FROM rust:1-bookworm AS bliss-builder
 
 WORKDIR /build
 
+# Cap parallel LLVM codegen jobs to avoid OOM/swap thrashing on 4 GiB RAM Docker hosts
+ENV CARGO_BUILD_JOBS=2 \
+    CARGO_INCREMENTAL=0
+
 COPY native/bliss-analyzer/Cargo.toml ./native/bliss-analyzer/Cargo.toml
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/native/bliss-analyzer/target \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=bliss-target,target=/build/native/bliss-analyzer/target \
     mkdir -p native/bliss-analyzer/src && \
     echo 'fn main() {}' > native/bliss-analyzer/src/main.rs && \
     cargo build --release --manifest-path native/bliss-analyzer/Cargo.toml
 
 COPY native/bliss-analyzer ./native/bliss-analyzer
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/native/bliss-analyzer/target \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=bliss-target,target=/build/native/bliss-analyzer/target \
     touch native/bliss-analyzer/src/main.rs && \
     cargo build --release --manifest-path native/bliss-analyzer/Cargo.toml && \
     mkdir -p /out && \
@@ -51,9 +60,10 @@ FROM node:22-bookworm-slim AS runner
 
 WORKDIR /app
 
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=apt-cache-runner,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-runner,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
+    -o Dpkg::Options::="--force-unsafe-io" \
     ffmpeg \
     ca-certificates
 

@@ -5,23 +5,16 @@ FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
-# Unique cache IDs prevent cross-stage apt lock contention with runner;
-# --force-unsafe-io skips per-file dpkg fsync() calls inside ephemeral build layers (crucial on ZFS HDDs).
-RUN --mount=type=cache,id=apt-cache-builder,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-lib-builder,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-    -o Dpkg::Options::="--force-unsafe-io" \
-    python3 \
-    make \
-    g++
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
+    DEBIAN_FRONTEND=noninteractive
 
-ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
-
-# Skip desktop postinstall/sidecar binary downloads (electron, ffmpeg-static, ffprobe-static);
-# only rebuild better-sqlite3 native bindings so edits to scripts/ never bust the npm ci layer.
+# Skip desktop postinstall/sidecar binary downloads (electron);
+# fetch prebuilt better-sqlite3 first (falling back to apt toolchain only if missing) and static ffmpeg.
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=npm-cache-builder,target=/root/.npm \
-    npm ci --ignore-scripts && npm rebuild better-sqlite3
+    npm ci --ignore-scripts && \
+    (npm rebuild better-sqlite3 || (apt-get update && apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-unsafe-io" python3 make g++ && npm rebuild better-sqlite3)) && \
+    npm rebuild ffmpeg-static
 
 COPY tsconfig.json tsconfig.electron.json vite.config.ts index.html ./
 COPY src ./src
@@ -60,13 +53,6 @@ FROM node:22-bookworm-slim AS runner
 
 WORKDIR /app
 
-RUN --mount=type=cache,id=apt-cache-runner,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-lib-runner,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-    -o Dpkg::Options::="--force-unsafe-io" \
-    ffmpeg \
-    ca-certificates
-
 ENV NODE_ENV=production \
     DOCKER_CONTAINER=true \
     PORT=3000 \
@@ -80,7 +66,11 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-electron ./dist-electron
 COPY --from=bliss-builder /out/rtunes-sonic /usr/local/bin/rtunes-sonic
 
-RUN mkdir -p /config /media /app/.data && chmod 0777 /config /app/.data
+RUN mkdir -p /config /media /app/.data && chmod 0777 /config /app/.data && \
+    node -e "const fs=require('fs'), f=require('ffmpeg-static'), p=require('ffprobe-static').path; fs.chmodSync(f, 0o755); fs.chmodSync(p, 0o755); fs.symlinkSync(f, '/usr/bin/ffmpeg'); fs.symlinkSync(p, '/usr/bin/ffprobe');" && \
+    /usr/bin/ffmpeg -version >/dev/null && \
+    /usr/bin/ffprobe -version >/dev/null && \
+    test -x /usr/local/bin/rtunes-sonic
 
 EXPOSE 3000
 

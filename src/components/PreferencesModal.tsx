@@ -28,9 +28,12 @@ import {
   RuntimeModeInfo,
   ScrobbleQueueStats,
   ServerSidebarVisibility,
+  SmartFieldSchema,
+  SmartPlaylistSchemaResponse,
   SonicAnalysisStats,
   SonicProgressEvent,
   UserApiKeyRecord,
+  UserSmartPlaylistFieldPrefs,
 } from '../types';
 import {
   getConfiguredRemoteServerUrl,
@@ -158,6 +161,12 @@ function renderTabIcon(id: PreferencesTabId): React.ReactNode {
   }
 }
 
+/**
+ * Registry-driven Snow Leopard Aqua Preferences modal including per-user Smart Playlist
+ * filter/sort field visibility checkboxes under the General tab.
+ * @calledBy src/App.tsx
+ * @calls invokeRpc, invokeRemoteRpc, getVisiblePreferencesTabs
+ */
 export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   settings,
   runtimeInfo: initialRuntimeInfo = null,
@@ -301,6 +310,12 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   const [columnEditorProfile, setColumnEditorProfile] = useState<'library' | 'playlist' | 'egenius'>(
     'library'
   );
+  const [smartSchemaFields, setSmartSchemaFields] = useState<SmartFieldSchema[]>([]);
+  const [smartVisibleFields, setSmartVisibleFields] = useState<string[]>([]);
+  const [smartFieldsScope, setSmartFieldsScope] = useState<'user' | 'local' | 'default'>('default');
+  const [smartFieldsDirty, setSmartFieldsDirty] = useState(false);
+  const [smartFieldsSaving, setSmartFieldsSaving] = useState(false);
+  const [smartFieldFilter, setSmartFieldFilter] = useState('');
 
   useEffect(() => {
     if (initialRuntimeInfo) {
@@ -459,6 +474,37 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
     invokeRpc<SonicAnalysisStats>('indexer:getSonicStats')
       .then((st) => setSonicStats(st))
       .catch(() => {});
+    void (async () => {
+      try {
+        const schema = await invokeRpc<SmartPlaylistSchemaResponse>('smartPlaylists:getSchema');
+        const fields = Array.isArray(schema?.fields) ? schema.fields : [];
+        const defaults = Array.isArray(schema?.defaultVisibleFields)
+          ? schema.defaultVisibleFields
+          : fields.map((f) => f.name);
+        setSmartSchemaFields(fields);
+        let prefs: UserSmartPlaylistFieldPrefs | null = null;
+        try {
+          prefs = await invokeForAccountScope<UserSmartPlaylistFieldPrefs>(
+            'smartPlaylists:getUserFieldPrefs'
+          );
+        } catch {
+          try {
+            prefs = await invokeRpc<UserSmartPlaylistFieldPrefs>('smartPlaylists:getUserFieldPrefs');
+          } catch {
+            prefs = null;
+          }
+        }
+        if (prefs && Array.isArray(prefs.visibleFields) && prefs.visibleFields.length > 0) {
+          setSmartVisibleFields(prefs.visibleFields);
+          setSmartFieldsScope(prefs.scope);
+        } else {
+          setSmartVisibleFields(defaults);
+          setSmartFieldsScope('default');
+        }
+      } catch {
+        // ignore if schema endpoint unavailable
+      }
+    })();
   }, []);
 
   useEffect(() => {
@@ -602,7 +648,31 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       dockerServerUrl: normalizeServerUrl(raw.dockerServerUrl),
     };
     delete payload.remoteServerToken;
+    delete payload.smartPlaylistVisibleFields;
     return payload;
+  };
+
+  const persistSmartPlaylistFieldPrefs = async (nextFields: string[] | null): Promise<boolean> => {
+    setSmartFieldsSaving(true);
+    try {
+      const saved = await invokeForAccountScope<UserSmartPlaylistFieldPrefs>(
+        'smartPlaylists:saveUserFieldPrefs',
+        nextFields
+      );
+      setSmartVisibleFields(saved.visibleFields);
+      setSmartFieldsScope(saved.scope);
+      setSmartFieldsDirty(false);
+      return true;
+    } catch (err) {
+      setStatusBanner(
+        `Could not save Smart Playlist field preferences: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return false;
+    } finally {
+      setSmartFieldsSaving(false);
+    }
   };
 
   const handleProbeRemoteServer = async (urlOverride?: string) => {
@@ -767,6 +837,10 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       }
       resetSharedEventSource();
       onSaved(updated);
+
+      if (smartFieldsDirty && !callerMe?.isGuest) {
+        await persistSmartPlaylistFieldPrefs(smartVisibleFields);
+      }
 
       if (
         remoteServerForm &&
@@ -1892,6 +1966,188 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   </div>
                 );
               })()}
+
+              <div className="aqua-group-box">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    marginBottom: 8,
+                  }}
+                >
+                  <div>
+                    <strong>Smart Playlist Filter &amp; Sort Fields</strong>
+                    <div style={{ fontSize: 11, color: '#475569' }}>
+                      Choose which introspected database fields appear in Smart Playlist Filter and Sort By dropdowns
+                      {smartFieldsScope === 'user'
+                        ? ' (saved per-user on server).'
+                        : smartFieldsScope === 'local'
+                        ? ' (saved locally on this host).'
+                        : ' (using default field set).'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      className="aqua-input"
+                      style={{ width: 150, fontSize: 11 }}
+                      placeholder="Filter DB fields..."
+                      value={smartFieldFilter}
+                      onChange={(e) => setSmartFieldFilter(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      disabled={callerMe?.isGuest || smartSchemaFields.length === 0}
+                      onClick={() => {
+                        setSmartVisibleFields(smartSchemaFields.map((f) => f.name));
+                        setSmartFieldsDirty(true);
+                      }}
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      className="aqua-btn"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      disabled={callerMe?.isGuest || smartFieldsSaving}
+                      onClick={async () => {
+                        const ok = await persistSmartPlaylistFieldPrefs(null);
+                        if (ok) {
+                          setStatusBanner('Reset Smart Playlist fields to defaults.');
+                        }
+                      }}
+                    >
+                      Reset Defaults
+                    </button>
+                    <button
+                      type="button"
+                      className="aqua-btn primary"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      disabled={callerMe?.isGuest || smartFieldsSaving || !smartFieldsDirty}
+                      onClick={async () => {
+                        const ok = await persistSmartPlaylistFieldPrefs(smartVisibleFields);
+                        if (ok) {
+                          setStatusBanner(
+                            `Saved ${smartVisibleFields.length} visible Smart Playlist fields.`
+                          );
+                        }
+                      }}
+                    >
+                      {smartFieldsSaving ? 'Saving...' : 'Save Fields'}
+                    </button>
+                  </div>
+                </div>
+
+                {callerMe?.isGuest && (
+                  <div className="aqua-banner info" style={{ marginBottom: 8 }}>
+                    Sign in to customize and persist your personal Smart Playlist field visibility preferences.
+                  </div>
+                )}
+
+                {smartSchemaFields.length === 0 ? (
+                  <div style={{ fontSize: 11, color: '#64748b' }}>
+                    Loading track database schema...
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))',
+                      gap: 6,
+                      maxHeight: 220,
+                      overflowY: 'auto',
+                      padding: 2,
+                    }}
+                  >
+                    {smartSchemaFields
+                      .filter((f) => {
+                        const q = smartFieldFilter.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          f.label.toLowerCase().includes(q) ||
+                          f.name.toLowerCase().includes(q) ||
+                          f.dataType.toLowerCase().includes(q)
+                        );
+                      })
+                      .map((field) => {
+                        const checked = smartVisibleFields.includes(field.name);
+                        return (
+                          <label
+                            key={field.name}
+                            title={`Column: ${field.name} (${field.sqliteType} → ${field.dataType})`}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 6,
+                              fontSize: 11,
+                              padding: '4px 8px',
+                              background: '#ffffff',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: 5,
+                              cursor: callerMe?.isGuest ? 'not-allowed' : 'pointer',
+                              opacity: callerMe?.isGuest ? 0.65 : 1,
+                            }}
+                          >
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={Boolean(callerMe?.isGuest)}
+                                checked={checked}
+                                onChange={(e) => {
+                                  const isChecked = e.target.checked;
+                                  setSmartVisibleFields((prev) => {
+                                    if (isChecked) {
+                                      return prev.includes(field.name)
+                                        ? prev
+                                        : [...prev, field.name];
+                                    }
+                                    const next = prev.filter((n) => n !== field.name);
+                                    return next.length > 0 ? next : prev;
+                                  });
+                                  setSmartFieldsDirty(true);
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontWeight: 600,
+                                  color: '#1e293b',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {field.label}
+                              </span>
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                color: '#64748b',
+                                fontFamily: 'var(--font-mono)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {field.dataType}
+                            </span>
+                          </label>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
             </>
           )}
 

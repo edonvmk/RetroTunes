@@ -6,9 +6,96 @@ import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
 import { getAppDataPath, getSafeStorage } from '../runtimeBus';
 import { encryptSecret, decryptSecret, isEncryptedSecret } from '../auth/secretVault';
-import { PlatformDriver, ShareMountParams } from './types';
+import { logger } from '../logger';
+import { CpuQuotaInfo, PlatformDriver, ShareMountParams } from './types';
 
 const execFileAsync = promisify(execFile);
+let lastLoggedCpuSignature = '';
+
+function readTrimmedFile(filePath: string): string | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return fs.readFileSync(filePath, 'utf8').trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse a Linux cpuset list string (e.g. "0-3", "0,2,4-5") into a positive core count.
+ * @calledBy electron/platform/linux.ts (linuxDriver.getCpuQuotaInfo)
+ * @calls Number.isInteger
+ */
+export function parseCpuSetCount(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let total = 0;
+  for (const part of trimmed.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token.includes('-')) {
+      const bounds = token.split('-');
+      if (bounds.length !== 2) return null;
+      const start = Number(bounds[0]);
+      const end = Number(bounds[1]);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+        return null;
+      }
+      total += end - start + 1;
+      continue;
+    }
+    const cpuId = Number(token);
+    if (!Number.isInteger(cpuId) || cpuId < 0) return null;
+    total += 1;
+  }
+  return total > 0 ? total : null;
+}
+
+function readCgroupQuotaCores(hostCores: number): { cores: number; source: 'cgroup-v2' | 'cgroup-v1' } | null {
+  // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+  const cpuMax = readTrimmedFile('/sys/fs/cgroup/cpu.max');
+  if (cpuMax) {
+    const parts = cpuMax.split(/\s+/);
+    if (parts.length >= 2 && parts[0] !== 'max') {
+      const quota = Number(parts[0]);
+      const period = Number(parts[1]);
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+        return {
+          cores: Math.max(1, Math.min(hostCores, Math.floor(quota / period))),
+          source: 'cgroup-v2',
+        };
+      }
+    }
+  }
+
+  // cgroup v1 fallback: cpu.cfs_quota_us / cpu.cfs_period_us
+  for (const dir of ['/sys/fs/cgroup/cpu', '/sys/fs/cgroup/cpu,cpuacct']) {
+    const quotaRaw = readTrimmedFile(path.join(dir, 'cpu.cfs_quota_us'));
+    const periodRaw = readTrimmedFile(path.join(dir, 'cpu.cfs_period_us'));
+    if (quotaRaw === null || periodRaw === null) continue;
+    const quota = Number(quotaRaw);
+    const period = Number(periodRaw);
+    if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+      return {
+        cores: Math.max(1, Math.min(hostCores, Math.floor(quota / period))),
+        source: 'cgroup-v1',
+      };
+    }
+  }
+
+  return null;
+}
+
+function readCpusetCores(hostCores: number): number | null {
+  const raw =
+    readTrimmedFile('/sys/fs/cgroup/cpuset.cpus.effective') ??
+    readTrimmedFile('/sys/fs/cgroup/cpuset/cpuset.effective_cpus') ??
+    readTrimmedFile('/sys/fs/cgroup/cpuset/cpuset.cpus');
+  if (!raw) return null;
+  const parsed = parseCpuSetCount(raw);
+  if (parsed === null) return null;
+  return Math.max(1, Math.min(hostCores, parsed));
+}
 
 function getFallbackSecretPath(service: string, account: string): string {
   const dir = path.join(getAppDataPath(), 'secrets');
@@ -32,6 +119,56 @@ export const linuxDriver: PlatformDriver = {
 
   getMtpBinaryName() {
     return 'rtunes-mtp';
+  },
+
+  /**
+   * Resolve container-aware CPU core quota information on Linux via cgroup v2, cgroup v1, and cpuset files.
+   * @calledBy electron/platform/index.ts, electron/cli.ts, linuxDriver.getAvailableCpuCores
+   * @calls os.cpus, readCgroupQuotaCores, readCpusetCores, logger.info, logger.debug
+   */
+  getCpuQuotaInfo(): CpuQuotaInfo {
+    const hostCores = Math.max(1, os.cpus()?.length || 1);
+    const quotaInfo = readCgroupQuotaCores(hostCores);
+    const cpusetCores = readCpusetCores(hostCores);
+
+    let availableCores = hostCores;
+    let source = 'host';
+
+    if (quotaInfo) {
+      availableCores = Math.min(availableCores, quotaInfo.cores);
+      source = quotaInfo.source;
+    }
+    if (cpusetCores !== null && cpusetCores < availableCores) {
+      availableCores = cpusetCores;
+      source = quotaInfo ? `${quotaInfo.source}+cpuset` : 'cpuset';
+    }
+
+    const info: CpuQuotaInfo = {
+      availableCores: Math.max(1, Math.min(hostCores, availableCores)),
+      hostCores,
+      source,
+    };
+
+    const sig = `${info.availableCores}:${info.hostCores}:${info.source}`;
+    if (sig !== lastLoggedCpuSignature) {
+      lastLoggedCpuSignature = sig;
+      if (info.source !== 'host') {
+        logger.info('SYSTEM', 'Resolved container CPU core limit', info, undefined, 'platform');
+      } else {
+        logger.debug('SYSTEM', 'Resolved host CPU core count', info, undefined, 'platform');
+      }
+    }
+
+    return info;
+  },
+
+  /**
+   * Return effective available CPU cores on Linux, clamped by cgroup quota and cpuset pinning.
+   * @calledBy electron/platform/index.ts, electron/cli.ts
+   * @calls linuxDriver.getCpuQuotaInfo
+   */
+  getAvailableCpuCores(): number {
+    return this.getCpuQuotaInfo().availableCores;
   },
 
   setSecret(service: string, account: string, secret: string): boolean {

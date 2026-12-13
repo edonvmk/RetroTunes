@@ -4,9 +4,11 @@ import path from 'path';
 import os from 'os';
 import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
-import { PlatformDriver, ShareMountParams } from './types';
+import { logger } from '../logger';
+import { CpuQuotaInfo, PlatformDriver, ShareMountParams } from './types';
 
 const execFileAsync = promisify(execFile);
+let lastLoggedCpuSignature = '';
 
 function isDirNonEmpty(dirPath: string): boolean {
   try {
@@ -31,6 +33,35 @@ export const darwinDriver: PlatformDriver = {
 
   getMtpBinaryName() {
     return 'rtunes-mtp';
+  },
+
+  /**
+   * Resolve CPU core quota information on macOS using host logical core count.
+   * @calledBy electron/platform/index.ts, electron/cli.ts, darwinDriver.getAvailableCpuCores
+   * @calls os.cpus, logger.debug
+   */
+  getCpuQuotaInfo(): CpuQuotaInfo {
+    const hostCores = Math.max(1, os.cpus()?.length || 1);
+    const info: CpuQuotaInfo = {
+      availableCores: hostCores,
+      hostCores,
+      source: 'host',
+    };
+    const sig = `${info.availableCores}:${info.hostCores}:${info.source}`;
+    if (sig !== lastLoggedCpuSignature) {
+      lastLoggedCpuSignature = sig;
+      logger.debug('SYSTEM', 'Resolved host CPU core count', info, undefined, 'platform');
+    }
+    return info;
+  },
+
+  /**
+   * Return effective available CPU cores on macOS.
+   * @calledBy electron/platform/index.ts, electron/cli.ts
+   * @calls darwinDriver.getCpuQuotaInfo
+   */
+  getAvailableCpuCores(): number {
+    return this.getCpuQuotaInfo().availableCores;
   },
 
   setSecret(service: string, account: string, secret: string): boolean {

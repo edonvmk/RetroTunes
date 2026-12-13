@@ -5,6 +5,7 @@ const isDev = process.argv.includes('--rtunes-dev');
 contextBridge.exposeInMainWorld('electronAPI', {
   isDev,
   platform: process.platform,
+  mediaSessionBridge: 'chromium-native',
 });
 
 contextBridge.exposeInMainWorld('rtunesElectron', {

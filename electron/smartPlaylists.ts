@@ -3,62 +3,48 @@ import { getCoreDb, getLibraryRevision, getVideoDb, PlaylistRow, TrackRow, Video
 import { getCallerContext } from './auth/callerContext';
 import { logger } from './logger';
 import { getMatchingArtistsForSceneFilter, listAllMatrixGenres } from './egenius/genreMatrix';
+import {
+  applySeededRandomSort,
+  applySmartSortRules,
+  buildSqlOrderByFromRules,
+  getTrackSchemaMap,
+  getUserSmartPlaylistFieldPrefs,
+  introspectTrackSchema,
+  MAX_RANDOM_SEED_LENGTH,
+  normalizeRandomSeed,
+  resolveTrackColumnSqlExpr,
+  sanitizeSortRules,
+  saveUserSmartPlaylistFieldPrefs,
+  SmartFieldDataType,
+  SmartFieldSchema,
+  SmartOperator,
+  SmartPlaylistSchemaResponse,
+  SmartSortRule,
+  UserSmartPlaylistFieldPrefs,
+} from './smartPlaylistSortEngine';
+
+export {
+  applySeededRandomSort,
+  applySmartSortRules,
+  getUserSmartPlaylistFieldPrefs,
+  introspectTrackSchema,
+  MAX_RANDOM_SEED_LENGTH,
+  normalizeRandomSeed,
+  saveUserSmartPlaylistFieldPrefs,
+};
+export type {
+  SmartFieldDataType,
+  SmartFieldSchema,
+  SmartOperator,
+  SmartPlaylistSchemaResponse,
+  SmartSortRule,
+  UserSmartPlaylistFieldPrefs,
+};
 
 let smartExclusionRev = 0;
 const smartCountCache = new Map<number, { key: string; count: number }>();
 
-export type SmartField =
-  | 'title'
-  | 'artist'
-  | 'album'
-  | 'album_artist'
-  | 'genre'
-  | 'year'
-  | 'bitrate'
-  | 'format'
-  | 'play_count'
-  | 'local_star_rating'
-  | 'is_loved'
-  | 'keep_cached'
-  | 'global_listen_count'
-  | 'lastfm_plays'
-  | 'audiodb_plays'
-  | 'combined_global_plays'
-  | 'artist_median_listen_count'
-  | 'artist_relative_popularity_score'
-  | 'artist_rarity_multiplier'
-  | 'discovery_score'
-  | 'duration'
-  | 'track_num'
-  | 'disc_num'
-  | 'file_size'
-  | 'date_added'
-  | 'last_played'
-  | 'remote_nfs_path'
-  | 'has_lyrics'
-  | 'has_artwork'
-  | 'is_unplayed'
-  | 'is_hd_audio'
-  | 'artist_scene_affinity';
-
-export type SmartOperator =
-  | 'is'
-  | 'is_not'
-  | 'contains'
-  | 'not_contains'
-  | 'starts_with'
-  | 'ends_with'
-  | 'gt'
-  | 'gte'
-  | 'lt'
-  | 'lte'
-  | 'between'
-  | 'in_last'
-  | 'not_in_last'
-  | 'in_list'
-  | 'not_in_list'
-  | 'is_empty'
-  | 'not_empty';
+export type SmartField = string;
 
 export type RegenerateInterval =
   | 'live'
@@ -85,72 +71,40 @@ export interface SmartRuleGroup {
   type?: 'group';
   match: 'ALL' | 'ANY';
   conditions: (SmartRule | SmartRuleGroup)[];
+  sortRules?: SmartSortRule[];
+  useSeededRandom?: boolean;
+  randomSeed?: string;
   maxPerArtist?: number | null;
   maxPerAlbum?: number | null;
   avoidBackToBackArtist?: boolean;
   regenerateInterval?: RegenerateInterval;
 }
 
-const ALLOWED_FIELDS: Record<SmartField, 'text' | 'number' | 'date'> = {
-  title: 'text',
-  artist: 'text',
-  album: 'text',
-  album_artist: 'text',
-  genre: 'text',
-  format: 'text',
-  year: 'number',
-  bitrate: 'number',
-  play_count: 'number',
-  local_star_rating: 'number',
-  is_loved: 'number',
-  keep_cached: 'number',
-  global_listen_count: 'number',
-  lastfm_plays: 'number',
-  audiodb_plays: 'number',
-  combined_global_plays: 'number',
-  artist_median_listen_count: 'number',
-  artist_relative_popularity_score: 'number',
-  artist_rarity_multiplier: 'number',
-  discovery_score: 'number',
-  duration: 'number',
-  track_num: 'number',
-  disc_num: 'number',
-  file_size: 'number',
-  date_added: 'date',
-  last_played: 'date',
-  remote_nfs_path: 'text',
-  has_lyrics: 'number',
-  has_artwork: 'number',
-  is_unplayed: 'number',
-  is_hd_audio: 'number',
-  artist_scene_affinity: 'number',
-};
-
+/**
+ * Returns distinct autocomplete suggestions for any dynamically introspected `tracks` column
+ * or the virtual `artist_scene_affinity` genre matrix field.
+ * @calledBy electron/rpcHandlers.ts
+ * @calls listAllMatrixGenres, getCoreDb, getTrackSchemaMap
+ */
 export function getDistinctSmartFieldValues(field: SmartField, search = ''): string[] {
   if (field === 'artist_scene_affinity') {
     const q = search.trim().toLowerCase();
     const all = listAllMatrixGenres();
     return (q ? all.filter((g) => g.toLowerCase().includes(q)) : all).slice(0, 200);
   }
-  const allowedCols = new Set<SmartField>([
-    'genre',
-    'artist',
-    'album',
-    'album_artist',
-    'format',
-    'title',
-    'year',
-  ]);
-  if (!allowedCols.has(field)) return [];
   const db = getCoreDb();
+  const schemaMap = getTrackSchemaMap(db);
+  const spec = schemaMap.get(field);
+  if (!spec || spec.isVirtual) return [];
+  const colIdent = `"${spec.name}"`;
   const q = search.trim();
   try {
     if (q) {
       const rows = db
         .prepare(
-          `SELECT DISTINCT CAST(${field} AS TEXT) as val FROM tracks
-           WHERE ${field} IS NOT NULL AND CAST(${field} AS TEXT) != ''
-             AND CAST(${field} AS TEXT) LIKE ? COLLATE NOCASE
+          `SELECT DISTINCT CAST(${colIdent} AS TEXT) as val FROM tracks
+           WHERE ${colIdent} IS NOT NULL AND CAST(${colIdent} AS TEXT) != ''
+             AND CAST(${colIdent} AS TEXT) LIKE ? COLLATE NOCASE
            ORDER BY val COLLATE NOCASE ASC
            LIMIT 200`
         )
@@ -159,54 +113,65 @@ export function getDistinctSmartFieldValues(field: SmartField, search = ''): str
     }
     const rows = db
       .prepare(
-        `SELECT DISTINCT CAST(${field} AS TEXT) as val FROM tracks
-         WHERE ${field} IS NOT NULL AND CAST(${field} AS TEXT) != ''
+        `SELECT DISTINCT CAST(${colIdent} AS TEXT) as val FROM tracks
+         WHERE ${colIdent} IS NOT NULL AND CAST(${colIdent} AS TEXT) != ''
          ORDER BY val COLLATE NOCASE ASC
          LIMIT 500`
       )
       .all() as { val: string }[];
     return rows.map((r) => r.val).filter(Boolean);
-  } catch {
+  } catch (err) {
+    logger.warn(
+      'PLAYBACK',
+      `Failed fetching distinct Smart Playlist values for field "${field}"`,
+      { field, error: String(err) },
+      undefined,
+      'smart_playlist'
+    );
     return [];
   }
 }
 
-function getColumnExpr(field: SmartField): string {
-  switch (field) {
-    case 'has_lyrics':
-      return "(CASE WHEN lrc_path IS NOT NULL AND lrc_path != '' THEN 1 ELSE 0 END)";
-    case 'has_artwork':
-      return "(CASE WHEN cover_art_path IS NOT NULL AND cover_art_path != '' THEN 1 ELSE 0 END)";
-    case 'is_unplayed':
-      return '(CASE WHEN COALESCE(play_count, 0) = 0 THEN 1 ELSE 0 END)';
-    case 'is_hd_audio':
-      return "(CASE WHEN LOWER(COALESCE(format, '')) IN ('flac','alac','wav','aiff','dsf') OR COALESCE(bitrate, 0) >= 900 THEN 1 ELSE 0 END)";
-    case 'last_played': {
-      const uid = getCallerContext().userId;
-      if (uid !== null) {
-        return `COALESCE((SELECT uts.last_played_at FROM user_track_state uts WHERE uts.track_uid = tracks.track_uid AND uts.user_id = ${Number(uid)}), tracks.last_played)`;
-      }
-      return 'tracks.last_played';
-    }
-    default:
-      return field;
+function parseBooleanRuleValue(raw: unknown): number {
+  if (typeof raw === 'boolean') return raw ? 1 : 0;
+  if (typeof raw === 'number') {
+    if (raw < 0) return -1;
+    return raw > 0 ? 1 : 0;
   }
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === '-1') return -1;
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return 1;
+  return 0;
 }
 
-function compileCondition(node: SmartRule | SmartRuleGroup, params: unknown[]): string {
+function compileCondition(
+  node: SmartRule | SmartRuleGroup,
+  params: unknown[],
+  schemaMap: Map<string, SmartFieldSchema>,
+  callerUserId: number | null
+): string {
   if ('conditions' in node && Array.isArray(node.conditions)) {
     if (node.conditions.length === 0) return '1=1';
     const joiner = node.match === 'ANY' ? ' OR ' : ' AND ';
     const parts = node.conditions
-      .map((child) => compileCondition(child, params))
+      .map((child) => compileCondition(child, params, schemaMap, callerUserId))
       .filter(Boolean);
     if (parts.length === 0) return '1=1';
     return `(${parts.join(joiner)})`;
   }
 
   const rule = node as SmartRule;
-  const fieldType = ALLOWED_FIELDS[rule.field];
-  if (!fieldType) return '1=1';
+  const spec = schemaMap.get(rule.field);
+  if (!spec || !spec.filterable) {
+    logger.debug(
+      'PLAYBACK',
+      `Skipping Smart Playlist rule referencing unknown field "${String(rule.field)}"`,
+      { field: rule.field },
+      undefined,
+      'smart_playlist'
+    );
+    return '1=1';
+  }
 
   if (rule.field === 'artist_scene_affinity') {
     let targetGenre = (rule.sceneGenre || '').trim();
@@ -233,82 +198,126 @@ function compileCondition(node: SmartRule | SmartRuleGroup, params: unknown[]): 
     return isNegated ? `LOWER(TRIM(artist)) NOT IN (${placeholders})` : `LOWER(TRIM(artist)) IN (${placeholders})`;
   }
 
-  const col = getColumnExpr(rule.field);
-  const val = fieldType === 'number' ? Number(rule.value || 0) : String(rule.value ?? '');
+  const col = resolveTrackColumnSqlExpr(rule.field, schemaMap, callerUserId);
+  if (!col) return '1=1';
 
-  if (fieldType === 'date') {
-    const days = Math.max(1, Number(rule.value || 30));
+  const dataType = spec.dataType;
+
+  if (dataType === 'boolean') {
+    const boolVal = parseBooleanRuleValue(rule.value);
+    if (rule.operator === 'is_not') {
+      params.push(boolVal);
+      return `COALESCE(${col}, 0) != ?`;
+    }
+    params.push(boolVal);
+    return `COALESCE(${col}, 0) = ?`;
+  }
+
+  if (dataType === 'date') {
     if (rule.operator === 'in_last') {
+      const days = Math.max(1, Number(rule.value || 30));
       params.push(`-${days} days`);
-      return `(${col} IS NOT NULL AND datetime(${col}) >= datetime('now', ?))`;
+      return `(${col} IS NOT NULL AND TRIM(${col}) != '' AND datetime(${col}) >= datetime('now', ?))`;
     }
     if (rule.operator === 'not_in_last') {
+      const days = Math.max(1, Number(rule.value || 30));
       params.push(`-${days} days`);
-      return `(${col} IS NULL OR datetime(${col}) < datetime('now', ?))`;
+      return `(${col} IS NULL OR TRIM(${col}) = '' OR datetime(${col}) < datetime('now', ?))`;
     }
     if (rule.operator === 'gt') {
       params.push(String(rule.value || '1970-01-01'));
-      return `(${col} IS NOT NULL AND date(${col}) > date(?))`;
+      return `(${col} IS NOT NULL AND TRIM(${col}) != '' AND date(${col}) > date(?))`;
+    }
+    if (rule.operator === 'gte') {
+      params.push(String(rule.value || '1970-01-01'));
+      return `(${col} IS NOT NULL AND TRIM(${col}) != '' AND date(${col}) >= date(?))`;
     }
     if (rule.operator === 'lt') {
       params.push(String(rule.value || '2099-01-01'));
-      return `(${col} IS NOT NULL AND date(${col}) < date(?))`;
+      return `(${col} IS NOT NULL AND TRIM(${col}) != '' AND date(${col}) < date(?))`;
+    }
+    if (rule.operator === 'lte') {
+      params.push(String(rule.value || '2099-01-01'));
+      return `(${col} IS NOT NULL AND TRIM(${col}) != '' AND date(${col}) <= date(?))`;
+    }
+    if (rule.operator === 'between') {
+      params.push(String(rule.value || '1970-01-01'), String(rule.valueTo || '2099-01-01'));
+      return `(${col} IS NOT NULL AND TRIM(${col}) != '' AND date(${col}) >= date(?) AND date(${col}) <= date(?))`;
+    }
+    if (rule.operator === 'is') {
+      params.push(String(rule.value || '1970-01-01'));
+      return `(${col} IS NOT NULL AND date(${col}) = date(?))`;
+    }
+    if (rule.operator === 'is_not') {
+      params.push(String(rule.value || '1970-01-01'));
+      return `(${col} IS NULL OR date(${col}) != date(?))`;
+    }
+    if (rule.operator === 'is_empty') {
+      return `(${col} IS NULL OR TRIM(CAST(${col} AS TEXT)) = '')`;
+    }
+    if (rule.operator === 'not_empty') {
+      return `(${col} IS NOT NULL AND TRIM(CAST(${col} AS TEXT)) != '')`;
     }
   }
 
+  const isNumeric = dataType === 'integer' || dataType === 'real';
+  const val = isNumeric ? Number(rule.value || 0) : String(rule.value ?? '');
+
   switch (rule.operator) {
     case 'is':
-      if (fieldType === 'text') {
+      if (!isNumeric) {
         params.push(val);
-        return `LOWER(${col}) = LOWER(?)`;
+        return `LOWER(COALESCE(${col}, '')) = LOWER(?)`;
       }
       params.push(val);
       return `${col} = ?`;
 
     case 'is_not':
-      if (fieldType === 'text') {
+      if (!isNumeric) {
         params.push(val);
-        return `LOWER(${col}) != LOWER(?)`;
+        return `LOWER(COALESCE(${col}, '')) != LOWER(?)`;
       }
       params.push(val);
-      return `${col} != ?`;
+      return `(${col} IS NULL OR ${col} != ?)`;
 
     case 'contains':
       params.push(`%${val}%`);
-      return `${col} LIKE ? COLLATE NOCASE`;
+      return `COALESCE(CAST(${col} AS TEXT), '') LIKE ? COLLATE NOCASE`;
 
     case 'not_contains':
       params.push(`%${val}%`);
-      return `${col} NOT LIKE ? COLLATE NOCASE`;
+      return `COALESCE(CAST(${col} AS TEXT), '') NOT LIKE ? COLLATE NOCASE`;
 
     case 'starts_with':
       params.push(`${val}%`);
-      return `${col} LIKE ? COLLATE NOCASE`;
+      return `COALESCE(CAST(${col} AS TEXT), '') LIKE ? COLLATE NOCASE`;
 
     case 'ends_with':
       params.push(`%${val}`);
-      return `${col} LIKE ? COLLATE NOCASE`;
+      return `COALESCE(CAST(${col} AS TEXT), '') LIKE ? COLLATE NOCASE`;
 
     case 'gt':
       params.push(val);
-      return `${col} > ?`;
+      return isNumeric ? `${col} > ?` : `${col} > ? COLLATE NOCASE`;
 
     case 'gte':
       params.push(val);
-      return `${col} >= ?`;
+      return isNumeric ? `${col} >= ?` : `${col} >= ? COLLATE NOCASE`;
 
     case 'lt':
       params.push(val);
-      return `${col} < ?`;
+      return isNumeric ? `${col} < ?` : `${col} < ? COLLATE NOCASE`;
 
     case 'lte':
       params.push(val);
-      return `${col} <= ?`;
+      return isNumeric ? `${col} <= ?` : `${col} <= ? COLLATE NOCASE`;
 
     case 'between': {
-      const val2 = fieldType === 'number' ? Number(rule.valueTo ?? val) : String(rule.valueTo ?? val);
+      const val2 = isNumeric ? Number(rule.valueTo ?? val) : String(rule.valueTo ?? val);
       params.push(val, val2);
-      return `(${col} >= ? AND ${col} <= ?)`;
+      return isNumeric
+        ? `(${col} >= ? AND ${col} <= ?)`
+        : `(${col} >= ? COLLATE NOCASE AND ${col} <= ? COLLATE NOCASE)`;
     }
 
     case 'is_empty':
@@ -325,14 +334,14 @@ function compileCondition(node: SmartRule | SmartRuleGroup, params: unknown[]): 
         .filter(Boolean);
       if (items.length === 0) return '1=1';
       const placeholders = items.map(() => '?').join(',');
-      if (fieldType === 'number') {
+      if (isNumeric) {
         for (const it of items) params.push(Number(it) || 0);
         return rule.operator === 'in_list' ? `${col} IN (${placeholders})` : `${col} NOT IN (${placeholders})`;
       }
       for (const it of items) params.push(it.toLowerCase());
       return rule.operator === 'in_list'
-        ? `LOWER(${col}) IN (${placeholders})`
-        : `LOWER(${col}) NOT IN (${placeholders})`;
+        ? `LOWER(COALESCE(${col}, '')) IN (${placeholders})`
+        : `LOWER(COALESCE(${col}, '')) NOT IN (${placeholders})`;
     }
 
     default:
@@ -370,6 +379,8 @@ function getOrderByClause(selectionMethod: string): string {
       return 'COALESCE(year, 0) DESC, artist COLLATE NOCASE ASC';
     case 'year_asc':
       return 'COALESCE(year, 9999) ASC, artist COLLATE NOCASE ASC';
+    case 'seeded_random':
+      return 'id ASC';
     case 'artist_asc':
     default:
       return 'artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC, disc_num ASC, track_num ASC';
@@ -418,6 +429,13 @@ function applyDiversityConstraints(rows: TrackRow[], rulesGroup: SmartRuleGroup)
   return result;
 }
 
+/**
+ * Evaluates a Smart Playlist rule tree against the live dynamically introspected `tracks` schema,
+ * applying multi-rule chained natural/typed sorting or deterministic Seeded Random Sort,
+ * diversity limits, and item/size/duration caps.
+ * @calledBy electron/rpcHandlers.ts, regenerateSmartPlaylist, getPlaylistTracks, electron/ai/llamaService.ts
+ * @calls getCoreDb, getTrackSchemaMap, compileCondition, sanitizeSortRules, buildSqlOrderByFromRules, applySmartSortRules, applySeededRandomSort
+ */
 export function evaluateSmartPlaylist(
   rulesGroup: SmartRuleGroup,
   limitType = 'tracks',
@@ -427,9 +445,21 @@ export function evaluateSmartPlaylist(
 ): { tracks: TrackRow[]; compiledSql: string } {
   const start = Date.now();
   const db = getCoreDb();
+  const schemaMap = getTrackSchemaMap(db);
+  const callerUserId = getCallerContext().userId;
   const params: unknown[] = [];
-  const whereClause = compileCondition(rulesGroup, params);
-  const orderBy = getOrderByClause(selectionMethod);
+  const whereClause = compileCondition(rulesGroup, params, schemaMap, callerUserId);
+
+  const isSeededRandom =
+    Boolean(rulesGroup.useSeededRandom) || selectionMethod === 'seeded_random';
+  const cleanSortRules = sanitizeSortRules(rulesGroup.sortRules, schemaMap);
+  const hasCustomSortRules = !isSeededRandom && cleanSortRules.length > 0;
+
+  const orderBy = isSeededRandom
+    ? 'tracks.id ASC'
+    : hasCustomSortRules
+    ? buildSqlOrderByFromRules(cleanSortRules, schemaMap, callerUserId)
+    : getOrderByClause(selectionMethod);
 
   let exclusionClause = 'COALESCE(exclude_from_smart_playlists, 0) = 0';
   if (smartPlaylistId !== undefined && smartPlaylistId !== null) {
@@ -442,22 +472,32 @@ export function evaluateSmartPlaylist(
     (rulesGroup.maxPerAlbum && rulesGroup.maxPerAlbum > 0) ||
     Boolean(rulesGroup.avoidBackToBackArtist);
 
+  // When using deterministic Seeded Random or multi-rule natural/typed sort,
+  // sort the full matched set before applying diversity and limits.
+  const deferLimitToMemory = isSeededRandom || hasCustomSortRules || hasDiversity;
+
   let sql = `SELECT * FROM tracks WHERE (${whereClause}) AND ${exclusionClause} ORDER BY ${orderBy}`;
-  if (limitType === 'tracks' && limitValue && limitValue > 0) {
-    const fetchLimit = hasDiversity ? Math.max(Math.floor(limitValue) * 10, 600) : Math.floor(limitValue);
-    sql += ` LIMIT ${fetchLimit}`;
+  if (limitType === 'tracks' && limitValue && limitValue > 0 && !deferLimitToMemory) {
+    sql += ` LIMIT ${Math.floor(limitValue)}`;
   }
 
   let rows = db.prepare(sql).all(...params) as TrackRow[];
 
-  if (hasDiversity) {
-    rows = applyDiversityConstraints(rows, rulesGroup);
-    if (limitType === 'tracks' && limitValue && limitValue > 0) {
-      rows = rows.slice(0, Math.floor(limitValue));
-    }
+  if (isSeededRandom) {
+    rows = applySeededRandomSort(rows, normalizeRandomSeed(rulesGroup.randomSeed));
+  } else if (hasCustomSortRules) {
+    rows = applySmartSortRules(rows, cleanSortRules, schemaMap);
   }
 
-  // Apply cumulative size or duration constraints if selected (Section 5: File Size or Duration limits)
+  if (hasDiversity) {
+    rows = applyDiversityConstraints(rows, rulesGroup);
+  }
+
+  if (limitType === 'tracks' && limitValue && limitValue > 0 && deferLimitToMemory) {
+    rows = rows.slice(0, Math.floor(limitValue));
+  }
+
+  // Apply cumulative size or duration constraints if selected
   if (limitValue && limitValue > 0 && limitType !== 'tracks') {
     const constrained: TrackRow[] = [];
     let runningTotal = 0;
@@ -489,11 +529,18 @@ export function evaluateSmartPlaylist(
     rows = constrained;
   }
 
+  const sortSummary = isSeededRandom
+    ? `seeded_random(len=${normalizeRandomSeed(rulesGroup.randomSeed).length})`
+    : hasCustomSortRules
+    ? cleanSortRules.map((r) => `${r.field}:${r.direction}`).join(',')
+    : selectionMethod;
+
   logger.debug(
-    'SMART_PLAYLIST',
-    `Evaluated Smart Playlist query (${rows.length} tracks matched)`,
-    { sql, params, limitType, limitValue, selectionMethod },
-    Date.now() - start
+    'PLAYBACK',
+    `Evaluated Smart Playlist query (${rows.length} tracks matched, sort=${sortSummary})`,
+    { sql, params, limitType, limitValue, selectionMethod, sortMode: sortSummary },
+    Date.now() - start,
+    'smart_playlist'
   );
 
   return { tracks: rows, compiledSql: sql };
@@ -518,6 +565,11 @@ function getIntervalMs(interval?: RegenerateInterval): number | null {
   }
 }
 
+/**
+ * Re-evaluates and caches track IDs for a scheduled/manual Smart Playlist.
+ * @calledBy electron/rpcHandlers.ts, getPlaylistTracks
+ * @calls getCoreDb, evaluateSmartPlaylist
+ */
 export function regenerateSmartPlaylist(playlistId: number): TrackRow[] {
   const db = getCoreDb();
   const playlist = db.prepare('SELECT * FROM playlists WHERE id = ?').get(playlistId) as
@@ -539,11 +591,22 @@ export function regenerateSmartPlaylist(playlistId: number): TrackRow[] {
     ).run(JSON.stringify(tracks.map((t) => t.id)), playlist.id);
     return tracks;
   } catch (err) {
-    logger.error('SMART_PLAYLIST', `Failed to regenerate smart playlist ${playlistId}`, err);
+    logger.error(
+      'PLAYBACK',
+      `Failed to regenerate smart playlist ${playlistId}`,
+      err,
+      undefined,
+      'smart_playlist'
+    );
     return [];
   }
 }
 
+/**
+ * Returns ordered tracks for either a Smart Playlist (live or interval-cached) or a standard/eGenius playlist.
+ * @calledBy electron/rpcHandlers.ts, electron/deviceSync.ts, getPlaylistTrackCountFast
+ * @calls getCoreDb, evaluateSmartPlaylist, regenerateSmartPlaylist
+ */
 export function getPlaylistTracks(playlistId: number): TrackRow[] {
   const db = getCoreDb();
   const playlist = db.prepare('SELECT * FROM playlists WHERE id = ?').get(playlistId) as
@@ -590,7 +653,13 @@ export function getPlaylistTracks(playlistId: number): TrackRow[] {
         playlist.id
       ).tracks;
     } catch (err) {
-      logger.error('SMART_PLAYLIST', `Invalid smart_rules_json for playlist ${playlist.name}`, err);
+      logger.error(
+        'PLAYBACK',
+        `Invalid smart_rules_json for playlist ${playlist.name}`,
+        err,
+        undefined,
+        'smart_playlist'
+      );
       return [];
     }
   }

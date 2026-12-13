@@ -396,7 +396,9 @@ function shouldRouteChannelToRemoteServer(channel: string): boolean {
   return (
     channel.startsWith('uac:') ||
     channel.startsWith('store:') ||
-    channel === 'arr:queue'
+    channel === 'arr:queue' ||
+    channel === 'smartPlaylists:getUserFieldPrefs' ||
+    channel === 'smartPlaylists:saveUserFieldPrefs'
   );
 }
 

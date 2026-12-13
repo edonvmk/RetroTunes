@@ -2,42 +2,100 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { spawn } from 'child_process';
-import { getCoreDb, TrackRow } from '../db';
+import { bumpLibraryRevision, getCoreDb, getUsersDb, TrackRow } from '../db';
 import { getSettings } from '../settings';
 import { logger } from '../logger';
+import { emitRendererEvent } from '../runtimeBus';
 import { authenticateApiKey, ApiKeyScope } from '../auth/apiKeys';
 import {
   buildCallerContextForUser,
   verifyPassword,
 } from '../auth/rbac';
-import { getUsersDb } from '../db';
 import { CallerContext } from '../auth/callerContext';
 import { serveByteRangeFile } from '../mediaServer';
 import { resolveReachableTrackPath } from '../trackSources';
-import { recordUserPlay, submitNowPlaying } from '../scrobbler';
+import {
+  recordUserPlay,
+  submitNowPlaying,
+  submitRecordingFeedback,
+} from '../scrobbler';
 import {
   cosineSimilarityUnit,
   parseSonicFeatures,
 } from '../sonicAnalyzer';
 import { invalidateUserTasteProfile } from '../egenius/tasteProfile';
 
-const recentScrobbleWindow = new Map<string, number>();
-const SCROBBLE_DEDUPE_WINDOW_MS = 120_000;
-
-function wasRecentlyScrobbled(userId: number | null, trackId: number): boolean {
-  const key = `${userId ?? 0}:${trackId}`;
-  const last = recentScrobbleWindow.get(key);
-  return Boolean(last && Date.now() - last < SCROBBLE_DEDUPE_WINDOW_MS);
+interface RecentScrobbleEntry {
+  recordedAtMs: number;
+  playedMs: number;
 }
 
-function recordCompletedScrobble(
+const recentScrobbleWindow = new Map<string, RecentScrobbleEntry>();
+const SCROBBLE_DEDUPE_WINDOW_MS = 120_000;
+
+function pruneRecentScrobbleWindow(nowMs: number): void {
+  if (recentScrobbleWindow.size === 0) return;
+  for (const [key, entry] of recentScrobbleWindow.entries()) {
+    if (nowMs - entry.recordedAtMs >= SCROBBLE_DEDUPE_WINDOW_MS) {
+      recentScrobbleWindow.delete(key);
+    }
+  }
+}
+
+function wasRecentlyScrobbled(
+  userId: number | null,
+  trackId: number,
+  playedMs: number
+): boolean {
+  const nowMs = Date.now();
+  pruneRecentScrobbleWindow(nowMs);
+  const key = `${userId ?? 0}:${trackId}`;
+  const last = recentScrobbleWindow.get(key);
+  if (!last) return false;
+  return (
+    nowMs - last.recordedAtMs < SCROBBLE_DEDUPE_WINDOW_MS &&
+    Math.abs(playedMs - last.playedMs) < SCROBBLE_DEDUPE_WINDOW_MS
+  );
+}
+
+function toSqliteUtc(ms: number): string {
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function toIsoUtc(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed.replace(' ', 'T')}Z`;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : undefined;
+}
+
+function isNearEndBookmark(positionMs: number, durationMs: number): boolean {
+  if (positionMs <= 0 || durationMs <= 0) return false;
+  return (
+    positionMs >= durationMs * 0.85 ||
+    (durationMs >= 20_000 && positionMs >= durationMs - 10_000)
+  );
+}
+
+function isQualifiedDeleteBookmark(positionMs: number, durationMs: number): boolean {
+  if (positionMs <= 0) return false;
+  if (durationMs > 0) {
+    return positionMs >= Math.min(240_000, durationMs * 0.5);
+  }
+  return positionMs >= 30_000;
+}
+
+function applyCompletedScrobbleInTx(
   db: ReturnType<typeof getCoreDb>,
-  caller: CallerContext,
+  userId: number | null,
   row: TrackRow,
   playedMs: number
 ): number {
-  const userId = caller.userId;
-  const sqliteUtc = new Date(playedMs).toISOString().replace('T', ' ').slice(0, 19);
+  const sqliteUtc = toSqliteUtc(playedMs);
   let updatedRows = 0;
 
   if (userId !== null && row.track_uid) {
@@ -46,20 +104,85 @@ function recordCompletedScrobble(
         `INSERT INTO user_track_state (user_id, track_uid, play_count, last_played_at)
          VALUES (?, ?, 1, ?)
          ON CONFLICT(user_id, track_uid) DO UPDATE SET
-           play_count = user_track_state.play_count + 1,
-           last_played_at = excluded.last_played_at`
+           play_count = COALESCE(user_track_state.play_count, 0) + 1,
+           last_played_at = CASE
+             WHEN user_track_state.last_played_at IS NULL OR excluded.last_played_at >= user_track_state.last_played_at
+               THEN excluded.last_played_at
+             ELSE user_track_state.last_played_at
+           END`
       )
       .run(userId, row.track_uid, sqliteUtc);
     updatedRows += resUts.changes;
   }
+
   const resTrack = db
-    .prepare('UPDATE tracks SET play_count = play_count + 1, last_played = ? WHERE id = ?')
-    .run(sqliteUtc, row.id);
+    .prepare(
+      `UPDATE tracks
+       SET play_count = COALESCE(play_count, 0) + 1,
+           last_played = CASE
+             WHEN last_played IS NULL OR ? >= last_played THEN ?
+             ELSE last_played
+           END
+       WHERE id = ?`
+    )
+    .run(sqliteUtc, sqliteUtc, row.id);
   updatedRows += resTrack.changes;
 
-  recentScrobbleWindow.set(`${userId ?? 0}:${row.id}`, Date.now());
-  void recordUserPlay(caller, row);
   return updatedRows;
+}
+
+function finalizeCompletedScrobbles(
+  caller: CallerContext,
+  entries: Array<{ row: TrackRow; playedMs: number }>,
+  currentRev: number,
+  source: string
+): void {
+  if (entries.length === 0) return;
+  const nowMs = Date.now();
+  const userId = caller.userId;
+  for (const entry of entries) {
+    recentScrobbleWindow.set(`${userId ?? 0}:${entry.row.id}`, {
+      recordedAtMs: nowMs,
+      playedMs: entry.playedMs,
+    });
+  }
+  invalidateUserTasteProfile(userId ?? 0);
+  emitRendererEvent('library:updated', {
+    current_rev: currentRev,
+    source,
+  });
+  for (const entry of entries) {
+    void recordUserPlay(caller, entry.row, Math.floor(entry.playedMs / 1000));
+  }
+}
+
+function recordCompletedScrobbles(
+  db: ReturnType<typeof getCoreDb>,
+  caller: CallerContext,
+  entries: Array<{ row: TrackRow; playedMs: number }>,
+  source: string
+): { updatedRows: number; recordedCount: number; currentRev: number } {
+  if (entries.length === 0) {
+    return { updatedRows: 0, recordedCount: 0, currentRev: 0 };
+  }
+  const userId = caller.userId;
+  let updatedRows = 0;
+  let currentRev = 0;
+  const setSyncRevStmt = db.prepare('UPDATE tracks SET sync_rev = ? WHERE id = ?');
+
+  const tx = db.transaction(() => {
+    for (const entry of entries) {
+      updatedRows += applyCompletedScrobbleInTx(db, userId, entry.row, entry.playedMs);
+    }
+    currentRev = bumpLibraryRevision();
+    for (const entry of entries) {
+      setSyncRevStmt.run(currentRev, entry.row.id);
+    }
+  });
+  tx();
+
+  finalizeCompletedScrobbles(caller, entries, currentRev, source);
+  return { updatedRows, recordedCount: entries.length, currentRev };
 }
 
 const SUBSONIC_VERSION = '1.16.1';
@@ -304,9 +427,14 @@ async function authenticateSubsonicRequest(
   return null;
 }
 
-function mapTrackToSubsonicSong(
-  track: TrackRow & { user_loved?: number; user_rating?: number; user_play_count?: number }
-) {
+type TrackWithUserState = TrackRow & {
+  user_loved?: number;
+  user_rating?: number;
+  user_play_count?: number;
+  user_last_played_at?: string | null;
+};
+
+function mapTrackToSubsonicSong(track: TrackWithUserState) {
   const ext = (track.format || path.extname(track.remote_nfs_path || '').slice(1) || 'mp3').toLowerCase();
   const contentType =
     ext === 'flac'
@@ -321,6 +449,7 @@ function mapTrackToSubsonicSong(
   const loved = track.user_loved !== undefined ? track.user_loved : track.is_loved;
   const rating = track.user_rating !== undefined ? track.user_rating : track.local_star_rating;
   const playCount = track.user_play_count !== undefined ? track.user_play_count : track.play_count;
+  const lastPlayedIso = toIsoUtc(track.user_last_played_at || track.last_played);
 
   return {
     id: String(track.id),
@@ -342,30 +471,42 @@ function mapTrackToSubsonicSong(
     path: track.remote_nfs_path,
     isVideo: false,
     playCount: playCount || 0,
-    created: track.date_added || new Date().toISOString(),
+    created: toIsoUtc(track.date_added) || new Date().toISOString(),
     albumId: makeAlbumId(track.artist, track.album),
     artistId: makeArtistId(track.artist),
     type: 'music',
-    ...(loved && loved > 0 ? { starred: track.last_played || new Date().toISOString() } : {}),
+    ...(lastPlayedIso ? { played: lastPlayedIso } : {}),
+    ...(loved && loved > 0 ? { starred: lastPlayedIso || new Date().toISOString() } : {}),
     ...(rating && rating > 0 ? { userRating: Math.round(rating) } : {}),
   };
 }
 
 function getTracksWithUserStateSql(userId: number | null): string {
   if (userId === null) {
-    return `SELECT t.*, t.is_loved as user_loved, t.local_star_rating as user_rating, t.play_count as user_play_count FROM tracks t`;
+    return `SELECT t.*, t.is_loved as user_loved, t.local_star_rating as user_rating, t.play_count as user_play_count, t.last_played as user_last_played_at FROM tracks t`;
   }
   return `SELECT t.*,
     COALESCE(uts.loved, 0) as user_loved,
     COALESCE(uts.rating, 0) as user_rating,
-    COALESCE(uts.play_count, 0) as user_play_count
+    COALESCE(uts.play_count, 0) as user_play_count,
+    uts.last_played_at as user_last_played_at
     FROM tracks t
     LEFT JOIN user_track_state uts ON uts.track_uid = t.track_uid AND uts.user_id = ${Number(userId)}`;
 }
 
 /**
- * Handles OpenSubsonic `/rest/*` HTTP requests.
+ * Handles OpenSubsonic `/rest/*` HTTP requests, including browsing, streaming,
+ * playlists, per-user feedback (`star`/`unstar`/`setRating`), scrobbling, and
+ * Symfonium bookmark-based play completion inference.
  * Returns `true` if the request path started with `/rest/` (handled), `false` otherwise.
+ *
+ * @param req Incoming HTTP request.
+ * @param res Outgoing HTTP response.
+ * @param reqUrl Parsed request URL.
+ * @param isServerRole Whether the host is running in a server role.
+ * @returns `true` if handled as an OpenSubsonic `/rest/*` route.
+ * @calledBy `electron/server.ts` (`handleHttpRequest`)
+ * @calls `electron/auth/apiKeys.ts` (`authenticateApiKey`), `electron/auth/rbac.ts` (`buildCallerContextForUser`, `verifyPassword`), `electron/db.ts` (`getCoreDb`, `getUsersDb`, `bumpLibraryRevision`), `electron/scrobbler.ts` (`recordUserPlay`, `submitNowPlaying`, `submitRecordingFeedback`), `electron/runtimeBus.ts` (`emitRendererEvent`)
  */
 export async function handleOpenSubsonicRequest(
   req: http.IncomingMessage,
@@ -396,7 +537,7 @@ export async function handleOpenSubsonicRequest(
   let logRoles: string[] = [];
   res.once('finish', () => {
     logger.info(
-      'OPENSUBSONIC',
+      'API',
       `${req.method || 'GET'} ${reqPath} -> ${res.statusCode}`,
       {
         ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
@@ -406,7 +547,8 @@ export async function handleOpenSubsonicRequest(
         roles: logRoles,
         params: safeParams,
       },
-      Date.now() - startedAt
+      Date.now() - startedAt,
+      'opensubsonic'
     );
   });
 
@@ -654,38 +796,48 @@ export async function handleOpenSubsonicRequest(
     const toYear = Number(params.get('toYear')) || 9999;
     const genre = (params.get('genre') || '').trim();
 
+    const userJoinSql =
+      userId !== null
+        ? `LEFT JOIN user_track_state uts ON uts.track_uid = t.track_uid AND uts.user_id = ${Number(userId)}`
+        : '';
+    const playCountExpr = userId !== null ? 'COALESCE(uts.play_count, 0)' : 'COALESCE(t.play_count, 0)';
+    const lastPlayedExpr = userId !== null ? 'uts.last_played_at' : 't.last_played';
+    const lovedExpr = userId !== null ? 'COALESCE(uts.loved, 0)' : 'COALESCE(t.is_loved, 0)';
+
     let whereClause = '1=1';
     const sqlParams: unknown[] = [];
-    let orderClause = 'album COLLATE NOCASE ASC';
+    let orderClause = 't.album COLLATE NOCASE ASC';
 
     if (type === 'alphabeticalByArtist') {
-      orderClause = 'artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC';
+      orderClause = 't.artist COLLATE NOCASE ASC, t.album COLLATE NOCASE ASC';
     } else if (type === 'byYear') {
-      whereClause = 'year >= ? AND year <= ?';
+      whereClause = 't.year >= ? AND t.year <= ?';
       sqlParams.push(fromYear, toYear);
-      orderClause = 'year ASC, album COLLATE NOCASE ASC';
+      orderClause = 't.year ASC, t.album COLLATE NOCASE ASC';
     } else if (type === 'byGenre' && genre) {
-      whereClause = 'LOWER(genre) = LOWER(?)';
+      whereClause = 'LOWER(t.genre) = LOWER(?)';
       sqlParams.push(genre);
     } else if (type === 'newest') {
-      orderClause = 'MAX(date_added) DESC';
+      orderClause = 'MAX(t.date_added) DESC';
     } else if (type === 'frequent') {
-      orderClause = 'SUM(play_count) DESC';
+      orderClause = `SUM(${playCountExpr}) DESC`;
     } else if (type === 'recent') {
-      orderClause = 'MAX(last_played) DESC';
+      orderClause = `MAX(${lastPlayedExpr}) DESC`;
     } else if (type === 'random') {
       orderClause = 'RANDOM()';
     } else if (type === 'starred') {
-      whereClause = 'is_loved > 0';
+      whereClause = `${lovedExpr} > 0`;
     }
 
     const albums = db
       .prepare(
-        `SELECT artist, album, MIN(year) as year, MAX(genre) as genre, COUNT(*) as songCount,
-         SUM(duration) as duration,
-         MAX(CASE WHEN cover_art_path IS NOT NULL AND cover_art_path != '' THEN id ELSE NULL END) as coverTrackId
-         FROM tracks WHERE ${whereClause}
-         GROUP BY artist, album
+        `SELECT t.artist, t.album, MIN(t.year) as year, MAX(t.genre) as genre, COUNT(*) as songCount,
+         SUM(t.duration) as duration,
+         MAX(CASE WHEN t.cover_art_path IS NOT NULL AND t.cover_art_path != '' THEN t.id ELSE NULL END) as coverTrackId
+         FROM tracks t
+         ${userJoinSql}
+         WHERE ${whereClause}
+         GROUP BY t.artist, t.album
          ORDER BY ${orderClause}
          LIMIT ? OFFSET ?`
       )
@@ -975,57 +1127,236 @@ export async function handleOpenSubsonicRequest(
     return true;
   }
 
+  // Per-user starred list (Symfonium / OpenSubsonic favorites sync)
+  if (endpoint === 'getStarred' || endpoint === 'getStarred2') {
+    const starredWhere =
+      userId !== null ? 'WHERE COALESCE(uts.loved, 0) > 0' : 'WHERE COALESCE(t.is_loved, 0) > 0';
+    const rows = db
+      .prepare(
+        `${getTracksWithUserStateSql(userId)}
+         ${starredWhere}
+         ORDER BY t.artist COLLATE NOCASE ASC, t.album COLLATE NOCASE ASC, t.disc_num ASC, t.track_num ASC`
+      )
+      .all() as TrackWithUserState[];
+
+    const songs = rows.map(mapTrackToSubsonicSong);
+    const resultKey = endpoint === 'getStarred2' ? 'starred2' : 'starred';
+    sendSubsonicResponse(res, format, {
+      [resultKey]: {
+        artist: [],
+        album: [],
+        song: songs,
+      },
+    });
+    return true;
+  }
+
   // Per-user feedback & scrobbling
   if (endpoint === 'star' || endpoint === 'unstar') {
     const lovedVal = endpoint === 'star' ? 1 : 0;
-    const trackIds = params
-      .getAll('id')
-      .map(parseNumericTrackId)
-      .filter((n): n is number => n !== null);
-    for (const tid of trackIds) {
+    const targetTrackIdSet = new Set<number>();
+
+    const collectTargetIds = (rawValues: string[]) => {
+      for (const raw of rawValues) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const numId = parseNumericTrackId(trimmed);
+        if (numId !== null) {
+          targetTrackIdSet.add(numId);
+          continue;
+        }
+        if (trimmed.startsWith('al_')) {
+          const decoded = decodeAlbumId(trimmed);
+          if (decoded) {
+            const albumRows = db
+              .prepare('SELECT id FROM tracks WHERE artist = ? AND album = ?')
+              .all(decoded.artist, decoded.album) as Array<{ id: number }>;
+            for (const r of albumRows) targetTrackIdSet.add(r.id);
+          }
+          continue;
+        }
+        if (trimmed.startsWith('ar_')) {
+          const artistName = decodeArtistId(trimmed);
+          if (artistName) {
+            const artistRows = db
+              .prepare('SELECT id FROM tracks WHERE artist = ?')
+              .all(artistName) as Array<{ id: number }>;
+            for (const r of artistRows) targetTrackIdSet.add(r.id);
+          }
+        }
+      }
+    };
+
+    collectTargetIds(params.getAll('id'));
+    collectTargetIds(params.getAll('albumId'));
+    collectTargetIds(params.getAll('artistId'));
+
+    const targetIds = Array.from(targetTrackIdSet);
+    const rowsToUpdate: Array<TrackRow & { nextRating?: number }> = [];
+    for (const tid of targetIds) {
       const row = db
-        .prepare('SELECT id, track_uid FROM tracks WHERE id = ?')
-        .get(tid) as { id: number; track_uid: string | null } | undefined;
+        .prepare(
+          'SELECT id, track_uid, artist, title, album, mbid_recording, duration, local_star_rating, is_loved FROM tracks WHERE id = ?'
+        )
+        .get(tid) as TrackRow | undefined;
       if (!row) continue;
-      if (userId !== null && row.track_uid) {
-        db.prepare(
-          `INSERT INTO user_track_state (user_id, track_uid, loved)
-           VALUES (?, ?, ?)
-           ON CONFLICT(user_id, track_uid) DO UPDATE SET loved = excluded.loved`
-        ).run(userId, row.track_uid, lovedVal);
-      } else {
-        db.prepare('UPDATE tracks SET is_loved = ? WHERE id = ?').run(lovedVal, tid);
+      let nextRating: number | undefined;
+      if (
+        lovedVal === 1 &&
+        (row.local_star_rating ?? 0) === 0 &&
+        settings.autoStarOnLove != null
+      ) {
+        nextRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnLove) * 2) / 2));
+      }
+      rowsToUpdate.push({ ...row, nextRating });
+    }
+
+    let currentRev = 0;
+    if (rowsToUpdate.length > 0) {
+      const upsertLovedStmt = db.prepare(
+        `INSERT INTO user_track_state (user_id, track_uid, loved)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_id, track_uid) DO UPDATE SET loved = excluded.loved`
+      );
+      const upsertLovedRatingStmt = db.prepare(
+        `INSERT INTO user_track_state (user_id, track_uid, loved, rating)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, track_uid) DO UPDATE SET
+           loved = excluded.loved,
+           rating = excluded.rating`
+      );
+      const updateTrackLovedStmt = db.prepare('UPDATE tracks SET is_loved = ? WHERE id = ?');
+      const updateTrackLovedRatingStmt = db.prepare(
+        'UPDATE tracks SET is_loved = ?, local_star_rating = ? WHERE id = ?'
+      );
+      const setSyncRevStmt = db.prepare('UPDATE tracks SET sync_rev = ? WHERE id = ?');
+
+      const tx = db.transaction(() => {
+        for (const row of rowsToUpdate) {
+          if (row.nextRating !== undefined) {
+            updateTrackLovedRatingStmt.run(lovedVal, row.nextRating, row.id);
+            if (userId !== null && row.track_uid) {
+              upsertLovedRatingStmt.run(userId, row.track_uid, lovedVal, row.nextRating);
+            }
+          } else {
+            updateTrackLovedStmt.run(lovedVal, row.id);
+            if (userId !== null && row.track_uid) {
+              upsertLovedStmt.run(userId, row.track_uid, lovedVal);
+            }
+          }
+        }
+        currentRev = bumpLibraryRevision();
+        for (const row of rowsToUpdate) {
+          setSyncRevStmt.run(currentRev, row.id);
+        }
+      });
+      tx();
+
+      invalidateUserTasteProfile(userId ?? 0);
+      emitRendererEvent('library:updated', {
+        current_rev: currentRev,
+        source: 'opensubsonic-star',
+      });
+      const lbScore: 0 | 1 = lovedVal > 0 ? 1 : 0;
+      for (const row of rowsToUpdate) {
+        if (row.mbid_recording) {
+          void submitRecordingFeedback(caller, row, lbScore);
+        }
       }
     }
-    if (userId !== null) invalidateUserTasteProfile(userId);
+
+    logger.info(
+      'API',
+      `${endpoint} processed`,
+      { userId, updatedCount: rowsToUpdate.length, loved: lovedVal, currentRev },
+      undefined,
+      'opensubsonic'
+    );
     sendSubsonicResponse(res, format, {});
     return true;
   }
 
   if (endpoint === 'setRating') {
     const tid = parseNumericTrackId(params.get('id') || '');
-    const rating = Math.max(0, Math.min(5, Math.round(Number(params.get('rating')) || 0)));
+    const rawRating = params.get('rating');
     if (!tid) {
       sendSubsonicError(res, format, 10, 'Missing song id.');
       return true;
     }
+    if (rawRating === null || rawRating.trim() === '' || !Number.isFinite(Number(rawRating))) {
+      sendSubsonicError(res, format, 10, 'Missing or invalid rating.');
+      return true;
+    }
+    const rating = Math.max(0, Math.min(5, Math.round(Number(rawRating))));
     const row = db
-      .prepare('SELECT id, track_uid FROM tracks WHERE id = ?')
-      .get(tid) as { id: number; track_uid: string | null } | undefined;
+      .prepare(
+        'SELECT id, track_uid, artist, title, album, mbid_recording, duration, local_star_rating, is_loved FROM tracks WHERE id = ?'
+      )
+      .get(tid) as TrackRow | undefined;
     if (!row) {
       sendSubsonicError(res, format, 70, 'Song not found.');
       return true;
     }
-    if (userId !== null && row.track_uid) {
-      db.prepare(
-        `INSERT INTO user_track_state (user_id, track_uid, rating)
-         VALUES (?, ?, ?)
-         ON CONFLICT(user_id, track_uid) DO UPDATE SET rating = excluded.rating`
-      ).run(userId, row.track_uid, rating);
-    } else {
-      db.prepare('UPDATE tracks SET local_star_rating = ? WHERE id = ?').run(rating, tid);
+
+    let coupledLoved: -1 | 0 | 1 | undefined;
+    if (settings.autoLoveOnStarMin != null && rating >= Number(settings.autoLoveOnStarMin)) {
+      coupledLoved = 1;
+    } else if (
+      settings.autoDislikeOnStarMax != null &&
+      rating > 0 &&
+      rating <= Number(settings.autoDislikeOnStarMax)
+    ) {
+      coupledLoved = -1;
     }
-    if (userId !== null) invalidateUserTasteProfile(userId);
+
+    let currentRev = 0;
+    const tx = db.transaction(() => {
+      if (coupledLoved !== undefined) {
+        db.prepare('UPDATE tracks SET local_star_rating = ?, is_loved = ? WHERE id = ?').run(
+          rating,
+          coupledLoved,
+          tid
+        );
+        if (userId !== null && row.track_uid) {
+          db.prepare(
+            `INSERT INTO user_track_state (user_id, track_uid, rating, loved)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, track_uid) DO UPDATE SET
+               rating = excluded.rating,
+               loved = excluded.loved`
+          ).run(userId, row.track_uid, rating, coupledLoved);
+        }
+      } else {
+        db.prepare('UPDATE tracks SET local_star_rating = ? WHERE id = ?').run(rating, tid);
+        if (userId !== null && row.track_uid) {
+          db.prepare(
+            `INSERT INTO user_track_state (user_id, track_uid, rating)
+             VALUES (?, ?, ?)
+             ON CONFLICT(user_id, track_uid) DO UPDATE SET rating = excluded.rating`
+          ).run(userId, row.track_uid, rating);
+        }
+      }
+      currentRev = bumpLibraryRevision();
+      db.prepare('UPDATE tracks SET sync_rev = ? WHERE id = ?').run(currentRev, tid);
+    });
+    tx();
+
+    invalidateUserTasteProfile(userId ?? 0);
+    emitRendererEvent('library:updated', {
+      current_rev: currentRev,
+      source: 'opensubsonic-rating',
+    });
+    if (coupledLoved !== undefined && row.mbid_recording) {
+      void submitRecordingFeedback(caller, row, coupledLoved);
+    }
+
+    logger.info(
+      'API',
+      'setRating processed',
+      { userId, trackId: tid, rating, coupledLoved, currentRev },
+      undefined,
+      'opensubsonic'
+    );
     sendSubsonicResponse(res, format, {});
     return true;
   }
@@ -1041,13 +1372,17 @@ export async function handleOpenSubsonicRequest(
       return true;
     }
 
-    const isSubmission = (params.get('submission') || 'true').toLowerCase() !== 'false';
+    const rawSubmission = params.get('submission');
+    const isSubmission =
+      rawSubmission === null || rawSubmission.trim() === ''
+        ? true
+        : !['false', '0', 'no'].includes(rawSubmission.trim().toLowerCase());
     if (isSubmission && scopes && !scopes.includes('music:scrobble')) {
       sendSubsonicError(res, format, 50, 'API key lacks music:scrobble scope.');
       return true;
     }
 
-    let updatedRows = 0;
+    const completedEntries: Array<{ row: TrackRow; playedMs: number }> = [];
     for (let i = 0; i < trackIds.length; i++) {
       const tid = trackIds[i];
       const row = db
@@ -1070,17 +1405,39 @@ export async function handleOpenSubsonicRequest(
             : rawTimeNum * 1000
           : Date.now();
 
-      if (!wasRecentlyScrobbled(userId, tid)) {
-        updatedRows += recordCompletedScrobble(db, caller, row, playedMs);
+      if (
+        !wasRecentlyScrobbled(userId, tid, playedMs) &&
+        !completedEntries.some(
+          (e) =>
+            e.row.id === tid &&
+            Math.abs(e.playedMs - playedMs) < SCROBBLE_DEDUPE_WINDOW_MS
+        )
+      ) {
+        completedEntries.push({ row, playedMs });
       }
     }
 
-    logger.info('OPENSUBSONIC', `scrobble processed (submission=${isSubmission})`, {
-      userId,
-      trackIds,
-      submission: isSubmission,
-      updatedRows,
-    });
+    const scrobbleResult = recordCompletedScrobbles(
+      db,
+      caller,
+      completedEntries,
+      'opensubsonic-scrobble'
+    );
+
+    logger.info(
+      'API',
+      `scrobble processed (submission=${isSubmission})`,
+      {
+        userId,
+        trackIds,
+        submission: isSubmission,
+        recordedCount: scrobbleResult.recordedCount,
+        updatedRows: scrobbleResult.updatedRows,
+        currentRev: scrobbleResult.currentRev,
+      },
+      undefined,
+      'opensubsonic'
+    );
     sendSubsonicResponse(res, format, {});
     return true;
   }
@@ -1092,17 +1449,66 @@ export async function handleOpenSubsonicRequest(
       sendSubsonicError(res, format, 10, 'Missing song id.');
       return true;
     }
+    const track = db
+      .prepare('SELECT * FROM tracks WHERE id = ?')
+      .get(tid) as TrackRow | undefined;
+    if (!track) {
+      sendSubsonicError(res, format, 70, 'Song not found.');
+      return true;
+    }
+
     const positionMs = Math.max(0, Math.round(Number(params.get('position')) || 0));
+    const durationMs = Math.max(0, Math.round(Number(track.duration || 0) * 1000));
     const comment = (params.get('comment') || '').slice(0, 500);
     const now = Date.now();
-    db.prepare(
-      `INSERT INTO user_bookmarks (user_id, track_id, position_ms, comment, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, track_id) DO UPDATE SET
-         position_ms = excluded.position_ms,
-         comment = excluded.comment,
-         updated_at = excluded.updated_at`
-    ).run(userId ?? 0, tid, positionMs, comment, now, now);
+    const canScrobble = !scopes || scopes.includes('music:scrobble');
+    const shouldInferCompletion =
+      canScrobble &&
+      isNearEndBookmark(positionMs, durationMs) &&
+      !wasRecentlyScrobbled(userId, tid, now);
+
+    let currentRev = 0;
+    const tx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO user_bookmarks (user_id, track_id, position_ms, comment, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, track_id) DO UPDATE SET
+           position_ms = excluded.position_ms,
+           comment = excluded.comment,
+           updated_at = excluded.updated_at`
+      ).run(userId ?? 0, tid, positionMs, comment, now, now);
+
+      if (shouldInferCompletion) {
+        applyCompletedScrobbleInTx(db, userId, track, now);
+        currentRev = bumpLibraryRevision();
+        db.prepare('UPDATE tracks SET sync_rev = ? WHERE id = ?').run(currentRev, tid);
+      }
+    });
+    tx();
+
+    if (shouldInferCompletion) {
+      finalizeCompletedScrobbles(
+        caller,
+        [{ row: track, playedMs: now }],
+        currentRev,
+        'opensubsonic-bookmark'
+      );
+    }
+
+    logger.info(
+      'API',
+      'createBookmark processed',
+      {
+        userId,
+        trackId: tid,
+        positionMs,
+        durationMs,
+        inferredScrobble: shouldInferCompletion,
+        currentRev,
+      },
+      undefined,
+      'opensubsonic'
+    );
     sendSubsonicResponse(res, format, {});
     return true;
   }
@@ -1113,7 +1519,8 @@ export async function handleOpenSubsonicRequest(
         `SELECT b.position_ms, b.comment, b.created_at, b.updated_at, t.*,
          COALESCE(uts.loved, 0) as user_loved,
          COALESCE(uts.rating, 0) as user_rating,
-         COALESCE(uts.play_count, 0) as user_play_count
+         COALESCE(uts.play_count, 0) as user_play_count,
+         uts.last_played_at as user_last_played_at
          FROM user_bookmarks b
          INNER JOIN tracks t ON t.id = b.track_id
          LEFT JOIN user_track_state uts ON uts.track_uid = t.track_uid AND uts.user_id = ?
@@ -1121,14 +1528,11 @@ export async function handleOpenSubsonicRequest(
          ORDER BY b.updated_at DESC`
       )
       .all(userId ?? 0, userId ?? 0) as Array<
-      TrackRow & {
+      TrackWithUserState & {
         position_ms: number;
         comment: string | null;
         created_at: number;
         updated_at: number;
-        user_loved?: number;
-        user_rating?: number;
-        user_play_count?: number;
       }
     >;
     sendSubsonicResponse(res, format, {
@@ -1152,32 +1556,61 @@ export async function handleOpenSubsonicRequest(
       sendSubsonicError(res, format, 10, 'Missing song id.');
       return true;
     }
-    const existing = db
-      .prepare('SELECT position_ms FROM user_bookmarks WHERE user_id = ? AND track_id = ?')
-      .get(userId ?? 0, tid) as { position_ms: number } | undefined;
-    db.prepare('DELETE FROM user_bookmarks WHERE user_id = ? AND track_id = ?').run(userId ?? 0, tid);
 
-    const track = db
-      .prepare('SELECT * FROM tracks WHERE id = ?')
-      .get(tid) as TrackRow | undefined;
-    const durationMs = Math.max(0, Math.round(Number(track?.duration || 0) * 1000));
-    const positionMs = existing?.position_ms ?? 0;
+    const now = Date.now();
+    const canScrobble = !scopes || scopes.includes('music:scrobble');
+    let positionMs = 0;
+    let durationMs = 0;
+    let inferredTrack: TrackRow | null = null;
+    let currentRev = 0;
 
-    let inferredScrobble = false;
-    if (
-      existing &&
-      track &&
-      (positionMs >= Math.min(30_000, durationMs * 0.5) || positionMs >= durationMs * 0.5) &&
-      !wasRecentlyScrobbled(userId, tid)
-    ) {
-      recordCompletedScrobble(db, caller, track, Date.now());
-      inferredScrobble = true;
+    const tx = db.transaction(() => {
+      const existing = db
+        .prepare('SELECT position_ms FROM user_bookmarks WHERE user_id = ? AND track_id = ?')
+        .get(userId ?? 0, tid) as { position_ms: number } | undefined;
+      db.prepare('DELETE FROM user_bookmarks WHERE user_id = ? AND track_id = ?').run(userId ?? 0, tid);
+
+      const track = db
+        .prepare('SELECT * FROM tracks WHERE id = ?')
+        .get(tid) as TrackRow | undefined;
+      durationMs = Math.max(0, Math.round(Number(track?.duration || 0) * 1000));
+      positionMs = existing?.position_ms ?? 0;
+
+      if (
+        existing &&
+        track &&
+        canScrobble &&
+        isQualifiedDeleteBookmark(positionMs, durationMs) &&
+        !wasRecentlyScrobbled(userId, tid, now)
+      ) {
+        applyCompletedScrobbleInTx(db, userId, track, now);
+        currentRev = bumpLibraryRevision();
+        db.prepare('UPDATE tracks SET sync_rev = ? WHERE id = ?').run(currentRev, tid);
+        inferredTrack = track;
+      }
+    });
+    tx();
+
+    if (inferredTrack) {
+      finalizeCompletedScrobbles(
+        caller,
+        [{ row: inferredTrack, playedMs: now }],
+        currentRev,
+        'opensubsonic-bookmark'
+      );
     }
 
     logger.info(
       'API',
       'deleteBookmark processed',
-      { userId, trackId: tid, positionMs, durationMs, inferredScrobble },
+      {
+        userId,
+        trackId: tid,
+        positionMs,
+        durationMs,
+        inferredScrobble: Boolean(inferredTrack),
+        currentRev,
+      },
       undefined,
       'opensubsonic'
     );
@@ -1255,9 +1688,13 @@ export async function handleOpenSubsonicRequest(
       ]);
       ff.stdout.pipe(res);
       ff.on('error', (err) => {
-        logger.warn('PLAYBACK', 'OpenSubsonic FFmpeg transcode error', {
-          error: err.message,
-        });
+        logger.warn(
+          'API',
+          'OpenSubsonic FFmpeg transcode error',
+          { error: err.message },
+          undefined,
+          'opensubsonic'
+        );
         if (!res.headersSent) res.writeHead(500);
         res.end();
       });

@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { getDb } from './db';
@@ -250,6 +249,9 @@ export interface AppSettings {
   lastUsedEgeniusProfileId?: number | null;
   showOfflineDevices?: boolean;
   lcdArtistClickBehavior?: 'jump' | 'filter';
+  shuffleEnabled?: boolean;
+  repeatMode?: 'off' | 'all' | 'one';
+  smartPlaylistVisibleFields?: string[];
   genreMapUseLastfm?: boolean;
   genreMapLastfmWeight?: number;
   lanServerPort?: number;
@@ -387,6 +389,11 @@ export function getKeychainSecret(account: string): string | null {
   return platformDriver.getSecret(KEYCHAIN_SERVICE, account);
 }
 
+/**
+ * Builds default application settings including playback shuffle/repeat defaults.
+ * @calledBy getSettings, electron/rpcHandlers.ts
+ * @calls platformDriver.getDefaultCacheDir, resolveAppMode, getDefaultServerSidebarVisibility
+ */
 export function getDefaultSettings(): AppSettings {
   const defaultCacheDir = platformDriver.getDefaultCacheDir();
   const runtime = resolveAppMode('client');
@@ -436,7 +443,7 @@ export function getDefaultSettings(): AppSettings {
     enableClientLocalTranscoding: false,
     serverTranscodeTempPath: '',
     serverTranscodeMaxGb: 20,
-    sonicWorkerCount: Math.max(1, Math.min(2, (os.cpus()?.length || 2) - 1)),
+    sonicWorkerCount: Math.max(1, Math.min(2, platformDriver.getAvailableCpuCores() - 1)),
     transcoderUpdateSchedule: 'weekly',
     lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',
@@ -447,6 +454,8 @@ export function getDefaultSettings(): AppSettings {
     lastUsedEgeniusProfileId: null,
     showOfflineDevices: false,
     lcdArtistClickBehavior: 'jump',
+    shuffleEnabled: false,
+    repeatMode: 'off',
     genreMapUseLastfm: false,
     genreMapLastfmWeight: 20,
     lanServerPort: 3000,
@@ -714,6 +723,11 @@ export function getStoredLocalPinHash(): string {
   }
 }
 
+/**
+ * Persists sanitized partial application settings to SQLite and OS Keychain/AES-256-GCM vault.
+ * @calledBy electron/rpcHandlers.ts, electron/cli.ts, electron/smartPlaylistSortEngine.ts
+ * @calls getDb, resolveAppMode, setKeychainSecret, encryptSecret, getSettings
+ */
 export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   const db = getDb();
   const runtime = resolveAppMode();
@@ -745,10 +759,30 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
 
   if (sanitized.sonicWorkerCount !== undefined) {
     const rawWorkers = Number(sanitized.sonicWorkerCount);
-    const maxWorkers = Math.max(1, (os.cpus()?.length || 2) - 1);
+    const maxWorkers = Math.max(1, platformDriver.getAvailableCpuCores() - 1);
     sanitized.sonicWorkerCount = Number.isFinite(rawWorkers)
       ? Math.max(0, Math.min(maxWorkers, Math.round(rawWorkers)))
       : Math.max(1, Math.min(2, maxWorkers));
+  }
+
+  if (sanitized.shuffleEnabled !== undefined) {
+    sanitized.shuffleEnabled = Boolean(sanitized.shuffleEnabled);
+  }
+  if (sanitized.repeatMode !== undefined) {
+    const rm = sanitized.repeatMode;
+    sanitized.repeatMode = rm === 'all' || rm === 'one' ? rm : 'off';
+  }
+  if (sanitized.smartPlaylistVisibleFields !== undefined) {
+    if (Array.isArray(sanitized.smartPlaylistVisibleFields)) {
+      sanitized.smartPlaylistVisibleFields = sanitized.smartPlaylistVisibleFields
+        .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+        .map((f) => f.trim());
+    } else if (sanitized.smartPlaylistVisibleFields === null) {
+      delete sanitized.smartPlaylistVisibleFields;
+      db.prepare("DELETE FROM settings WHERE key = 'smartPlaylistVisibleFields'").run();
+    } else {
+      delete sanitized.smartPlaylistVisibleFields;
+    }
   }
 
   if (typeof sanitized.localPinPlaintext === 'string' && sanitized.localPinPlaintext.trim().length > 0) {

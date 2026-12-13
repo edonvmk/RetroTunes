@@ -111,6 +111,9 @@ import {
   getSmartPlaylistExclusions,
   restoreSmartPlaylistExclusion,
   getDistinctSmartFieldValues,
+  introspectTrackSchema,
+  getUserSmartPlaylistFieldPrefs,
+  saveUserSmartPlaylistFieldPrefs,
   SmartField,
   SmartRuleGroup,
 } from './smartPlaylists';
@@ -524,6 +527,12 @@ export async function handleRemoteAuthRpcAction(action: RemoteAuthRpcAction): Pr
   }
 }
 
+/**
+ * Registers all shared Electron-free RPC channels (settings, library, playlists,
+ * Smart Playlist schema/preferences, eGenius, UAC, store, shares, transcoder, AI).
+ * @calledBy electron/main.ts, electron/server.ts
+ * @calls getSettings, saveSettings, introspectTrackSchema, getUserSmartPlaylistFieldPrefs, saveUserSmartPlaylistFieldPrefs
+ */
 export function registerCoreRpcHandlers(
   registerChannel: RpcRegisterFn,
   options: { isDev?: boolean; mediaPortGetter?: () => number } = {}
@@ -658,6 +667,9 @@ export function registerCoreRpcHandlers(
   const CLIENT_LOCAL_SETTINGS_FIELDS = new Set<string>([
     'uiScale',
     'lcdArtistClickBehavior',
+    'shuffleEnabled',
+    'repeatMode',
+    'smartPlaylistVisibleFields',
     'tableColumnsJson',
     'playlistColumnsJson',
     'egeniusPlaylistColumnsJson',
@@ -1560,6 +1572,13 @@ export function registerCoreRpcHandlers(
   });
   registerChannel('playlists:getDistinctFieldValues', (field: SmartField, search?: string) =>
     getDistinctSmartFieldValues(field, search)
+  );
+  registerChannel('smartPlaylists:getSchema', () => introspectTrackSchema());
+  registerChannel('smartPlaylists:getUserFieldPrefs', () =>
+    getUserSmartPlaylistFieldPrefs(getCallerContext())
+  );
+  registerChannel('smartPlaylists:saveUserFieldPrefs', (visibleFields: string[] | null) =>
+    saveUserSmartPlaylistFieldPrefs(visibleFields, getCallerContext())
   );
 
   // --- Transcoder & AI Playlist Agent ---

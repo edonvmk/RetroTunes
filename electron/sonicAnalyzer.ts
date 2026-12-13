@@ -1,10 +1,10 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import readline from 'readline';
 import { getCoreDb } from './db';
 import { logger } from './logger';
+import { platformDriver } from './platform';
 import { emitRendererEvent, getAppPath } from './runtimeBus';
 import { getSettings } from './settings';
 
@@ -95,12 +95,25 @@ const activeTracksMap = new Map<number, SonicActiveTrack>();
 const liveWorkerProcs = new Set<ChildProcessWithoutNullStreams>();
 let wakePoolController: (() => void) | null = null;
 
+/**
+ * Computes effective CPU core count (respecting container/cgroup quotas) and safe maximum concurrent
+ * `rtunes-sonic` workers (`totalCpus - 1`).
+ *
+ * @calledBy clampSonicWorkerCount, getSonicAnalysisStats, runBackgroundSonicAnalysis
+ * @calls platformDriver.getAvailableCpuCores
+ */
 export function getMaxSonicWorkers(): { totalCpus: number; maxWorkers: number } {
-  const totalCpus = Math.max(1, os.cpus()?.length || 2);
+  const totalCpus = Math.max(1, platformDriver.getAvailableCpuCores());
   const maxWorkers = Math.max(1, totalCpus - 1);
   return { totalCpus, maxWorkers };
 }
 
+/**
+ * Clamps a configured worker count into `[0, maxWorkers]`, defaulting to `min(2, maxWorkers)`.
+ *
+ * @calledBy readConfiguredWorkerLimit, updateSonicWorkerCount, runBackgroundSonicAnalysis, electron/settings.ts
+ * @calls getMaxSonicWorkers
+ */
 export function clampSonicWorkerCount(raw: unknown): number {
   const { maxWorkers } = getMaxSonicWorkers();
   const n = Number(raw);
@@ -147,9 +160,9 @@ export function normalizeVector(v: number[]): number[] {
   return v.map((x) => x * inv);
 }
 
-export function resolveSonicBinaryPath(): string | null {
+function getSonicBinaryCandidates(): string[] {
   const exeSuffix = process.platform === 'win32' ? '.exe' : '';
-  const candidates = [
+  return [
     process.env.RTUNES_SONIC_BIN?.trim() || '',
     '/usr/local/bin/rtunes-sonic',
     path.join(getAppPath(), '.toolchain', 'bin', `rtunes-sonic${exeSuffix}`),
@@ -157,6 +170,17 @@ export function resolveSonicBinaryPath(): string | null {
     path.join(process.cwd(), '.toolchain', 'bin', `rtunes-sonic${exeSuffix}`),
     path.join(process.cwd(), 'native', 'bliss-analyzer', 'target', 'release', `rtunes-sonic${exeSuffix}`),
   ].filter(Boolean);
+}
+
+/**
+ * Resolves the local `rtunes-sonic` (`bliss-rs`) analyzer binary path across env, system,
+ * toolchain, and workspace release build locations. Returns `null` for graceful fallback.
+ *
+ * @calledBy getSonicAnalysisStats, runBackgroundSonicAnalysis
+ * @calls getSonicBinaryCandidates, fs.existsSync, fs.statSync
+ */
+export function resolveSonicBinaryPath(): string | null {
+  const candidates = getSonicBinaryCandidates();
 
   for (const candidate of candidates) {
     try {
@@ -179,6 +203,12 @@ function readConfiguredWorkerLimit(): number {
   }
 }
 
+/**
+ * Returns live acoustic analysis statistics, worker pool state, and pending/analyzed track counts.
+ *
+ * @calledBy electron/rpcHandlers.ts (`indexer:getSonicStats`), electron/indexer.ts (`scheduleBackgroundSonicAnalysis`), emitSonicProgress, updateSonicWorkerCount, runBackgroundSonicAnalysis
+ * @calls getCoreDb, resolveSonicBinaryPath, getMaxSonicWorkers, readConfiguredWorkerLimit
+ */
 export function getSonicAnalysisStats(): SonicAnalysisStats {
   const db = getCoreDb();
   const binaryPath = resolveSonicBinaryPath();
@@ -243,7 +273,14 @@ function emitSonicProgress(force = false, pausedByLimit = false): void {
   emitRendererEvent('sonic:progress', payload);
 }
 
+/**
+ * Dynamically adjusts the active `rtunes-sonic` worker concurrency limit (`0` pauses active workers).
+ *
+ * @calledBy electron/rpcHandlers.ts (`indexer:analyzeSonic`, `settings:save`), runBackgroundSonicAnalysis
+ * @calls clampSonicWorkerCount, emitSonicProgress, getSonicAnalysisStats, logger.info
+ */
 export function updateSonicWorkerCount(workerCount: number): SonicAnalysisStats {
+  const previousLimit = liveWorkerLimit;
   liveWorkerLimit = clampSonicWorkerCount(workerCount);
   if (analysisRunning && liveWorkerLimit <= 0) {
     cancelRequested = true;
@@ -255,6 +292,17 @@ export function updateSonicWorkerCount(workerCount: number): SonicAnalysisStats 
       }
     }
   }
+  if (previousLimit !== liveWorkerLimit || (analysisRunning && liveWorkerLimit <= 0)) {
+    logger.info(
+      'LIBRARY',
+      `Updated bliss-rs sonic worker limit: ${previousLimit} -> ${liveWorkerLimit}${
+        analysisRunning && liveWorkerLimit <= 0 ? ' (pausing active pool)' : ''
+      }.`,
+      { previousLimit, workerLimit: liveWorkerLimit, running: analysisRunning, activeWorkers: activeTracksMap.size },
+      undefined,
+      'sonic'
+    );
+  }
   if (wakePoolController) {
     wakePoolController();
   }
@@ -264,9 +312,24 @@ export function updateSonicWorkerCount(workerCount: number): SonicAnalysisStats 
   return getSonicAnalysisStats();
 }
 
+/**
+ * Stops any running `rtunes-sonic` worker processes and cancels the current background analysis pass.
+ *
+ * @calledBy electron/rpcHandlers.ts (`indexer:stopSonic`, `settings:save`)
+ * @calls emitSonicProgress, logger.info
+ */
 export function stopBackgroundSonicAnalysis(): { ok: boolean; wasRunning: boolean } {
   const wasRunning = analysisRunning;
   cancelRequested = true;
+  if (wasRunning) {
+    logger.info(
+      'LIBRARY',
+      'Stopping background bliss-rs sonic analysis pool.',
+      { activeWorkers: activeTracksMap.size, sessionAnalyzed: liveSessionAnalyzed, sessionFailed: liveSessionFailed },
+      undefined,
+      'sonic'
+    );
+  }
   for (const proc of Array.from(liveWorkerProcs)) {
     try {
       proc.kill();
@@ -281,6 +344,12 @@ export function stopBackgroundSonicAnalysis(): { ok: boolean; wasRunning: boolea
   return { ok: true, wasRunning };
 }
 
+/**
+ * Recomputes Cross-Domain Similarity Local Scaling (`csls_r_k`, default K=10) across analyzed tracks.
+ *
+ * @calledBy runBackgroundSonicAnalysis
+ * @calls getCoreDb, parseSonicFeatures, normalizeVector, cosineSimilarityUnit, logger.info
+ */
 export async function recomputeCslsHubness(k = 10): Promise<{ updated: number }> {
   const start = Date.now();
   const db = getCoreDb();
@@ -353,10 +422,11 @@ export async function recomputeCslsHubness(k = 10): Promise<{ updated: number }>
   tx();
 
   logger.info(
-    'INDEXER',
+    'LIBRARY',
     `Recomputed CSLS hubness (K=${neighborCount}) across ${results.length} analyzed tracks.`,
     { analyzedCount: results.length, exactMode },
-    Date.now() - start
+    Date.now() - start,
+    'sonic'
   );
   return { updated: results.length };
 }
@@ -366,19 +436,28 @@ class PersistentSonicWorker {
   private pendingResolve: ((res: WorkerLineResult) => void) | null = null;
   private pendingPath = '';
   private stderrBuf = '';
+  private intentionallyDisposed = false;
 
-  constructor(private readonly binaryPath: string) {}
+  constructor(private readonly binaryPath: string, private readonly workerId: number) {}
 
   private ensureSpawned(): void {
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return;
     }
+    this.intentionallyDisposed = false;
     this.stderrBuf = '';
     const proc = spawn(this.binaryPath, ['--batch-stdin'], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = proc;
     liveWorkerProcs.add(proc);
+    logger.debug(
+      'LIBRARY',
+      `Spawned bliss-rs worker #${this.workerId}.`,
+      { workerId: this.workerId, pid: proc.pid ?? null, binaryPath: this.binaryPath },
+      undefined,
+      'sonic'
+    );
 
     const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
@@ -388,6 +467,13 @@ class PersistentSonicWorker {
       try {
         parsed = JSON.parse(trimmed) as WorkerLineResult;
       } catch {
+        logger.warn(
+          'LIBRARY',
+          `bliss-rs worker #${this.workerId} emitted unparseable stdout line.`,
+          { workerId: this.workerId, pendingPath: this.pendingPath || undefined, linePreview: trimmed.slice(0, 160) },
+          undefined,
+          'sonic'
+        );
         return;
       }
       if (this.pendingResolve) {
@@ -407,12 +493,22 @@ class PersistentSonicWorker {
       if (this.child === proc) {
         this.child = null;
       }
+      const diagnostic = this.stderrBuf.trim() || errMsg;
+      if (!this.intentionallyDisposed && !cancelRequested) {
+        logger.warn(
+          'LIBRARY',
+          `bliss-rs worker #${this.workerId} exited unexpectedly.`,
+          { workerId: this.workerId, pendingPath: this.pendingPath || undefined, error: diagnostic },
+          undefined,
+          'sonic'
+        );
+      }
       if (this.pendingResolve) {
         const resFn = this.pendingResolve;
         const fpath = this.pendingPath;
         this.pendingResolve = null;
         this.pendingPath = '';
-        resFn({ path: fpath, ok: false, error: this.stderrBuf.trim() || errMsg });
+        resFn({ path: fpath, ok: false, error: diagnostic });
       }
     };
 
@@ -441,6 +537,7 @@ class PersistentSonicWorker {
   }
 
   dispose(): void {
+    this.intentionallyDisposed = true;
     const proc = this.child;
     this.child = null;
     if (proc) {
@@ -459,6 +556,13 @@ class PersistentSonicWorker {
   }
 }
 
+/**
+ * Runs the work-stealing `rtunes-sonic` (`bliss-rs`) background acoustic analysis pool
+ * over unanalyzed tracks in `core.sqlite`, persisting 8D Sonic DNA, Morton Z-order, and CSLS hubness.
+ *
+ * @calledBy electron/indexer.ts (`scheduleBackgroundSonicAnalysis`), electron/rpcHandlers.ts (`indexer:analyzeSonic`), electron/cli.ts (`db analyze-sonic`)
+ * @calls getSettings, getSonicAnalysisStats, resolveSonicBinaryPath, getMaxSonicWorkers, clampSonicWorkerCount, getCoreDb, recomputeCslsHubness, emitSonicProgress, emitRendererEvent, logger.info, logger.warn, logger.error
+ */
 export async function runBackgroundSonicAnalysis(
   options: {
     limit?: number;
@@ -469,6 +573,13 @@ export async function runBackgroundSonicAnalysis(
 ): Promise<SonicAnalysisRunResult> {
   if (getSettings().sonicEnabled === false) {
     const stats = getSonicAnalysisStats();
+    logger.info(
+      'LIBRARY',
+      'Sonic analysis skipped: acoustic analysis is disabled in settings.',
+      { reason: 'sonic-disabled', pendingTracks: stats.pendingTracks, binaryAvailable: stats.binaryAvailable },
+      undefined,
+      'sonic'
+    );
     return {
       ok: true,
       skipped: true,
@@ -484,6 +595,13 @@ export async function runBackgroundSonicAnalysis(
       updateSonicWorkerCount(options.workerCount);
     }
     const stats = getSonicAnalysisStats();
+    logger.debug(
+      'LIBRARY',
+      'Sonic analysis trigger skipped: worker pool is already running.',
+      { reason: 'already-running', activeWorkers: activeTracksMap.size, pendingTracks: stats.pendingTracks, workerLimit: liveWorkerLimit },
+      undefined,
+      'sonic'
+    );
     return {
       ok: true,
       skipped: true,
@@ -499,14 +617,25 @@ export async function runBackgroundSonicAnalysis(
   const db = getCoreDb();
 
   if (!binaryPath) {
+    const stats = getSonicAnalysisStats();
     if (!loggedMissingBinary) {
       loggedMissingBinary = true;
-      logger.info(
-        'INDEXER',
-        'rtunes-sonic binary not found; skipping local acoustic analysis (graceful fallback active).'
+      logger.warn(
+        'LIBRARY',
+        'rtunes-sonic (bliss-rs) binary not found; skipping local acoustic analysis (graceful fallback active).',
+        { reason: 'binary-missing', pendingTracks: stats.pendingTracks, candidatesChecked: getSonicBinaryCandidates() },
+        undefined,
+        'sonic'
+      );
+    } else {
+      logger.debug(
+        'LIBRARY',
+        'Sonic analysis skipped: rtunes-sonic binary unavailable.',
+        { reason: 'binary-missing', pendingTracks: stats.pendingTracks },
+        undefined,
+        'sonic'
       );
     }
-    const stats = getSonicAnalysisStats();
     return {
       ok: true,
       skipped: true,
@@ -531,6 +660,13 @@ export async function runBackgroundSonicAnalysis(
 
   if (initialWorkers <= 0 && !options.limit) {
     const stats = getSonicAnalysisStats();
+    logger.info(
+      'LIBRARY',
+      'Sonic analysis skipped: worker limit is 0 (paused).',
+      { reason: 'worker-limit-zero', pendingTracks: stats.pendingTracks },
+      undefined,
+      'sonic'
+    );
     return {
       ok: true,
       skipped: true,
@@ -542,7 +678,32 @@ export async function runBackgroundSonicAnalysis(
     };
   }
 
-  const { maxWorkers } = getMaxSonicWorkers();
+  const initialStats = getSonicAnalysisStats();
+  if (initialStats.pendingTracks <= 0) {
+    logger.info(
+      'LIBRARY',
+      'Sonic analysis skipped: 0 pending tracks remaining.',
+      {
+        reason: 'no-pending-tracks',
+        totalTracks: initialStats.totalTracks,
+        analyzedTracks: initialStats.analyzedTracks,
+        failedTracks: initialStats.failedTracks ?? 0,
+      },
+      undefined,
+      'sonic'
+    );
+    return {
+      ok: true,
+      skipped: true,
+      binaryAvailable: true,
+      analyzed: 0,
+      failed: 0,
+      remaining: 0,
+      cslsUpdated: 0,
+    };
+  }
+
+  const { totalCpus, maxWorkers } = getMaxSonicWorkers();
   liveWorkerLimit = initialWorkers > 0 ? initialWorkers : clampSonicWorkerCount(2);
   cancelRequested = false;
   analysisRunning = true;
@@ -554,11 +715,31 @@ export async function runBackgroundSonicAnalysis(
   const continuous = Boolean(options.continuous || !options.limit);
   const hardLimit = options.limit && options.limit > 0 ? Math.max(1, Number(options.limit)) : Infinity;
 
+  logger.info(
+    'LIBRARY',
+    `Initialized bliss-rs (rtunes-sonic) analysis pool (${liveWorkerLimit} worker${liveWorkerLimit === 1 ? '' : 's'}, ${initialStats.pendingTracks} pending).`,
+    {
+      binaryPath,
+      workerLimit: liveWorkerLimit,
+      maxWorkers,
+      totalCpus,
+      totalTracks: initialStats.totalTracks,
+      analyzedTracks: initialStats.analyzedTracks,
+      pendingTracks: initialStats.pendingTracks,
+      failedTracks: initialStats.failedTracks ?? 0,
+      mode: continuous ? 'continuous' : `limit=${hardLimit}`,
+    },
+    undefined,
+    'sonic'
+  );
+
   let analyzed = 0;
   let failed = 0;
   let cslsUpdated = 0;
   let cslsSinceLast = 0;
   let dispatched = 0;
+  let lastBatchLogAt = Date.now();
+  let lastBatchLogProcessed = 0;
   const sampleErrors: { id: number; filePath: string; error: string }[] = [];
 
   try {
@@ -590,6 +771,8 @@ export async function runBackgroundSonicAnalysis(
       }
 
       let added = 0;
+      let batchUnreachable = 0;
+      const sampleUnreachableIds: number[] = [];
       for (const row of rows) {
         if (attemptedUnreachable.has(row.id)) continue;
         const resolvedPath =
@@ -600,6 +783,10 @@ export async function runBackgroundSonicAnalysis(
             : null;
         if (!resolvedPath) {
           attemptedUnreachable.add(row.id);
+          batchUnreachable++;
+          if (sampleUnreachableIds.length < 5) {
+            sampleUnreachableIds.push(row.id);
+          }
           continue;
         }
         pendingQueue.push({
@@ -610,6 +797,21 @@ export async function runBackgroundSonicAnalysis(
           filePath: resolvedPath,
         });
         added++;
+      }
+
+      if (batchUnreachable > 0) {
+        logger.warn(
+          'LIBRARY',
+          `Skipped ${batchUnreachable} unreachable audio file(s) during sonic queue refill.`,
+          {
+            batchUnreachable,
+            totalSkippedUnreachable: attemptedUnreachable.size,
+            queuedInBatch: added,
+            sampleTrackIds: sampleUnreachableIds,
+          },
+          undefined,
+          'sonic'
+        );
       }
 
       if (added === 0 && rows.length < 128) {
@@ -647,8 +849,36 @@ export async function runBackgroundSonicAnalysis(
 
     const activeWorkerPromises = new Map<number, Promise<void>>();
 
+    const maybeLogBatchProgress = () => {
+      const processed = analyzed + failed;
+      const now = Date.now();
+      if (
+        processed > lastBatchLogProcessed &&
+        (processed - lastBatchLogProcessed >= 50 || now - lastBatchLogAt >= 60_000)
+      ) {
+        lastBatchLogProcessed = processed;
+        lastBatchLogAt = now;
+        const midStats = getSonicAnalysisStats();
+        logger.info(
+          'LIBRARY',
+          `Sonic analysis batch progress: ${analyzed} analyzed, ${failed} failed, ${attemptedUnreachable.size} skipped, ${midStats.pendingTracks} pending.`,
+          {
+            analyzed,
+            failed,
+            skippedUnreachable: attemptedUnreachable.size,
+            pendingTracks: midStats.pendingTracks,
+            activeWorkers: activeTracksMap.size,
+            workerLimit: liveWorkerLimit,
+            tracksPerMin: midStats.tracksPerMin,
+          },
+          now - liveSessionStartedAt,
+          'sonic'
+        );
+      }
+    };
+
     const runWorkerLoop = async (workerId: number) => {
-      const worker = new PersistentSonicWorker(binaryPath);
+      const worker = new PersistentSonicWorker(binaryPath, workerId);
       try {
         while (!cancelRequested) {
           if (liveWorkerLimit <= 0 || workerId > liveWorkerLimit) {
@@ -686,14 +916,24 @@ export async function runBackgroundSonicAnalysis(
             updFail.run(item.id);
             failed++;
             liveSessionFailed++;
+            const errMsg = out?.error || (out ? 'invalid-payload' : 'no-output');
             if (sampleErrors.length < 5) {
               sampleErrors.push({
                 id: item.id,
                 filePath: item.filePath,
-                error: out?.error || (out ? 'invalid-payload' : 'no-output'),
+                error: errMsg,
               });
+              logger.warn(
+                'LIBRARY',
+                `Sonic decode failed for track #${item.id} ("${item.artist} - ${item.title}").`,
+                { workerId, trackId: item.id, filePath: item.filePath, error: errMsg },
+                undefined,
+                'sonic'
+              );
             }
           }
+
+          maybeLogBatchProgress();
 
           if (cslsSinceLast >= 500 && options.recomputeCsls !== false && !cancelRequested) {
             cslsSinceLast = 0;
@@ -750,16 +990,27 @@ export async function runBackgroundSonicAnalysis(
     const stats = getSonicAnalysisStats();
     if (failed > 0 && sampleErrors.length > 0) {
       logger.warn(
-        'INDEXER',
-        `Sonic analysis had ${failed} decode failures (marked analyzed to prevent retries; showing first ${sampleErrors.length}).`,
-        { binaryPath, sampleErrors }
+        'LIBRARY',
+        `Sonic analysis had ${failed} decode failure(s) (marked analyzed to prevent retries; showing first ${sampleErrors.length}).`,
+        { binaryPath, failed, skippedUnreachable: attemptedUnreachable.size, sampleErrors },
+        undefined,
+        'sonic'
       );
     }
     logger.info(
-      'INDEXER',
-      `Sonic analysis ${cancelRequested ? 'paused/stopped' : 'pass complete'}: ${analyzed} analyzed, ${failed} failed, ${stats.pendingTracks} remaining (${continuous ? 'continuous' : `limit=${hardLimit}`}).`,
-      { analyzed, failed, remaining: stats.pendingTracks, cslsUpdated, workerLimit: liveWorkerLimit },
-      Date.now() - liveSessionStartedAt
+      'LIBRARY',
+      `Sonic analysis ${cancelRequested ? 'paused/stopped' : 'pass complete'}: ${analyzed} analyzed, ${failed} failed, ${attemptedUnreachable.size} skipped, ${stats.pendingTracks} remaining (${continuous ? 'continuous' : `limit=${hardLimit}`}).`,
+      {
+        analyzed,
+        failed,
+        skippedUnreachable: attemptedUnreachable.size,
+        remaining: stats.pendingTracks,
+        cslsUpdated,
+        workerLimit: liveWorkerLimit,
+        totalCpus,
+      },
+      Date.now() - liveSessionStartedAt,
+      'sonic'
     );
 
     return {
@@ -770,6 +1021,20 @@ export async function runBackgroundSonicAnalysis(
       remaining: stats.pendingTracks,
       cslsUpdated,
     };
+  } catch (err) {
+    logger.error(
+      'LIBRARY',
+      'Sonic analysis worker pool failed with unhandled error.',
+      {
+        binaryPath,
+        analyzed,
+        failed,
+        error: err instanceof Error ? err.message : String(err),
+      },
+      Date.now() - liveSessionStartedAt,
+      'sonic'
+    );
+    throw err;
   } finally {
     analysisRunning = false;
     activeTracksMap.clear();

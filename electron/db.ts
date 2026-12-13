@@ -412,6 +412,12 @@ export function computeTrackUid(track: {
   return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
 }
 
+/**
+ * Initializes all 5 WAL-configured SQLite domain databases, idempotent column migrations,
+ * triggers (including `tracks_date_added_ai`), and FTS5 indexes.
+ * @calledBy electron/main.ts, electron/server.ts, electron/cli.ts, getCoreDb, getUsersDb
+ * @calls openConfiguredDb, copyLegacyTable, backfillTrackUids, registerDbShutdownHooks
+ */
 export function initDatabase(customPath?: string): Database.Database {
   if (coreDbInstance && cacheDbInstance && videoDbInstance && storeDbInstance && usersDbInstance) {
     return coreDbInstance;
@@ -686,6 +692,9 @@ export function initDatabase(customPath?: string): Database.Database {
     if (!cols.some((c) => c.name === 'exclude_from_smart_playlists')) {
       coreDb.exec('ALTER TABLE tracks ADD COLUMN exclude_from_smart_playlists INTEGER DEFAULT 0');
     }
+    if (!cols.some((c) => c.name === 'date_added')) {
+      coreDb.exec('ALTER TABLE tracks ADD COLUMN date_added TEXT');
+    }
     for (const col of [
       'mbid_release',
       'mbid_release_group',
@@ -734,7 +743,12 @@ export function initDatabase(customPath?: string): Database.Database {
       CREATE INDEX IF NOT EXISTS idx_tracks_isrc ON tracks(isrc) WHERE isrc IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_lastfm ON tracks(lastfm_id) WHERE lastfm_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_deezer ON tracks(deezer_id) WHERE deezer_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tracks_date_added ON tracks(date_added DESC);
     `);
+    // Ensure all existing tracks have a reliable date_added timestamp
+    coreDb.exec(
+      "UPDATE tracks SET date_added = datetime('now') WHERE date_added IS NULL OR TRIM(date_added) = ''"
+    );
     const playsBackfilled = coreDb
       .prepare("SELECT value FROM settings WHERE key = 'combined_plays_backfilled_v1'")
       .get() as { value?: string } | undefined;
@@ -843,6 +857,13 @@ export function initDatabase(customPath?: string): Database.Database {
   const notRemoteImportGuard =
     "COALESCE((SELECT value FROM settings WHERE key = 'sync_applying_remote'), '0') != '1'";
   coreDb.exec(`
+    DROP TRIGGER IF EXISTS tracks_date_added_ai;
+    CREATE TRIGGER tracks_date_added_ai AFTER INSERT ON tracks
+    WHEN new.date_added IS NULL OR TRIM(new.date_added) = ''
+    BEGIN
+      UPDATE tracks SET date_added = datetime('now') WHERE id = new.id;
+    END;
+
     DROP TRIGGER IF EXISTS tracks_sync_ai;
     CREATE TRIGGER tracks_sync_ai AFTER INSERT ON tracks
     WHEN ${notRemoteImportGuard}
@@ -1400,6 +1421,12 @@ export function initDatabase(customPath?: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_user_api_keys_uid ON user_api_keys(user_id, revoked_at);
     CREATE INDEX IF NOT EXISTS idx_user_api_keys_hash ON user_api_keys(key_hash);
+
+    CREATE TABLE IF NOT EXISTS user_smart_playlist_prefs (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      visible_fields_json TEXT NOT NULL,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
   `);
 
   const uCols = usersDb.prepare("PRAGMA table_info('users')").all() as { name: string }[];

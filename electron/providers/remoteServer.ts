@@ -488,7 +488,7 @@ async function runSyncDeltaInternal(
       popularity_updated_at, artist_top_track_plays, artist_total_plays, artist_median_listen_count,
       artist_relative_popularity_score, artist_rarity_multiplier, discovery_score,
       sonic_dna, sonic_zorder, sonic_features_json, csls_r_k, sonic_analyzed_at,
-      local_star_rating, is_loved, play_count, last_played,
+      local_star_rating, is_loved, play_count, last_played, date_added,
       metadata_loaded, exclude_from_smart_playlists
     ) VALUES (
       @track_uid, COALESCE(@sync_rev, 0), @remote_nfs_path, COALESCE(@alternate_paths, '[]'),
@@ -504,7 +504,7 @@ async function runSyncDeltaInternal(
       COALESCE(@discovery_score, 0),
       COALESCE(@sonic_dna, ''), @sonic_zorder, COALESCE(@sonic_features_json, ''), COALESCE(@csls_r_k, 0), @sonic_analyzed_at,
       COALESCE(@local_star_rating, 0), COALESCE(@is_loved, 0), COALESCE(@play_count, 0),
-      @last_played,
+      @last_played, COALESCE(NULLIF(@date_added, ''), datetime('now')),
       COALESCE(@metadata_loaded, 0), COALESCE(@exclude_from_smart_playlists, 0)
     )
     ON CONFLICT(track_uid) WHERE track_uid IS NOT NULL DO UPDATE SET
@@ -555,6 +555,7 @@ async function runSyncDeltaInternal(
       is_loved = excluded.is_loved,
       play_count = MAX(COALESCE(tracks.play_count, 0), COALESCE(excluded.play_count, 0)),
       last_played = COALESCE(excluded.last_played, tracks.last_played),
+      date_added = COALESCE(NULLIF(excluded.date_added, ''), tracks.date_added),
       metadata_loaded = excluded.metadata_loaded,
       exclude_from_smart_playlists = excluded.exclude_from_smart_playlists
   `);
@@ -672,6 +673,7 @@ async function runSyncDeltaInternal(
               csls_r_k: t.csls_r_k ?? 0,
               sonic_analyzed_at: t.sonic_analyzed_at ?? null,
               last_played: t.last_played ?? null,
+              date_added: t.date_added ?? null,
               metadata_loaded: t.metadata_loaded ?? 0,
               exclude_from_smart_playlists: t.exclude_from_smart_playlists ?? 0,
             };

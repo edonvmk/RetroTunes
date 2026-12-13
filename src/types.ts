@@ -204,39 +204,9 @@ export interface PlaylistRow {
   videoCount?: number;
 }
 
-export type SmartField =
-  | 'title'
-  | 'artist'
-  | 'album'
-  | 'album_artist'
-  | 'genre'
-  | 'year'
-  | 'bitrate'
-  | 'format'
-  | 'play_count'
-  | 'local_star_rating'
-  | 'is_loved'
-  | 'keep_cached'
-  | 'global_listen_count'
-  | 'lastfm_plays'
-  | 'audiodb_plays'
-  | 'combined_global_plays'
-  | 'artist_median_listen_count'
-  | 'artist_relative_popularity_score'
-  | 'artist_rarity_multiplier'
-  | 'discovery_score'
-  | 'duration'
-  | 'track_num'
-  | 'disc_num'
-  | 'file_size'
-  | 'date_added'
-  | 'last_played'
-  | 'remote_nfs_path'
-  | 'has_lyrics'
-  | 'has_artwork'
-  | 'is_unplayed'
-  | 'is_hd_audio'
-  | 'artist_scene_affinity';
+export type SmartField = string;
+
+export type SmartFieldDataType = 'integer' | 'real' | 'text' | 'date' | 'boolean';
 
 export type SmartOperator =
   | 'is'
@@ -256,6 +226,38 @@ export type SmartOperator =
   | 'not_in_list'
   | 'is_empty'
   | 'not_empty';
+
+export interface SmartSortRule {
+  field: string;
+  direction: 'asc' | 'desc';
+}
+
+export interface SmartFieldSchema {
+  name: string;
+  label: string;
+  sqliteType: string;
+  dataType: SmartFieldDataType;
+  operators: SmartOperator[];
+  filterable: boolean;
+  sortable: boolean;
+  defaultVisible: boolean;
+  isVirtual?: boolean;
+  uiHint?: 'rating' | 'scene' | 'duration' | 'bytes' | 'bitrate';
+  hasSuggestions?: boolean;
+  unit?: string;
+}
+
+export interface SmartPlaylistSchemaResponse {
+  fields: SmartFieldSchema[];
+  defaultVisibleFields: string[];
+  maxRandomSeedLength: number;
+}
+
+export interface UserSmartPlaylistFieldPrefs {
+  visibleFields: string[];
+  isCustom: boolean;
+  scope: 'user' | 'local' | 'default';
+}
 
 export type RegenerateInterval =
   | 'live'
@@ -282,6 +284,9 @@ export interface SmartRuleGroup {
   type?: 'group';
   match: 'ALL' | 'ANY';
   conditions: (SmartRule | SmartRuleGroup)[];
+  sortRules?: SmartSortRule[];
+  useSeededRandom?: boolean;
+  randomSeed?: string;
   maxPerArtist?: number | null;
   maxPerAlbum?: number | null;
   avoidBackToBackArtist?: boolean;
@@ -647,6 +652,9 @@ export interface AppSettings {
   lastUsedEgeniusProfileId?: number | null;
   showOfflineDevices?: boolean;
   lcdArtistClickBehavior?: 'jump' | 'filter';
+  shuffleEnabled?: boolean;
+  repeatMode?: 'off' | 'all' | 'one';
+  smartPlaylistVisibleFields?: string[];
   genreMapUseLastfm?: boolean;
   genreMapLastfmWeight?: number;
   lanServerPort?: number;

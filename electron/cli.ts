@@ -20,6 +20,7 @@ import {
   resolveEffectiveRemoteServerToken,
 } from './settings';
 import { platformDriver } from './platform';
+import { logger } from './logger';
 import {
   getRegisteredDevicesAsync,
   getRtunesMtpBinaryPath,
@@ -161,7 +162,7 @@ Library, Playlists, Store & Devices:
   db scan [--path <dir>] [--json]
   db rebuild [--json]
   db update-popularity [--force] [--limit <n>] [--json]
-  db analyze-sonic [--limit <n>] [--json]
+  db analyze-sonic [--limit <n>] [--workers <n>] [--json]
   db deduplicate [--json]
   db prune-out-of-scope [--json]
   db rebuild-genre-matrix [--lastfm-weight <0-100>] [--reset-stuck] [--json]
@@ -170,10 +171,56 @@ Library, Playlists, Store & Devices:
   genre-map --genre "<genre>" [--min 0.55] [--artist "<name>"] [--json]
   store queue [--json]
   device list [--json]
-  device sync [--dry-run] [--uuid <id>] [--json]`;
+  device sync [--dry-run] [--uuid <id>] [--json]
+
+Playback Controls:
+  playback [status] [--json]
+      Show persisted shuffleEnabled and repeatMode playback settings.
+  playback shuffle [on|off|toggle] [--json]
+      Get or update persisted shuffle state (shuffleEnabled).
+  playback repeat [off|all|one|cycle] [--json]
+      Get or update persisted repeat mode (repeatMode: off -> all -> one).`;
   console.log(helpText);
 }
 
+type RepeatMode = 'off' | 'all' | 'one';
+
+function readPlaybackSettings(settings: ReturnType<typeof getSettings>): {
+  shuffleEnabled: boolean;
+  repeatMode: RepeatMode;
+} {
+  const rawRepeat = settings.repeatMode;
+  const repeatMode: RepeatMode =
+    rawRepeat === 'all' || rawRepeat === 'one' || rawRepeat === 'off' ? rawRepeat : 'off';
+  return {
+    shuffleEnabled: Boolean(settings.shuffleEnabled),
+    repeatMode,
+  };
+}
+
+function buildCpuDiagnostics(configuredWorkers?: number) {
+  const cpuInfo = platformDriver.getCpuQuotaInfo();
+  const availableCores = platformDriver.getAvailableCpuCores();
+  const maxSonicWorkers = Math.max(1, availableCores - 1);
+  const rawConfigured = configuredWorkers ?? Math.min(2, maxSonicWorkers);
+  const effectiveSonicWorkers = Number.isFinite(rawConfigured)
+    ? Math.max(0, Math.min(maxSonicWorkers, Math.round(rawConfigured)))
+    : Math.min(2, maxSonicWorkers);
+  return {
+    availableCores,
+    hostCores: cpuInfo.hostCores,
+    source: cpuInfo.source,
+    maxSonicWorkers,
+    configuredSonicWorkers: rawConfigured,
+    effectiveSonicWorkers,
+  };
+}
+
+/**
+ * Run 5-DB integrity checks, CPU/container quota diagnostics, MTP helper, and transcoder checks.
+ * @calledBy electron/cli.ts (main)
+ * @calls initDatabase, ensureRbacSeeded, getDatabaseDiagnostics, getDomainDatabaseHealth, platformDriver.getCpuQuotaInfo, platformDriver.getAvailableCpuCores
+ */
 async function cmdDoctor(asJson: boolean) {
   initDatabase();
   ensureRbacSeeded();
@@ -182,6 +229,7 @@ async function cmdDoctor(asJson: boolean) {
   const allDbsOk = domainDbs.length === 5 && domainDbs.every((d) => d.ok);
   const coreIntegrity = domainDbs.find((d) => d.domain === 'core')?.integrity || 'unknown';
   const settings = getSettings();
+  const cpu = buildCpuDiagnostics(settings.sonicWorkerCount);
   const mtpBin = getRtunesMtpBinaryPath();
   const mtpExists = fs.existsSync(mtpBin);
   const isDev = process.env.NODE_ENV === 'development' || process.argv.includes('--dev');
@@ -195,6 +243,7 @@ async function cmdDoctor(asJson: boolean) {
     electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE === '1',
     isDev,
     platformDriver: platformDriver.platform,
+    cpu,
     database: {
       path: dbDiag.dbFilePath,
       integrity: allDbsOk ? 'ok' : coreIntegrity,
@@ -221,6 +270,9 @@ async function cmdDoctor(asJson: boolean) {
     console.log('=== RetroTunes (rTunes) Doctor ===');
     console.log(`OS / Arch       : ${result.platform} (${result.arch})`);
     console.log(`PlatformDriver  : ${result.platformDriver}`);
+    console.log(
+      `CPU Cores       : ${result.cpu.availableCores} available / ${result.cpu.hostCores} host (source=${result.cpu.source}, sonicWorkers=${result.cpu.effectiveSonicWorkers}/${result.cpu.maxSonicWorkers})`
+    );
     console.log(`isDev           : ${result.isDev}`);
     for (const d of domainDbs) {
       console.log(
@@ -236,10 +288,17 @@ async function cmdDoctor(asJson: boolean) {
   return result.ok ? 0 : 1;
 }
 
+/**
+ * Report runtime mode, CPU quota diagnostics, playback controls, 5-DB health, UAC, and transcoder status.
+ * @calledBy electron/cli.ts (main)
+ * @calls initDatabase, ensureRbacSeeded, getSettings, resolveAppMode, buildCpuDiagnostics, readPlaybackSettings
+ */
 async function cmdStatus(asJson: boolean) {
   initDatabase();
   ensureRbacSeeded();
   const settings = getSettings();
+  const cpu = buildCpuDiagnostics(settings.sonicWorkerCount);
+  const playback = readPlaybackSettings(settings);
   const runtime = resolveAppMode(settings.appMode);
   const domainDbs = getDomainDatabaseHealth();
   const dbDiag = getDatabaseDiagnostics();
@@ -284,6 +343,8 @@ async function cmdStatus(asJson: boolean) {
     clientSource: settings.clientSource,
     dockerServerUrl: remoteServerUrl,
     hasRemoteServerToken,
+    cpu,
+    playback,
     auth: {
       authGateEnabled: Boolean(settings.authGateEnabled),
       authMode: settings.authMode,
@@ -317,6 +378,10 @@ async function cmdStatus(asJson: boolean) {
   } else {
     console.log('=== RetroTunes (rTunes) Status ===');
     console.log(`App Mode        : ${payload.appMode} (locked=${payload.isModeLocked}, reason=${payload.lockReason || 'none'})`);
+    console.log(
+      `CPU Cores       : ${payload.cpu.availableCores} available / ${payload.cpu.hostCores} host (source=${payload.cpu.source}, sonicWorkers=${payload.cpu.effectiveSonicWorkers}/${payload.cpu.maxSonicWorkers})`
+    );
+    console.log(`Playback        : shuffle=${payload.playback.shuffleEnabled ? 'on' : 'off'} repeat=${payload.playback.repeatMode}`);
     console.log(`Remote Server   : ${payload.dockerServerUrl || '(none)'} [token=${payload.hasRemoteServerToken ? 'SET' : 'NONE'}]`);
     console.log(`Auth Gate       : enabled=${payload.auth.authGateEnabled} mode=${payload.auth.authMode} guestRoadie=${payload.auth.allowGuestRoadie}`);
     console.log(`Users & Sessions: ${totalUsers} user(s) (${activeUsers} active, ${suspendedUsers} suspended), ${activeSessions} active session(s)`);
@@ -688,6 +753,116 @@ async function cmdStoreQueue(asJson: boolean) {
   return 0;
 }
 
+/**
+ * Inspect or update persisted playback controls (shuffleEnabled and repeatMode) from the CLI.
+ * @calledBy electron/cli.ts (main)
+ * @calls initDatabase, getSettings, saveSettings, readPlaybackSettings, logger.info
+ */
+export async function cmdPlayback(
+  sub: string | undefined,
+  restPositional: string[],
+  asJson: boolean
+): Promise<number> {
+  initDatabase();
+  const current = readPlaybackSettings(getSettings());
+  const action = (sub || 'status').trim().toLowerCase();
+
+  if (action === 'status') {
+    const payload = { ok: true, ...current };
+    if (asJson) {
+      out(payload, true);
+    } else {
+      console.log(`Shuffle : ${current.shuffleEnabled ? 'on' : 'off'}`);
+      console.log(`Repeat  : ${current.repeatMode}`);
+    }
+    return 0;
+  }
+
+  if (action === 'shuffle') {
+    const rawArg = (restPositional[0] || '').trim().toLowerCase();
+    if (!rawArg) {
+      const payload = { ok: true, ...current, changed: false };
+      if (asJson) {
+        out(payload, true);
+      } else {
+        console.log(`Shuffle: ${current.shuffleEnabled ? 'on' : 'off'}`);
+      }
+      return 0;
+    }
+
+    let nextShuffle: boolean;
+    if (rawArg === 'on' || rawArg === 'true' || rawArg === '1') {
+      nextShuffle = true;
+    } else if (rawArg === 'off' || rawArg === 'false' || rawArg === '0') {
+      nextShuffle = false;
+    } else if (rawArg === 'toggle') {
+      nextShuffle = !current.shuffleEnabled;
+    } else {
+      throw new Error('Usage: cli playback shuffle [on|off|toggle] [--json]');
+    }
+
+    const changed = nextShuffle !== current.shuffleEnabled;
+    const saved = saveSettings({ shuffleEnabled: nextShuffle });
+    const updated = readPlaybackSettings(saved);
+    logger.info(
+      'PLAYBACK',
+      `CLI updated shuffleEnabled (${current.shuffleEnabled} -> ${updated.shuffleEnabled})`,
+      { previous: current.shuffleEnabled, shuffleEnabled: updated.shuffleEnabled, changed },
+      undefined,
+      'cli'
+    );
+    const payload = { ok: true, ...updated, changed };
+    if (asJson) {
+      out(payload, true);
+    } else {
+      console.log(`Shuffle: ${updated.shuffleEnabled ? 'on' : 'off'}${changed ? ' (updated)' : ' (unchanged)'}`);
+    }
+    return 0;
+  }
+
+  if (action === 'repeat') {
+    const rawArg = (restPositional[0] || '').trim().toLowerCase();
+    if (!rawArg) {
+      const payload = { ok: true, ...current, changed: false };
+      if (asJson) {
+        out(payload, true);
+      } else {
+        console.log(`Repeat: ${current.repeatMode}`);
+      }
+      return 0;
+    }
+
+    let nextRepeat: RepeatMode;
+    if (rawArg === 'off' || rawArg === 'all' || rawArg === 'one') {
+      nextRepeat = rawArg;
+    } else if (rawArg === 'cycle' || rawArg === 'toggle') {
+      nextRepeat = current.repeatMode === 'off' ? 'all' : current.repeatMode === 'all' ? 'one' : 'off';
+    } else {
+      throw new Error('Usage: cli playback repeat [off|all|one|cycle] [--json]');
+    }
+
+    const changed = nextRepeat !== current.repeatMode;
+    const saved = saveSettings({ repeatMode: nextRepeat });
+    const updated = readPlaybackSettings(saved);
+    logger.info(
+      'PLAYBACK',
+      `CLI updated repeatMode (${current.repeatMode} -> ${updated.repeatMode})`,
+      { previous: current.repeatMode, repeatMode: updated.repeatMode, changed },
+      undefined,
+      'cli'
+    );
+    const payload = { ok: true, ...updated, changed };
+    if (asJson) {
+      out(payload, true);
+    } else {
+      console.log(`Repeat: ${updated.repeatMode}${changed ? ' (updated)' : ' (unchanged)'}`);
+    }
+    return 0;
+  }
+
+  throw new Error('Usage: cli playback <status | shuffle [on|off|toggle] | repeat [off|all|one|cycle]> [--json]');
+}
+
 async function cmdPlaylistEgenius(flags: Record<string, string | boolean>, asJson: boolean) {
   initDatabase();
   const trackId = Number(flags['track-id'] || flags.trackId || 0);
@@ -809,6 +984,10 @@ async function main() {
       process.exitCode = await cmdUac(sub, restPositional, flags, asJson);
       return;
     }
+    if (group === 'playback') {
+      process.exitCode = await cmdPlayback(sub, restPositional, asJson);
+      return;
+    }
     if (group === 'device' && sub === 'list') {
       process.exitCode = await cmdDeviceList(asJson);
       return;
@@ -846,8 +1025,17 @@ async function main() {
     if (group === 'db' && sub === 'analyze-sonic') {
       initDatabase();
       const limit = flags.limit ? Number(flags.limit) : 250;
-      const res = await runBackgroundSonicAnalysis({ limit });
-      out(res, asJson);
+      const availableCores = platformDriver.getAvailableCpuCores();
+      const maxWorkers = Math.max(1, availableCores - 1);
+      const rawWorkers =
+        flags.workers !== undefined
+          ? Number(flags.workers)
+          : getSettings().sonicWorkerCount ?? Math.min(2, maxWorkers);
+      const workerCount = Number.isFinite(rawWorkers)
+        ? Math.max(1, Math.min(maxWorkers, Math.round(rawWorkers)))
+        : Math.min(2, maxWorkers);
+      const res = await runBackgroundSonicAnalysis({ limit, workerCount });
+      out({ ...res, workerCount, availableCores }, asJson);
       process.exitCode = res.ok ? 0 : 1;
       return;
     }
@@ -858,27 +1046,11 @@ async function main() {
       process.exitCode = 0;
       return;
     }
-    if (group === 'db' && sub === 'analyze-sonic') {
-      initDatabase();
-      const limit = flags.limit ? Number(flags.limit) : 250;
-      const res = await runBackgroundSonicAnalysis({ limit });
-      out(res, asJson);
-      process.exitCode = res.ok ? 0 : 1;
-      return;
-    }
     if (group === 'db' && sub === 'prune-out-of-scope') {
       initDatabase();
       const res = pruneOutOfScopeLibraryItems();
       out({ ok: true, ...res }, asJson);
       process.exitCode = 0;
-      return;
-    }
-    if (group === 'db' && sub === 'analyze-sonic') {
-      initDatabase();
-      const limit = flags.limit ? Number(flags.limit) : 250;
-      const res = await runBackgroundSonicAnalysis({ limit });
-      out(res, asJson);
-      process.exitCode = res.ok ? 0 : 1;
       return;
     }
     if (group === 'db' && sub === 'rebuild-genre-matrix') {
@@ -894,14 +1066,6 @@ async function main() {
       });
       out({ ok: true, ...res }, asJson);
       process.exitCode = 0;
-      return;
-    }
-    if (group === 'db' && sub === 'analyze-sonic') {
-      initDatabase();
-      const limit = flags.limit ? Number(flags.limit) : 250;
-      const res = await runBackgroundSonicAnalysis({ limit });
-      out(res, asJson);
-      process.exitCode = res.ok ? 0 : 1;
       return;
     }
     if (group === 'artist-map') {
@@ -1070,7 +1234,7 @@ async function main() {
     }
 
     console.error(
-      'Usage: npm run cli -- <--help | doctor | status | auth setup ... | client <login|logout|sync> | uac <users|roles|suspend|activate|approvals|approve|reject> | device <list|sync> | db <stats|scan|rebuild|update-popularity|deduplicate|prune-out-of-scope|rebuild-genre-matrix> | store queue | playlist egenius ... | reset-password <username> [--password <newpass>]> [--json]'
+      'Usage: npm run cli -- <--help | doctor | status | auth setup ... | client <login|logout|sync> | uac <users|roles|suspend|activate|approvals|approve|reject> | playback <status|shuffle|repeat> | device <list|sync> | db <stats|scan|rebuild|update-popularity|analyze-sonic|deduplicate|prune-out-of-scope|rebuild-genre-matrix> | store queue | playlist egenius ... | reset-password <username> [--password <newpass>]> [--json]'
     );
     process.exitCode = 1;
   } catch (err) {

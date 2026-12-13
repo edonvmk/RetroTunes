@@ -6,8 +6,11 @@ import {
   List,
   Pause,
   Play,
+  Repeat,
+  Repeat1,
   Search,
   Settings,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume2,
@@ -19,6 +22,7 @@ import { formatDuration, invokeRpc } from '../bridge';
 
 export type LcdMode = 'info' | 'spectrum' | 'db_sync' | 'epod_sync';
 export type LibraryViewMode = 'coverflow' | 'list' | 'grid';
+export type RepeatMode = 'off' | 'all' | 'one';
 
 interface LcdPlaybackHeaderProps {
   audioRef: React.RefObject<HTMLAudioElement | null>;
@@ -41,9 +45,14 @@ interface LcdPlaybackHeaderProps {
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   lcdArtistClickBehavior?: 'jump' | 'filter';
+  shuffleEnabled: boolean;
+  repeatMode: RepeatMode;
+  onToggleShuffle: () => void;
+  onCycleRepeat: () => void;
   onPlayPrev: () => void;
   onTogglePlayPause: () => void;
   onPlayNext: () => void;
+  onSeekTo?: (nextTimeSec: number) => void;
   onVolumeChange: (nextVolume: number) => void;
   onToggleMute: () => void;
   onOpenTrackContextMenu: (e: React.MouseEvent, track: TrackRow) => void;
@@ -59,6 +68,9 @@ interface LcdPlaybackHeaderProps {
  * Isolated top brushed-metal transport & LCD panel.
  * Owns high-frequency playback time and spectrum bar updates locally so
  * 4Hz-60Hz updates never re-render the main library tables or Cover Flow.
+ *
+ * @calledBy App
+ * @calls formatDuration, invokeRpc
  */
 export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
   ({
@@ -82,9 +94,14 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
     searchQuery,
     setSearchQuery,
     lcdArtistClickBehavior,
+    shuffleEnabled,
+    repeatMode,
+    onToggleShuffle,
+    onCycleRepeat,
     onPlayPrev,
     onTogglePlayPause,
     onPlayNext,
+    onSeekTo,
     onVolumeChange,
     onToggleMute,
     onOpenTrackContextMenu,
@@ -155,8 +172,49 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
 
     return (
       <header className="top-chrome">
-        {/* Left: Transport & Volume */}
+        {/* Left: Shuffle/Repeat, Transport, & Volume */}
         <div className="transport-cluster no-drag">
+          <div className="playback-mode-controls" role="group" aria-label="Playback Mode">
+            <button
+              type="button"
+              className={`aqua-mode-btn ${shuffleEnabled ? 'active' : ''}`}
+              onClick={onToggleShuffle}
+              aria-pressed={shuffleEnabled}
+              aria-label={shuffleEnabled ? 'Shuffle On' : 'Shuffle Off'}
+              title={
+                shuffleEnabled
+                  ? 'Shuffle: On (Click to turn Off)'
+                  : 'Shuffle: Off (Click to turn On)'
+              }
+            >
+              <Shuffle size={12} />
+            </button>
+            <button
+              type="button"
+              className={`aqua-mode-btn ${repeatMode !== 'off' ? 'active' : ''} ${
+                repeatMode === 'one' ? 'repeat-one' : ''
+              }`}
+              onClick={onCycleRepeat}
+              aria-pressed={repeatMode !== 'off'}
+              aria-label={
+                repeatMode === 'one'
+                  ? 'Repeat One'
+                  : repeatMode === 'all'
+                  ? 'Repeat All'
+                  : 'Repeat Off'
+              }
+              title={
+                repeatMode === 'off'
+                  ? 'Repeat: Off (Click for Repeat All)'
+                  : repeatMode === 'all'
+                  ? 'Repeat: All (Click for Repeat One)'
+                  : 'Repeat: One (Click to turn Off)'
+              }
+            >
+              {repeatMode === 'one' ? <Repeat1 size={12} /> : <Repeat size={12} />}
+            </button>
+          </div>
+
           <div className="transport-buttons">
             <button className="metal-circle-btn" onClick={onPlayPrev} title="Previous Track">
               <SkipBack size={13} fill="#2f353f" />
@@ -451,8 +509,10 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                     if (!audioRef.current || !duration) return;
                     const rect = e.currentTarget.getBoundingClientRect();
                     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                    audioRef.current.currentTime = pct * duration;
-                    setCurrentTime(pct * duration);
+                    const nextSec = pct * duration;
+                    audioRef.current.currentTime = nextSec;
+                    setCurrentTime(nextSec);
+                    onSeekTo?.(nextSec);
                   }}
                 >
                   <div

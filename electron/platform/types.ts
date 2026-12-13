@@ -9,6 +9,12 @@ export interface ShareMountParams {
   password?: string;
 }
 
+export interface CpuQuotaInfo {
+  availableCores: number;
+  hostCores: number;
+  source: string;
+}
+
 export interface PlatformDriver {
   platform: SupportedPlatform;
   credentialStoreLabel: string;
@@ -18,6 +24,20 @@ export interface PlatformDriver {
   // Directories & Sidecars
   getDefaultCacheDir(): string;
   getMtpBinaryName(): string;
+
+  // CPU / Container Resource Introspection
+  /**
+   * Resolve the effective number of available CPU cores, accounting for Linux container cgroup/cpuset limits.
+   * @calledBy electron/platform/index.ts, electron/cli.ts, electron/settings.ts, electron/sonicAnalyzer.ts
+   * @calls getCpuQuotaInfo
+   */
+  getAvailableCpuCores(): number;
+  /**
+   * Resolve detailed CPU core quota information including host core count and detection source.
+   * @calledBy electron/platform/index.ts, electron/cli.ts
+   * @calls os.cpus, fs.readFileSync
+   */
+  getCpuQuotaInfo(): CpuQuotaInfo;
 
   // OS Credential / Keychain Store
   setSecret(service: string, account: string, secret: string): boolean;

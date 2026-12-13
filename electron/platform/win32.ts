@@ -6,9 +6,11 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getAppDataPath, getSafeStorage } from '../runtimeBus';
 import { encryptSecret, decryptSecret, isEncryptedSecret } from '../auth/secretVault';
-import { PlatformDriver, ShareMountParams } from './types';
+import { logger } from '../logger';
+import { CpuQuotaInfo, PlatformDriver, ShareMountParams } from './types';
 
 const execFileAsync = promisify(execFile);
+let lastLoggedCpuSignature = '';
 
 function getFallbackSecretPath(service: string, account: string): string {
   const dir = path.join(getAppDataPath(), 'secrets');
@@ -36,6 +38,35 @@ export const win32Driver: PlatformDriver = {
 
   getMtpBinaryName() {
     return 'rtunes-mtp.exe';
+  },
+
+  /**
+   * Resolve CPU core quota information on Windows using host logical core count.
+   * @calledBy electron/platform/index.ts, electron/cli.ts, win32Driver.getAvailableCpuCores
+   * @calls os.cpus, logger.debug
+   */
+  getCpuQuotaInfo(): CpuQuotaInfo {
+    const hostCores = Math.max(1, os.cpus()?.length || 1);
+    const info: CpuQuotaInfo = {
+      availableCores: hostCores,
+      hostCores,
+      source: 'host',
+    };
+    const sig = `${info.availableCores}:${info.hostCores}:${info.source}`;
+    if (sig !== lastLoggedCpuSignature) {
+      lastLoggedCpuSignature = sig;
+      logger.debug('SYSTEM', 'Resolved host CPU core count', info, undefined, 'platform');
+    }
+    return info;
+  },
+
+  /**
+   * Return effective available CPU cores on Windows.
+   * @calledBy electron/platform/index.ts, electron/cli.ts
+   * @calls win32Driver.getCpuQuotaInfo
+   */
+  getAvailableCpuCores(): number {
+    return this.getCpuQuotaInfo().availableCores;
   },
 
   setSecret(service: string, account: string, secret: string): boolean {

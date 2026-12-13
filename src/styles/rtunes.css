@@ -60,8 +60,8 @@ html,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 14px 6px 76px;
-  gap: 14px;
+  padding: 6px 12px 6px 74px;
+  gap: 12px;
   -webkit-app-region: drag;
   position: relative;
 }
@@ -75,7 +75,64 @@ html,
 .transport-cluster {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.playback-mode-controls {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #575f6b;
+  border-radius: 5px;
+  overflow: hidden;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+  flex-shrink: 0;
+}
+
+.aqua-mode-btn {
+  width: 24px;
+  height: 22px;
+  background: var(--aqua-btn-metal);
+  border: none;
+  border-right: 1px solid #6b7380;
+  color: #353c47;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  position: relative;
+  transition: background 0.08s ease, box-shadow 0.08s ease;
+}
+
+.aqua-mode-btn:last-child {
+  border-right: none;
+}
+
+.aqua-mode-btn:hover {
+  background: linear-gradient(180deg, #ffffff 0%, #eaeef3 50%, #d8dde6 52%, #c9d0dc 100%);
+  color: #1f242b;
+}
+
+.aqua-mode-btn:active {
+  background: linear-gradient(180deg, #bcc3ce 0%, #9da5b3 100%);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.aqua-mode-btn.active {
+  background: var(--aqua-btn-blue);
+  color: #ffffff;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.48), inset 0 -1px 2px rgba(15, 45, 110, 0.45);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
+}
+
+.aqua-mode-btn.active:hover {
+  background: linear-gradient(180deg, #8fc1fc 0%, #4b90f0 50%, #2a71e0 52%, #2060cb 100%);
+  color: #ffffff;
+}
+
+.aqua-mode-btn.active.repeat-one {
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.55), inset 0 -1px 2px rgba(10, 36, 96, 0.55);
 }
 
 .transport-buttons {
@@ -115,7 +172,7 @@ html,
   display: flex;
   align-items: center;
   gap: 5px;
-  width: 112px;
+  width: 96px;
   color: #363d48;
 }
 
@@ -146,7 +203,7 @@ html,
 .lcd-panel {
   flex: 1;
   max-width: 520px;
-  min-width: 300px;
+  min-width: 260px;
   height: 52px;
   background: var(--lcd-bg);
   border: 1px solid #6a725c;

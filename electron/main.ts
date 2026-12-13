@@ -71,6 +71,35 @@ try {
   // ignore if running outside Electron app context
 }
 
+/**
+ * Configures Chromium's native OS Media Session bridge (`HardwareMediaKeyHandling`
+ * and `MediaSessionService`) before `app.whenReady()` so macOS MPNowPlayingInfoCenter /
+ * MPRemoteCommandCenter, Windows SMTC, and Linux MPRIS receive `navigator.mediaSession`
+ * metadata and Next/Previous/Play/Pause hardware media keys cleanly without registering
+ * conflicting `globalShortcut` hooks (which would double-trigger or steal keys globally).
+ *
+ * @calledBy electron/main.ts (module bootstrap)
+ * @calls app.commandLine.getSwitchValue, app.commandLine.appendSwitch
+ */
+function configureChromiumMediaSessionSwitches(): void {
+  try {
+    const existing = app.commandLine.getSwitchValue('enable-features');
+    const features = new Set(
+      (existing || '')
+        .split(',')
+        .map((f) => f.trim())
+        .filter(Boolean)
+    );
+    features.add('HardwareMediaKeyHandling');
+    features.add('MediaSessionService');
+    app.commandLine.appendSwitch('enable-features', Array.from(features).join(','));
+  } catch {
+    // ignore outside Electron GUI context
+  }
+}
+
+configureChromiumMediaSessionSwitches();
+
 export const isDev =
   (!app.isPackaged && process.env.NODE_ENV !== 'production') ||
   process.env.NODE_ENV === 'development' ||
@@ -387,6 +416,32 @@ function setupApplicationMenu() {
       ],
     },
     {
+      label: 'Controls',
+      submenu: [
+        {
+          label: 'Play / Pause',
+          click: () => emitRendererEvent('media:command', { action: 'togglePlayPause' }),
+        },
+        {
+          label: 'Next Track',
+          click: () => emitRendererEvent('media:command', { action: 'nexttrack' }),
+        },
+        {
+          label: 'Previous Track',
+          click: () => emitRendererEvent('media:command', { action: 'previoustrack' }),
+        },
+        { type: 'separator' as const },
+        {
+          label: 'Toggle Shuffle',
+          click: () => emitRendererEvent('media:command', { action: 'toggleShuffle' }),
+        },
+        {
+          label: 'Cycle Repeat Mode',
+          click: () => emitRendererEvent('media:command', { action: 'cycleRepeat' }),
+        },
+      ],
+    },
+    {
       label: 'View',
       submenu: [
         { role: 'reload' as const },
@@ -424,6 +479,7 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
       additionalArguments: isDev ? ['--rtunes-dev'] : [],
     },
   });
@@ -452,6 +508,16 @@ app.whenReady().then(async () => {
   }
 
   logger.info('SYSTEM', `Booting RetroTunes (rTunes) - Client Code: ePod Suite...`, { isDev });
+  logger.info(
+    'PLAYBACK',
+    'OS Media Session hardware key bridge enabled (no conflicting globalShortcut)',
+    {
+      platform: process.platform,
+      features: 'HardwareMediaKeyHandling,MediaSessionService',
+    },
+    undefined,
+    'media_session'
+  );
   // Phase 1: UI/UX First — register handlers, build menu, and open main window immediately
   registerAllHandlers();
   setupApplicationMenu();

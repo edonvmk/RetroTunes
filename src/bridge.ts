@@ -179,7 +179,7 @@ export async function setupServerMasterAccount(
     displayName?: string;
     email?: string;
     password: string;
-    accessMode?: 'local-accounts' | 'guest-lan' | 'authentik';
+    accessMode?: 'local-accounts' | 'guest-lan';
     allowGuestRoadie?: boolean;
   },
   serverUrl?: string

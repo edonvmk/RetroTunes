@@ -3,7 +3,6 @@ import { HardDrive, KeyRound, Lock, RefreshCw, Server, ShieldCheck, X } from 'lu
 import type { RemoteAuthInfo } from '../types';
 import {
   getConfiguredRemoteServerUrl,
-  invokeRpc,
   loginWithPassword,
   loginWithPin,
   normalizeServerUrl,
@@ -210,12 +209,11 @@ interface UnifiedAuthModalProps {
   onClose: () => void;
 }
 
-type AuthModalMode = 'local-accounts' | 'local-pin' | 'authentik';
+type AuthModalMode = 'local-accounts' | 'local-pin';
 
 function resolvePreferredAuthMode(info: RemoteAuthInfo | null): AuthModalMode {
   if (!info) return 'local-accounts';
   if (info.authMode === 'local-pin') return 'local-pin';
-  if (info.authMode === 'authentik') return 'authentik';
   return 'local-accounts';
 }
 
@@ -468,18 +466,6 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
           >
             Access PIN
           </button>
-          <button
-            type="button"
-            className={`aqua-btn ${mode === 'authentik' ? 'primary' : ''}`}
-            style={{ flex: 1, fontSize: 11 }}
-            onClick={() => {
-              setMode('authentik');
-              setResetMode(false);
-              setError(null);
-            }}
-          >
-            Authentik SSO
-          </button>
         </div>
 
         {mode === 'local-accounts' && !resetMode && (
@@ -590,47 +576,6 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
               </button>
             </div>
           </form>
-        )}
-
-        {mode === 'authentik' && (
-          <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontSize: 12, color: '#334155' }}>
-              {localAuthInfo?.authentikIssuerUrl ? (
-                <>
-                  This server uses <strong>Authentik SSO</strong> ({localAuthInfo.authentikIssuerUrl}).
-                </>
-              ) : (
-                'Sign in using your configured Authentik OIDC provider.'
-              )}
-            </div>
-            {error && <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>{error}</div>}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="aqua-btn" onClick={onClose}>
-                {cancelLabel}
-              </button>
-              {window.rtunesElectron?.invoke && (
-                <button
-                  type="button"
-                  className="aqua-btn primary"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    setError(null);
-                    try {
-                      await invokeRpc('auth:login');
-                      onUnlocked();
-                    } catch (err) {
-                      setError(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  {busy ? 'Authenticating...' : 'Sign In with Authentik (PKCE)'}
-                </button>
-              )}
-            </div>
-          </div>
         )}
       </div>
     </div>

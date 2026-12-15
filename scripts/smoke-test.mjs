@@ -1,6 +1,7 @@
 import assert from 'assert';
 import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
@@ -361,12 +362,26 @@ async function main() {
   assert.ok((qStats.data?.pendingCount || 0) >= 1, 'Expected pending unscrobbled plays in user_play_history');
   logPass('5. Deferred scrobble queue & POST /api/sync/playback');
 
-  // 6. headless-client Web UI (200) vs --no-web-ui (404) & cli.js client sync
+  // 6. headless-client Web UI (200) vs --no-web-ui (404), 127.0.0.1-only bind, /rpc + /api/auth/* + /events proxy & cli.js client sync
   const hcPort1 = serverPort + 1;
   const hcChild1 = spawnCli(['--headless-client', '--host', '127.0.0.1', '--port', String(hcPort1), '--no-open-browser'], clientDataDir, clientMediaDir);
   await waitForHealth(`http://127.0.0.1:${hcPort1}`);
   const webRes1 = await fetch(`http://127.0.0.1:${hcPort1}/`);
   assert.strictEqual(webRes1.status, 200, 'headless-client should serve Web UI (200)');
+
+  // Verify 127.0.0.1-only bind: connecting via any non-loopback LAN IPv4 address must fail
+  const lanIp = Object.values(os.networkInterfaces())
+    .flat()
+    .find((iface) => iface && iface.family === 'IPv4' && !iface.internal)?.address;
+  if (lanIp) {
+    let lanBindFailed = false;
+    try {
+      await fetch(`http://${lanIp}:${hcPort1}/api/health`, { signal: AbortSignal.timeout(1500) });
+    } catch {
+      lanBindFailed = true;
+    }
+    assert.strictEqual(lanBindFailed, true, `headless-client should not be reachable on LAN IP ${lanIp}`);
+  }
   await stopChild(hcChild1);
 
   const hcPort2 = serverPort + 2;
@@ -376,11 +391,82 @@ async function main() {
   assert.strictEqual(webRes2.status, 404, 'headless-client --no-web-ui should return 404 on /');
   await stopChild(hcChild2);
 
+  // Stub upstream server to verify headless-client /rpc, /api/auth/*, and SSE /events proxying
+  let recordedRpcAuth = null;
+  let recordedRpcBody = null;
+  const stubServer = http.createServer((req, res) => {
+    if (req.url === '/rpc' && req.method === 'POST') {
+      recordedRpcAuth = req.headers.authorization || null;
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        try { recordedRpcBody = JSON.parse(raw); } catch { recordedRpcBody = raw; }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: { stubbed: true } }));
+      });
+      return;
+    }
+    if (req.url?.startsWith('/api/auth/')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+    if (req.url === '/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write('event: ping\ndata: {"ok":true}\n\n');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+  const stubPort = stubServer.address().port;
+
+  const hcPort3 = serverPort + 3;
+  const hcChild3 = spawnCli(
+    ['--headless-client', '--host', '127.0.0.1', '--port', String(hcPort3), '--no-open-browser', '--server', `http://127.0.0.1:${stubPort}`],
+    clientDataDir,
+    clientMediaDir
+  );
+  try {
+    await waitForHealth(`http://127.0.0.1:${hcPort3}`);
+
+    const proxyRpcRes = await fetch(`http://127.0.0.1:${hcPort3}/rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer stub-bearer-token' },
+      body: JSON.stringify({ channel: 'system:ping', args: [] }),
+    });
+    assert.strictEqual(proxyRpcRes.status, 200, 'headless-client /rpc proxy should return 200');
+    const proxyRpcJson = await proxyRpcRes.json();
+    assert.strictEqual(proxyRpcJson?.data?.stubbed, true, 'headless-client /rpc should proxy response from RTUNES_SERVER_URL');
+    assert.strictEqual(recordedRpcAuth, 'Bearer stub-bearer-token', 'headless-client /rpc should forward Bearer token');
+    assert.strictEqual(recordedRpcBody?.channel, 'system:ping', 'headless-client /rpc should forward RPC payload');
+
+    const proxyAuthRes = await fetch(`http://127.0.0.1:${hcPort3}/api/auth/me`);
+    assert.strictEqual(proxyAuthRes.status, 401, 'headless-client /api/auth/* proxy should surface upstream 401');
+
+    const sseCtrl = new AbortController();
+    const sseRes = await fetch(`http://127.0.0.1:${hcPort3}/events`, { signal: sseCtrl.signal });
+    assert.strictEqual(sseRes.status, 200, 'headless-client /events SSE proxy should return 200');
+    const reader = sseRes.body.getReader();
+    const { value } = await reader.read();
+    const sseText = new TextDecoder().decode(value);
+    assert.ok(sseText.includes('event: ping'), `headless-client /events should relay upstream SSE event, got: ${sseText}`);
+    sseCtrl.abort();
+  } finally {
+    await stopChild(hcChild3);
+    await new Promise((resolve) => stubServer.close(resolve));
+  }
+
   const loginCli = runCliSync(['client', 'login', '--server', serverUrl, '--username', 'roadie1', '--password', 'password123'], clientDataDir, clientMediaDir);
   assert.strictEqual(loginCli.status, 0, `cli client login failed: ${loginCli.stderr}`);
   const syncCli = runCliSync(['client', 'sync'], clientDataDir, clientMediaDir);
   assert.strictEqual(syncCli.status, 0, `cli client sync failed: ${syncCli.stderr}`);
-  logPass('6. headless-client Web UI (200 vs 404) & cli.js client sync');
+  logPass('6. headless-client Web UI, 127.0.0.1 bind, /rpc + /api/auth/* + /events proxy & cli.js client sync');
 
   // 7. Sonic & Listener Schema + Graceful rtunes-sonic Fallback
   await stopChild(serverChild);

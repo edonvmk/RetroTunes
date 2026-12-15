@@ -255,9 +255,9 @@ export async function searchUploadMetadata(
       albumOrShow: q,
     });
   } catch (err) {
-    logger.warn('IMPORT', `Metadata search fallback for ${mediaType} "${q}"`, {
+    logger.warn('LIBRARY', `Metadata search fallback for ${mediaType} "${q}"`, {
       error: String(err),
-    });
+    }, undefined, 'import');
   }
 
   return results;
@@ -277,7 +277,7 @@ export async function buildUploadPreviewPlan(params: {
   const { mediaType, filePaths, match } = params;
 
   let targetRootDir = '';
-  let namingSchemeSummary = 'Standard Plex / *arr Hierarchy';
+  let namingSchemeSummary = 'Standard *arr Hierarchy';
 
   const envMediaDir = process.env.RTUNES_MEDIA_DIR?.trim();
   const baseMusicOrNfs =
@@ -671,7 +671,7 @@ async function commitUploadPlanToLibrary(params: {
         : `Chaptarr scan returned HTTP ${res.status}`;
     }
   } catch (err) {
-    logger.warn('IMPORT', '*arr scan command failed', { error: String(err), firstDestDir });
+    logger.warn('LIBRARY', '*arr scan command failed', { error: String(err), firstDestDir }, undefined, 'import');
   }
 
   return {
@@ -729,7 +729,7 @@ export async function executeUploadAndArrImport(params: {
     const approvalId = Number(info.lastInsertRowid);
     emitPendingApprovalsUpdate();
     logger.info(
-      'IMPORT',
+      'LIBRARY',
       `Staged Smart Upload #${approvalId} (${plan.mediaType}) by "${caller.username}" awaiting Label approval.`,
       {
         approvalId,
@@ -737,7 +737,9 @@ export async function executeUploadAndArrImport(params: {
         title: match.title,
         fileCount: plan.items.length,
         destinationPath: firstDestDir || plan.targetRootDir,
-      }
+      },
+      undefined,
+      'import'
     );
     return {
       ok: true,
@@ -753,7 +755,7 @@ export async function executeUploadAndArrImport(params: {
   await cleanupStagedSources(plan);
 
   logger.info(
-    'IMPORT',
+    'LIBRARY',
     `Completed Smart Upload (${plan.mediaType}): ${committed.copiedCount} files copied, arrTriggered=${committed.arrTriggered}`,
     {
       mediaType: plan.mediaType,
@@ -763,7 +765,9 @@ export async function executeUploadAndArrImport(params: {
       arrTriggered: committed.arrTriggered,
       arrMessage: committed.arrMessage,
       username: caller.username,
-    }
+    },
+    undefined,
+    'import'
   );
 
   try {
@@ -841,12 +845,12 @@ export async function approvePendingUpload(
     id
   );
 
-  logger.info('IMPORT', `Approved & imported staged upload #${id} by ${reviewer.username}`, {
+  logger.info('LIBRARY', `Approved & imported staged upload #${id} by ${reviewer.username}`, {
     copiedCount: committed.copiedCount,
     destinationPath: committed.firstDestDir || row.destination_path,
     arrTriggered: committed.arrTriggered,
     arrMessage: committed.arrMessage,
-  });
+  }, undefined, 'import');
   emitPendingApprovalsUpdate();
 
   return {
@@ -884,7 +888,7 @@ export async function rejectPendingUpload(
        rejection_reason = ?
      WHERE id = ?`
   ).run(reviewer.userId, reason || '', id);
-  logger.info('IMPORT', `Rejected staged upload #${id} by ${reviewer.username}`, { reason });
+  logger.info('LIBRARY', `Rejected staged upload #${id} by ${reviewer.username}`, { reason }, undefined, 'import');
   emitPendingApprovalsUpdate();
   return { ok: true };
 }

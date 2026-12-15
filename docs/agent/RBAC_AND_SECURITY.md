@@ -13,9 +13,9 @@ Defined in `electron/auth/callerContext.ts` and persisted in `users.sqlite` (`el
 
 ### `manageServerSettings` vs. `manageApiKeys`
 - **`manageServerSettings: 0 | 1`** (`Label = 1`, `Manager / Band / Roadie = 0`):
-  - Gates host/daemon RPCs: `shares:*`, `transcoder:checkUpdates`, `transcoder:checkUpdateBinaries`, `indexer:analyzeSonic`, `indexer:cleanAllTitles`, `settings:testConnection` (`paths` & `binaries`), and host-level keys in `settings:save` (media roots, `appMode`, HTTP port/Web UI, server sidebar visibility, `serverTranscodeTempPath`, `serverTranscodeMaxGb`, binary paths, `hardwareAccelMode`, `metadataHydrationMode`, auth gate/OIDC/PIN config).
+  - Gates host/daemon RPCs: `shares:*`, `transcoder:checkUpdates`, `transcoder:checkUpdateBinaries`, `indexer:analyzeSonic`, `indexer:cleanAllTitles`, `settings:testConnection` (`paths` & `binaries`), and host-level keys in `settings:save` (media roots, `appMode`, HTTP port/Web UI, server sidebar visibility, `serverTranscodeTempPath`, `serverTranscodeMaxGb`, binary paths, `hardwareAccelMode`, `metadataHydrationMode`, auth gate/PIN config).
 - **`manageApiKeys: 0 | 1`** (`Label = 1`, `Manager / Band / Roadie = 0`):
-  - Gates third-party/Store API keys (`listenbrainzToken`, `lastfmApiKey`, `theAudioDbApiKey`, `plex*`, `lidarr*`, `radarr*`, `sonarr*`, `chaptarr*`, `audiobookshelf*`, `immich*`, `tmdbApiKey`, `tvdbApiKey`) in `settings:save` and `settings:testConnection` API targets.
+  - Gates third-party/Store API keys (`listenbrainzToken`, `lastfmApiKey`, `theAudioDbApiKey`, `lidarr*`, `radarr*`, `sonarr*`, `chaptarr*`, `audiobookshelf*`, `immich*`, `tmdbApiKey`, `tvdbApiKey`) in `settings:save` and `settings:testConnection` API targets.
 - **Client-Local Settings:** UI scale, LCD click behavior, table column profiles (`tableColumnsJson`, `playlistColumnsJson`, `egeniusPlaylistColumnsJson`), client local cache quota/path, feedback coupling rules, and `clientSource` / `dockerServerUrl` remain writable by authenticated clients without triggering `403`.
 - **Standalone RBAC Lock:** In `authMode: 'standalone'`, Access Control UI and `uac:list*` / mutating `uac:*` RPCs are locked out cleanly.
 - **Remote RBAC Gate (`viewRemoteRbac`):** Remote desktop/WebUI sessions cannot inspect or mutate UAC roles/users without `viewRemoteRbac >= 1`.

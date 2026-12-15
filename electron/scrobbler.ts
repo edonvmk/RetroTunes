@@ -1,14 +1,11 @@
 import { getUsersDb, TrackRow } from './db';
 import { logger } from './logger';
-import { getSettings } from './settings';
 import { CallerContext } from './auth/callerContext';
 import {
-  buildCallerContextForUser,
   resolvePersonalListenBrainzCredentials,
 } from './auth/rbac';
 
 const SCROBBLE_HTTP_TIMEOUT_MS = 8000;
-const PLEX_HTTP_TIMEOUT_MS = 5000;
 
 export interface PlayableTrackInput {
   track_uid?: string | null;
@@ -30,13 +27,6 @@ export interface ScrobbleFlushResult {
   submitted: number;
   remaining: number;
   errors: string[];
-}
-
-function normalizeMatchText(value: string | null | undefined): string {
-  return String(value || '')
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, ' ');
 }
 
 function buildListenTrackMetadata(track: PlayableTrackInput): Record<string, unknown> {
@@ -68,190 +58,22 @@ function buildListenTrackMetadata(track: PlayableTrackInput): Record<string, unk
 }
 
 /**
- * Determines whether the caller is authorized to forward verified play completions
- * to the server's configured Plex Media Server integration.
- * Uses explicit RBAC permission flags (never hardcoded role names) and resolves
- * the owning user's live permissions when authenticated via a scoped app API key.
- *
- * @param caller Active CallerContext for the playback event.
- * @returns `true` if Plex is configured and the caller is permitted to sync to Plex.
- * @calledBy `electron/scrobbler.ts` (`syncTrackCompletionToPlex`, `recordUserPlay`), `electron/api/openSubsonicRouter.ts`
- * @calls `electron/settings.ts` (`getSettings`), `electron/auth/rbac.ts` (`buildCallerContextForUser`)
- */
-export function canSyncPlex(caller: CallerContext | null | undefined): boolean {
-  if (!caller || caller.isGuest || caller.authSource === 'guest' || caller.authSource === 'local-pin') {
-    return false;
-  }
-  const settings = getSettings();
-  if (!settings.plexUrl?.trim() || !settings.plexToken?.trim()) {
-    return false;
-  }
-  if (!caller.isSuperAdmin && caller.permissions.libMusic < 1) {
-    return false;
-  }
-  if (caller.isSuperAdmin || caller.permissions.manageApiKeys >= 1 || caller.authSource === 'local-owner') {
-    return true;
-  }
-  // Scoped OpenSubsonic API keys strip admin flags from caller.permissions; check owning user's live RBAC flags
-  if (caller.userId !== null && caller.userId > 0) {
-    const ownerCtx = buildCallerContextForUser(caller.userId, 'local');
-    if (ownerCtx && (ownerCtx.isSuperAdmin || ownerCtx.permissions.manageApiKeys >= 1)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Forwards a verified track completion to Plex Media Server (`:/scrobble`) when
- * Plex is configured and `canSyncPlex(caller)` permits it. Never throws or blocks.
- *
- * @param caller Active CallerContext for the playback event.
- * @param track Completed track metadata.
- * @returns Sync status indicating whether Plex accepted the completion.
- * @calledBy `electron/scrobbler.ts` (`recordUserPlay`), `electron/api/openSubsonicRouter.ts`
- * @calls `electron/scrobbler.ts` (`canSyncPlex`), `electron/settings.ts` (`getSettings`), `electron/logger.ts`
- */
-export async function syncTrackCompletionToPlex(
-  caller: CallerContext | null | undefined,
-  track: PlayableTrackInput | TrackRow
-): Promise<{ ok: boolean; synced: boolean }> {
-  if (!canSyncPlex(caller)) {
-    return { ok: true, synced: false };
-  }
-  const settings = getSettings();
-  const base = (settings.plexUrl || '').trim().replace(/\/+$/, '');
-  const token = (settings.plexToken || '').trim();
-  if (!base || !token) {
-    return { ok: true, synced: false };
-  }
-
-  const targetTitle = normalizeMatchText(track.title);
-  const targetArtist = normalizeMatchText(track.artist);
-  const targetAlbum = normalizeMatchText(track.album);
-  if (!targetTitle) {
-    return { ok: true, synced: false };
-  }
-
-  try {
-    const searchUrl = `${base}/search?type=10&query=${encodeURIComponent(track.title.trim())}`;
-    const searchRes = await fetch(searchUrl, {
-      headers: {
-        'X-Plex-Token': token,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(PLEX_HTTP_TIMEOUT_MS),
-    });
-    if (!searchRes.ok) {
-      logger.warn(
-        'INTEGRATIONS',
-        `Plex track search failed with HTTP ${searchRes.status}`,
-        { userId: caller?.userId ?? 0, title: track.title, artist: track.artist },
-        undefined,
-        'scrobbler'
-      );
-      return { ok: false, synced: false };
-    }
-
-    const data = (await searchRes.json()) as {
-      MediaContainer?: {
-        Metadata?: Array<{
-          ratingKey?: string;
-          title?: string;
-          grandparentTitle?: string;
-          parentTitle?: string;
-          type?: string;
-        }>;
-      };
-    };
-    const candidates = (data.MediaContainer?.Metadata || []).filter(
-      (item) => Boolean(item.ratingKey) && (!item.type || item.type === 'track')
-    );
-
-    const exactAlbumMatch = candidates.find(
-      (c) =>
-        normalizeMatchText(c.title) === targetTitle &&
-        (!targetArtist || normalizeMatchText(c.grandparentTitle) === targetArtist) &&
-        Boolean(targetAlbum) &&
-        normalizeMatchText(c.parentTitle) === targetAlbum
-    );
-    const artistTitleMatch = candidates.find(
-      (c) =>
-        normalizeMatchText(c.title) === targetTitle &&
-        (!targetArtist || normalizeMatchText(c.grandparentTitle) === targetArtist)
-    );
-    const matched = exactAlbumMatch || artistTitleMatch;
-
-    if (!matched?.ratingKey) {
-      logger.debug(
-        'INTEGRATIONS',
-        `Plex scrobble skipped: no matching track found for "${track.artist} - ${track.title}"`,
-        { userId: caller?.userId ?? 0 },
-        undefined,
-        'scrobbler'
-      );
-      return { ok: true, synced: false };
-    }
-
-    const scrobbleUrl = `${base}/:/scrobble?identifier=com.plexapp.plugins.library&key=${encodeURIComponent(
-      String(matched.ratingKey)
-    )}`;
-    const scrobbleRes = await fetch(scrobbleUrl, {
-      headers: {
-        'X-Plex-Token': token,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(PLEX_HTTP_TIMEOUT_MS),
-    });
-
-    if (scrobbleRes.ok) {
-      logger.info(
-        'INTEGRATIONS',
-        `Synced completed play to Plex for "${track.artist} - ${track.title}"`,
-        { userId: caller?.userId ?? 0, ratingKey: matched.ratingKey },
-        undefined,
-        'scrobbler'
-      );
-      return { ok: true, synced: true };
-    }
-
-    logger.warn(
-      'INTEGRATIONS',
-      `Plex scrobble returned HTTP ${scrobbleRes.status}`,
-      { userId: caller?.userId ?? 0, ratingKey: matched.ratingKey },
-      undefined,
-      'scrobbler'
-    );
-    return { ok: false, synced: false };
-  } catch (err) {
-    logger.debug(
-      'INTEGRATIONS',
-      `Plex scrobble error: ${err instanceof Error ? err.message : String(err)}`,
-      { userId: caller?.userId ?? 0, title: track.title, artist: track.artist },
-      undefined,
-      'scrobbler'
-    );
-    return { ok: false, synced: false };
-  }
-}
-
-/**
- * Logs a verified play to `users.sqlite -> user_play_history`, submits to the user's
+ * Logs a verified play to `users.sqlite -> user_play_history` and submits to the user's
  * personal ListenBrainz token if configured (strictly never falling back to the server
- * catalog hydration key), and forwards to Plex when `canSyncPlex(caller)` is enabled.
+ * catalog hydration key).
  *
  * @param caller Active CallerContext for the play event.
  * @param track Track metadata.
  * @param playedAtSec Optional Unix timestamp in seconds (defaults to now).
- * @returns Inserted play history row ID and ListenBrainz / Plex delivery status.
+ * @returns Inserted play history row ID and ListenBrainz delivery status.
  * @calledBy `electron/rpcHandlers.ts` (`tracks:recordPlay`), `electron/db.ts` (`applyPlaybackDeltaSync`), `electron/deviceSync.ts`, `electron/api/openSubsonicRouter.ts`
- * @calls `electron/db.ts` (`getUsersDb`), `electron/auth/rbac.ts` (`resolvePersonalListenBrainzCredentials`), `electron/scrobbler.ts` (`syncTrackCompletionToPlex`), `electron/logger.ts`
+ * @calls `electron/db.ts` (`getUsersDb`), `electron/auth/rbac.ts` (`resolvePersonalListenBrainzCredentials`), `electron/logger.ts`
  */
 export async function recordUserPlay(
   caller: CallerContext | null | undefined,
   track: PlayableTrackInput | TrackRow,
   playedAtSec?: number
-): Promise<{ historyId: number; scrobbled: boolean; plexSynced: boolean }> {
+): Promise<{ historyId: number; scrobbled: boolean }> {
   const usersDb = getUsersDb();
   const userId = caller?.userId ?? 0;
   const effectivePlayedAt =
@@ -281,10 +103,6 @@ export async function recordUserPlay(
     );
 
   const historyId = Number(info.lastInsertRowid);
-  const plexPromise = syncTrackCompletionToPlex(caller, track).catch(() => ({
-    ok: false,
-    synced: false,
-  }));
 
   const personal = resolvePersonalListenBrainzCredentials(caller);
   if (!personal.token) {
@@ -295,8 +113,7 @@ export async function recordUserPlay(
       undefined,
       'scrobbler'
     );
-    const plexRes = await plexPromise;
-    return { historyId, scrobbled: false, plexSynced: plexRes.synced };
+    return { historyId, scrobbled: false };
   }
 
   let scrobbled = false;
@@ -360,8 +177,7 @@ export async function recordUserPlay(
     );
   }
 
-  const plexRes = await plexPromise;
-  return { historyId, scrobbled, plexSynced: plexRes.synced };
+  return { historyId, scrobbled };
 }
 
 /**

@@ -2,7 +2,7 @@ import { getCoreDb, getUsersDb, TrackRow } from '../db';
 import { getCallerContext } from '../auth/callerContext';
 import { logger } from '../logger';
 import { getSettings, saveSettings } from '../settings';
-import { normalizeArtistKey } from './affinityCache';
+import { normalizeArtistKey } from './affinityProvider';
 import {
   clampMixLimit,
   DEFAULT_ADVANCED_CONFIG,
@@ -260,7 +260,15 @@ export function saveEGeniusProfile(
   const row = db
     .prepare('SELECT * FROM user_egenius_profiles WHERE id = ? AND user_id = ?')
     .get(savedId, uid);
-  return mapProfileRow(row);
+  const saved = mapProfileRow(row);
+  logger.info(
+    'PLAYBACK',
+    `Saved eGenius profile "${saved.name}" (#${saved.id})`,
+    { profileId: saved.id, userId: uid, tier: saved.tier, isDefault: saved.isDefault },
+    undefined,
+    'egenius'
+  );
+  return saved;
 }
 
 export function deleteEGeniusProfile(
@@ -277,6 +285,13 @@ export function deleteEGeniusProfile(
   if (info.changes === 0) {
     throw new Error(`eGenius profile #${profileId} not found for your account.`);
   }
+  logger.info(
+    'PLAYBACK',
+    `Deleted eGenius profile #${profileId}`,
+    { profileId, userId: uid },
+    undefined,
+    'egenius'
+  );
   return { ok: true };
 }
 
@@ -394,7 +409,7 @@ export async function generateMix(req: MixRequest): Promise<MixResult> {
   setLastUsedEGeniusProfileId(effectiveUserId, resolvedProfileId ?? -1);
 
   logger.info(
-    'SMART_PLAYLIST',
+    'PLAYBACK',
     `eGenius generated ${tracks.length}-track mix from "${seedTrack.title}" by ${seedTrack.artist}`,
     {
       seedTrackId: seedTrack.id,
@@ -408,7 +423,8 @@ export async function generateMix(req: MixRequest): Promise<MixResult> {
       hop2Count: gathered.hop2Count,
       cacheHit: gathered.cacheHit,
     },
-    elapsedMs
+    elapsedMs,
+    'egenius'
   );
 
   return {

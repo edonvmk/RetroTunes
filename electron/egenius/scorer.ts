@@ -6,8 +6,8 @@ import {
   resolveArtistAffinity,
   resolveTrackAffinity,
   warmHop1Affinities,
-} from './affinityCache';
-import { resolveListenBrainzRadio } from './affinityProvider';
+  resolveListenBrainzRadio,
+} from './affinityProvider';
 import { createSharedArtistScorer } from './genreMatrix';
 import {
   CompiledAst,

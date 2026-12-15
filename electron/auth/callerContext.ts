@@ -152,7 +152,7 @@ export interface CallerContext {
   isSuperAdmin: boolean;
   isGuest: boolean;
   isRemoteSession?: boolean;
-  authSource: 'local-owner' | 'local' | 'authentik' | 'proxy-headers' | 'local-pin' | 'guest';
+  authSource: 'local-owner' | 'local' | 'proxy-headers' | 'local-pin' | 'guest';
   permissions: RolePermissions;
 }
 

@@ -16,7 +16,7 @@ import {
   hasPendingIndexCheckpoint,
   hydrateVideoArtwork,
   startBackgroundMetadataTrickle,
-  syncPlexAndAudiobookshelfProgress,
+  syncAudiobookshelfProgress,
   reconcileBackgroundWatchers,
   stopBackgroundWatchers,
 } from './indexer';
@@ -41,12 +41,6 @@ import {
   autoMountSharesOnStartup,
   unmountAllManagedSharesOnQuit,
 } from './shareManager';
-import {
-  initAuthentikAuth,
-  getAuthentikAuthState,
-  loginWithAuthentik,
-  logoutAuthentik,
-} from './auth/authentik';
 import { startMediaServer } from './mediaServer';
 import {
   registerCoreRpcHandlers,
@@ -230,11 +224,10 @@ function registerAllHandlers() {
     return redactSettingsForCaller(saved, getCallerContext());
   });
 
-  // --- Authentik OIDC SSO & Desktop Remote Auth ---
+  // --- Desktop Remote Auth ---
   registerChannel('auth:getState', async () => {
-    const state = await getAuthentikAuthState(true);
     return {
-      ...state,
+      authenticated: false,
       remoteServerToken: resolveEffectiveRemoteServerToken() || null,
     };
   });
@@ -242,13 +235,13 @@ function registerAllHandlers() {
     if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
       return handleRemoteAuthRpcAction(arg);
     }
-    return loginWithAuthentik(true);
+    return { ok: false, error: 'Unsupported auth:login action' };
   });
   registerChannel('auth:logout', async (arg?: any) => {
     if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
       return handleRemoteAuthRpcAction(arg);
     }
-    return logoutAuthentik(true);
+    return { ok: false, error: 'Unsupported auth:logout action' };
   });
 }
 
@@ -543,7 +536,6 @@ app.whenReady().then(async () => {
     await bootHeadlessServer();
     return;
   }
-  initAuthentikAuth(true);
   await startMediaServer();
   startHttpFallbackAndOptionalLanServer();
 
@@ -565,12 +557,12 @@ app.whenReady().then(async () => {
       });
     }
     if (hasPendingIndexCheckpoint() && !isRemoteClient) {
-      logger.info('INDEXER', 'Detected interrupted library scan/rebuild checkpoint; resuming automatically...');
+      logger.info('LIBRARY', 'Detected interrupted library scan/rebuild checkpoint; resuming automatically...', undefined, undefined, 'scanner');
       void runLibraryScan(undefined, { resume: true });
     }
     if (!isRemoteClient) {
       void hydrateVideoArtwork();
-      void syncPlexAndAudiobookshelfProgress();
+      void syncAudiobookshelfProgress();
       if (activeSettings.metadataHydrationMode === 'hybrid') {
         void startBackgroundMetadataTrickle();
       }

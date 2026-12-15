@@ -31,7 +31,6 @@ export interface UserRecord {
   displayName: string;
   email: string;
   phone: string;
-  authentikSub: string | null;
   listenbrainzUsername: string;
   hasListenbrainzToken: boolean;
   status: 'active' | 'suspended';
@@ -306,7 +305,6 @@ function mapUserRow(row: any): UserRecord {
     displayName: String(row.display_name || row.username),
     email: String(row.email || ''),
     phone: String(row.phone || ''),
-    authentikSub: row.authentik_sub ? String(row.authentik_sub) : null,
     listenbrainzUsername: String(row.listenbrainz_username || ''),
     hasListenbrainzToken: Boolean(row.listenbrainz_token),
     status: row.status === 'suspended' ? 'suspended' : 'active',
@@ -513,7 +511,6 @@ export async function createUser(input: {
   password?: string;
   roleIds?: number[];
   roleNames?: string[];
-  authentikSub?: string | null;
   status?: 'active' | 'suspended';
 }): Promise<UserRecord> {
   ensureRbacSeeded();
@@ -540,8 +537,8 @@ export async function createUser(input: {
   db.transaction(() => {
     const res = db
       .prepare(
-        `INSERT INTO users (username, display_name, email, phone, password_hash, authentik_sub, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO users (username, display_name, email, phone, password_hash, status)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(
         username,
@@ -549,7 +546,6 @@ export async function createUser(input: {
         input.email?.trim() || '',
         input.phone?.trim() || '',
         passwordHash,
-        input.authentikSub || null,
         input.status === 'suspended' ? 'suspended' : 'active'
       );
     newId = Number(res.lastInsertRowid);
@@ -870,7 +866,7 @@ export async function consumeResetCode(
 
 export function createSession(
   userId: number,
-  authSource: 'local' | 'authentik' | 'proxy-headers' | 'local-pin' = 'local',
+  authSource: 'local' | 'proxy-headers' | 'local-pin' = 'local',
   ttlDays = 30
 ): { token: string; expiresAt: number } {
   const token = crypto.randomBytes(32).toString('hex');
@@ -921,7 +917,7 @@ export function resolveSessionToken(rawToken: string): CallerContext | null {
     return null;
   }
   const authSource =
-    sess.auth_source === 'authentik' || sess.auth_source === 'proxy-headers'
+    sess.auth_source === 'proxy-headers'
       ? sess.auth_source
       : 'local';
   const ctx = buildCallerContextForUser(sess.user_id, authSource);
@@ -950,26 +946,17 @@ export function provisionExternalUser(input: {
   username: string;
   displayName?: string;
   email?: string;
-  authentikSub?: string | null;
   isAdmin?: boolean;
-  authSource: 'authentik' | 'proxy-headers';
+  authSource: 'proxy-headers';
 }): CallerContext | null {
   ensureRbacSeeded();
   const db = getUsersDb();
   const cleanUsername = input.username.trim();
   if (!cleanUsername) return null;
 
-  let row: any = null;
-  if (input.authentikSub) {
-    row = db
-      .prepare('SELECT * FROM users WHERE authentik_sub = ?')
-      .get(input.authentikSub);
-  }
-  if (!row) {
-    row = db
-      .prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
-      .get(cleanUsername);
-  }
+  const row: any = db
+    .prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
+    .get(cleanUsername);
 
   if (row) {
     if (row.status === 'suspended') return null;
@@ -977,13 +964,11 @@ export function provisionExternalUser(input: {
       `UPDATE users SET
          display_name = CASE WHEN display_name = '' THEN ? ELSE display_name END,
          email = CASE WHEN email = '' THEN ? ELSE email END,
-         authentik_sub = COALESCE(authentik_sub, ?),
          last_seen_at = datetime('now')
        WHERE id = ?`
     ).run(
       input.displayName || cleanUsername,
       input.email || '',
-      input.authentikSub || null,
       row.id
     );
     return buildCallerContextForUser(Number(row.id), input.authSource);
@@ -996,14 +981,13 @@ export function provisionExternalUser(input: {
   db.transaction(() => {
     const res = db
       .prepare(
-        `INSERT INTO users (username, display_name, email, authentik_sub, status, last_seen_at)
-         VALUES (?, ?, ?, ?, 'active', datetime('now'))`
+        `INSERT INTO users (username, display_name, email, status, last_seen_at)
+         VALUES (?, ?, ?, 'active', datetime('now'))`
       )
       .run(
         cleanUsername,
         input.displayName || cleanUsername,
-        input.email || '',
-        input.authentikSub || null
+        input.email || ''
       );
     userId = Number(res.lastInsertRowid);
     db.prepare('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)').run(userId, roleRow.id);

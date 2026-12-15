@@ -78,7 +78,6 @@ export interface VideoRow {
   imdb_id?: string | null;
   radarr_id?: string | null;
   sonarr_id?: string | null;
-  plex_rating_key?: string | null;
   poster_path?: string | null;
   watched: number;
   view_offset_ms?: number;
@@ -320,9 +319,6 @@ export interface DeviceProfile {
   syncAllMusic: boolean;
   syncPlaylistIds: number[];
   syncVideoIds: number[];
-  syncPlexOnDeck?: boolean;
-  plexOnDeckLimit?: number;
-  plexOnDeckCount?: number;
   syncPhotos?: boolean;
   syncPhotoAlbums?: string[];
   syncMusicVideos?: boolean;
@@ -513,7 +509,7 @@ export interface ChartTrackItem {
 
 export type AppProfile = 'client' | 'headless-client' | 'desktop-server' | 'headless-server';
 export type ClientSource = 'local' | 'remote';
-export type AuthMode = 'standalone' | 'local-accounts' | 'authentik' | 'proxy-headers' | 'local-pin';
+export type AuthMode = 'standalone' | 'local-accounts' | 'proxy-headers' | 'local-pin';
 export type TranscoderUpdateSchedule = 'off' | 'daily' | 'weekly';
 
 export type LibraryPermLevel = 0 | 1 | 2;
@@ -565,7 +561,6 @@ export interface UserRecord {
   displayName: string;
   email: string;
   phone: string;
-  authentikSub: string | null;
   listenbrainzUsername: string;
   hasListenbrainzToken: boolean;
   status: 'active' | 'suspended';
@@ -610,9 +605,6 @@ export interface RemoteAuthInfo {
   authGateEnabled: boolean;
   authMode: AuthMode;
   allowGuestRoadie: boolean;
-  authentikIssuerUrl?: string;
-  authentikClientId?: string;
-  authentikRedirectUri?: string;
   trustedProxyHeader?: string;
 }
 
@@ -677,10 +669,6 @@ export interface AppSettings {
   guestRoleName?: string;
   openSubsonicEnabled?: boolean;
   hasCompletedOnboarding?: boolean;
-  authentikIssuerUrl: string;
-  authentikClientId: string;
-  authentikRedirectUri: string;
-  homelabGatewayUrl: string;
   trustedProxyHeader: string;
   localPinHash?: string;
   localPinPlaintext?: string;
@@ -697,9 +685,6 @@ export interface AppSettings {
   autoStarOnDislike?: number | null;
   autoLoveOnStarMin?: number | null;
   autoDislikeOnStarMax?: number | null;
-
-  plexUrl?: string;
-  plexToken?: string;
 
   lidarrUrl: string;
   lidarrApiKey: string;
@@ -801,7 +786,7 @@ export interface CallerMeResponse {
   roles: string[];
   isGuest: boolean;
   isSuperAdmin: boolean;
-  authSource: 'local-owner' | 'session' | 'authentik' | 'proxy-headers' | 'pin' | 'guest';
+  authSource: 'local-owner' | 'session' | 'proxy-headers' | 'pin' | 'guest';
   serverAuthMode?: AuthMode;
   permissions: RolePermissions;
   personalListenbrainzUsername?: string;

@@ -731,38 +731,6 @@ export const DeviceSummaryView: React.FC<DeviceSummaryViewProps> = ({
                 marginBottom: 10,
               }}
             >
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 11.5, color: '#1e3a8a', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(profile.syncPlexOnDeck)}
-                  onChange={(e) =>
-                    void saveProfileChanges({
-                      ...profile,
-                      syncPlexOnDeck: e.target.checked,
-                      plexOnDeckLimit: profile.plexOnDeckLimit || 5,
-                    })
-                  }
-                />
-                Auto-Sync Plex On Deck (Next N Unwatched Episodes)
-              </label>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
-                <span>Episode Limit:</span>
-                <select
-                  className="aqua-input"
-                  value={profile.plexOnDeckLimit || 5}
-                  onChange={(e) =>
-                    void saveProfileChanges({
-                      ...profile,
-                      plexOnDeckLimit: Number(e.target.value),
-                    })
-                  }
-                >
-                  <option value={3}>Next 3 Unwatched</option>
-                  <option value={5}>Next 5 Unwatched</option>
-                  <option value={10}>Next 10 Unwatched</option>
-                  <option value={20}>Next 20 Unwatched</option>
-                </select>
-              </div>
             </div>
             <p style={{ fontSize: 11, color: '#475569', marginTop: 0 }}>
               Check an entire show, a specific season, or individual episodes to sync to your ePod. Checked episodes can also be pre-transcoded to 480×360 @ 30fps H.264 for instant USB transfer.

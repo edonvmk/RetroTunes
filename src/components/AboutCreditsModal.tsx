@@ -100,7 +100,7 @@ export const FossCreditsContent: React.FC = () => (
           <strong>Lidarr, Radarr, Sonarr & Chaptarr (*arr Suite)</strong> — Automated homelab music, movie, TV, and book PVR request management and live download queue monitoring (GPL-3.0).
         </li>
         <li>
-          <strong>Plex, Audiobookshelf, Immich & Authentik OIDC</strong> — Watch/resume-position synchronization, self-hosted photo library sync, and OAuth2 PKCE Single Sign-On.
+          <strong>Audiobookshelf & Immich</strong> — Watch/resume-position synchronization and self-hosted photo library sync.
         </li>
       </ul>
     </div>

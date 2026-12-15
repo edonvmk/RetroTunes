@@ -102,8 +102,6 @@ export interface DeviceProfile {
   syncAllMusic: boolean;
   syncPlaylistIds: number[];
   syncVideoIds: number[];
-  syncPlexOnDeck?: boolean;
-  plexOnDeckLimit?: number;
   syncPhotos?: boolean;
   syncPhotoAlbumNames?: string[];
   syncMusicVideos?: boolean;
@@ -710,8 +708,6 @@ export function getDefaultProfileForPreset(
       syncAllMusic: true,
       syncPlaylistIds: [],
       syncVideoIds: [],
-      syncPlexOnDeck: false,
-      plexOnDeckLimit: 5,
       syncPhotos: false,
       syncMusicVideos: true,
     };
@@ -738,8 +734,6 @@ export function getDefaultProfileForPreset(
       syncAllMusic: true,
       syncPlaylistIds: [],
       syncVideoIds: [],
-      syncPlexOnDeck: false,
-      plexOnDeckLimit: 5,
     };
   }
   return {
@@ -1334,9 +1328,9 @@ async function fetchLrcFromLrclib(track: TrackRow): Promise<string | null> {
       if (firstWithSynced?.syncedLyrics) return firstWithSynced.syncedLyrics;
     }
   } catch (err) {
-    logger.debug('LRCLIB', `LRCLIB fetch skipped for "${track.artist} - ${track.title}"`, {
+    logger.debug('INTEGRATIONS', `LRCLIB fetch skipped for "${track.artist} - ${track.title}"`, {
       error: String(err),
-    });
+    }, undefined, 'lrclib');
   }
   return null;
 }
@@ -2194,19 +2188,6 @@ async function runSyncDeviceWorker(uuid: string): Promise<SyncProgress> {
 
     for (const v of explicitVideos) {
       playlistVideosMap.set(v.id, v);
-    }
-
-    // Priority 6.3: Auto-Sync Plex On Deck (Next N Unwatched Episodes)
-    if (profile.syncPlexOnDeck) {
-      const limit = Math.max(1, Math.min(50, profile.plexOnDeckLimit || 5));
-      const unwatchedEpisodes = videoDb
-        .prepare(
-          `SELECT * FROM videos WHERE type = 'tv' AND COALESCE(play_count, 0) = 0 ORDER BY show_name ASC, season ASC, episode ASC LIMIT ?`
-        )
-        .all(limit) as VideoRow[];
-      for (const ep of unwatchedEpisodes) {
-        playlistVideosMap.set(ep.id, ep);
-      }
     }
 
     // Priority 7.3: Include Music Videos if enabled

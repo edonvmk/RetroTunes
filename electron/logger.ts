@@ -215,19 +215,19 @@ class DiagnosticLogger {
     }
   }
 
-  public debug(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+  public debug(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
     return this.log('DEBUG', subsystem, message, details, durationMs, component);
   }
 
-  public info(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+  public info(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
     return this.log('INFO', subsystem, message, details, durationMs, component);
   }
 
-  public warn(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+  public warn(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
     return this.log('WARN', subsystem, message, details, durationMs, component);
   }
 
-  public error(subsystem: LegacyLogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
+  public error(subsystem: LogSubsystem, message: string, details?: unknown, durationMs?: number, component?: string) {
     return this.log('ERROR', subsystem, message, details, durationMs, component);
   }
 

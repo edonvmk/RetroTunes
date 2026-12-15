@@ -1,6 +1,6 @@
 import { TrackRow } from '../db';
 import { cosineSimilarityUnit, normalizeVector, parseSonicFeatures } from '../sonicAnalyzer';
-import { normalizeArtistKey } from './affinityCache';
+import { normalizeArtistKey } from './affinityProvider';
 import { BlissDistanceMetric, BlissPathMode, ScoredCandidate } from './types';
 
 function computeTrackStepSimilarity(

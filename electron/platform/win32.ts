@@ -4,7 +4,7 @@ import path from 'path';
 import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { getAppDataPath, getSafeStorage } from '../runtimeBus';
+import { getSafeStorage } from '../runtimeBus';
 import { encryptSecret, decryptSecret, isEncryptedSecret } from '../auth/secretVault';
 import { logger } from '../logger';
 import { CpuQuotaInfo, PlatformDriver, ShareMountParams } from './types';
@@ -12,12 +12,7 @@ import { CpuQuotaInfo, PlatformDriver, ShareMountParams } from './types';
 const execFileAsync = promisify(execFile);
 let lastLoggedCpuSignature = '';
 
-function getFallbackSecretPath(service: string, account: string): string {
-  const dir = path.join(getAppDataPath(), 'secrets');
-  fs.mkdirSync(dir, { recursive: true });
-  const safeName = `${service}_${account}`.replace(/[^a-zA-Z0-9._-]/g, '_');
-  return path.join(dir, `${safeName}.bin`);
-}
+import { getFallbackSecretPath } from './shared';
 
 export const win32Driver: PlatformDriver = {
   platform: 'win32',

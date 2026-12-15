@@ -18,7 +18,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  ArrQueueItem,
   AppSettings,
   ChartTrackItem,
   ConnectionTestResult,
@@ -27,7 +26,9 @@ import {
   StoreMediaType,
   StoreServiceAvailability,
 } from '../types';
-import { formatBytes, invokeRpc } from '../bridge';
+import { invokeRpc } from '../bridge';
+import { TopChartsShelf } from './storefront/TopChartsShelf';
+export { DownloadsQueueView } from './storefront/DownloadsQueue';
 
 interface StorefrontViewProps {
   settings: AppSettings | null;
@@ -101,16 +102,15 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
         gateway: false,
       };
     }
-    const gw = Boolean(settings && settings.authMode === 'authentik' && settings.homelabGatewayUrl);
     return {
-      music: Boolean(settings && ((settings.lidarrUrl && settings.lidarrApiKey) || gw)),
-      movies: Boolean(settings && ((settings.radarrUrl && settings.radarrApiKey) || gw)),
-      series: Boolean(settings && ((settings.sonarrUrl && settings.sonarrApiKey) || gw)),
+      music: Boolean(settings && settings.lidarrUrl && settings.lidarrApiKey),
+      movies: Boolean(settings && settings.radarrUrl && settings.radarrApiKey),
+      series: Boolean(settings && settings.sonarrUrl && settings.sonarrApiKey),
       audiobooks: Boolean(
-        settings && ((settings.audiobookshelfUrl && settings.audiobookshelfToken) || gw)
+        settings && settings.audiobookshelfUrl && settings.audiobookshelfToken
       ),
-      books: Boolean(settings && ((settings.chaptarrUrl && settings.chaptarrApiKey) || gw)),
-      gateway: gw,
+      books: Boolean(settings && settings.chaptarrUrl && settings.chaptarrApiKey),
+      gateway: false,
     };
   }, [homeData?.availableStores, isRemoteClient, settings]);
 
@@ -1014,102 +1014,12 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
             </div>
           )
         ) : activeTab === 'charts' ? (
-          <div>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                marginBottom: 14,
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div>
-                <strong style={{ fontSize: 15 }}>
-                  Multi-Source Top Charts & Artist-Relative Standouts
-                </strong>
-                <div style={{ fontSize: 11, color: '#475569' }}>
-                  Compare global charts from Deezer, Last.fm, and TheAudioDB alongside your Library Relative Standout tracks (<code>song_plays / MAX(artist_median_plays, 5)</code>).
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {[
-                  { id: 'deezer' as const, label: 'Deezer Top Chart' },
-                  { id: 'lastfm' as const, label: 'Last.fm Global Chart' },
-                  { id: 'theaudiodb' as const, label: 'TheAudioDB Loved' },
-                  { id: 'library_relative' as const, label: 'Library Standouts (Rel. Score)' },
-                ].map((src) => (
-                  <button
-                    key={src.id}
-                    className={`aqua-btn ${chartSource === src.id ? 'primary' : ''}`}
-                    onClick={() => setChartSource(src.id)}
-                  >
-                    {src.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="epod-capacity-card" style={{ padding: 0, overflow: 'hidden' }}>
-              <table className="rtunes-table" style={{ width: '100%' }}>
-                <thead>
-                  <tr>
-                    <th style={{ width: 52 }}>Rank</th>
-                    <th>Song Title</th>
-                    <th>Artist</th>
-                    <th>Album</th>
-                    <th style={{ width: 110 }}>Metric / Plays</th>
-                    <th style={{ width: 95 }}>Rel. Score</th>
-                    <th style={{ width: 130 }}>Status / Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {chartItems.map((c) => (
-                    <tr key={`${c.source}-${c.rank}-${c.artist}-${c.title}`}>
-                      <td style={{ fontWeight: 700, color: '#1d4ed8' }}>#{c.rank}</td>
-                      <td style={{ fontWeight: 600 }}>{c.title}</td>
-                      <td>{c.artist}</td>
-                      <td style={{ color: '#475569' }}>{c.album}</td>
-                      <td style={{ fontFamily: 'var(--font-mono)' }}>
-                        {c.playCount ? c.playCount.toLocaleString() : '—'}
-                      </td>
-                      <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: '#6d28d9' }}>
-                        {c.relativeScore ? `${c.relativeScore.toFixed(2)}×` : '—'}
-                      </td>
-                      <td>
-                        {c.alreadyInLibrary ? (
-                          <span style={{ color: '#15803d', fontWeight: 700, fontSize: 11 }}>
-                            ✓ In Library
-                          </span>
-                        ) : (
-                          <button
-                            className="aqua-btn primary"
-                            style={{ fontSize: 10.5, padding: '2px 8px' }}
-                            onClick={() =>
-                              void handleRequestItem({
-                                id: `chart-${c.rank}-${c.artist}`,
-                                mediaType: 'album',
-                                title: c.album !== 'Single' ? c.album : c.title,
-                                subtitle: c.artist,
-                                year: null,
-                                genre: 'Chart',
-                                overview: `Requested from ${c.source.toUpperCase()} Chart (#${c.rank})`,
-                                posterUrl: c.posterUrl || null,
-                                foreignId: '',
-                              })
-                            }
-                          >
-                            <DownloadCloud size={11} /> Request in Lidarr
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <TopChartsShelf
+            chartSource={chartSource}
+            setChartSource={setChartSource}
+            chartItems={chartItems}
+            onRequestItem={(item) => void handleRequestItem(item)}
+          />
         ) : (
           /* Category Search / Browse Grid */
           <div>
@@ -1219,122 +1129,4 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   );
 };
 
-export const DownloadsQueueView: React.FC<{
-  queue: ArrQueueItem[];
-  onRefresh: () => void;
-}> = ({ queue, onRefresh }) => {
-  return (
-    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', background: '#ffffff', overflow: 'hidden' }}>
-      <div
-        style={{
-          height: 36,
-          padding: '0 16px',
-          background: 'linear-gradient(180deg, #f3f5f9 0%, #d8dfe9 100%)',
-          borderBottom: '1px solid #9aa4b4',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <strong>Active Downloads</strong>
-        <button className="aqua-btn" onClick={onRefresh}>
-          <RefreshCw size={12} /> Refresh
-        </button>
-      </div>
 
-      <div className="rtunes-table-container">
-        <table className="rtunes-table">
-          <thead>
-            <tr>
-              <th style={{ width: 90 }}>Type</th>
-              <th>Title</th>
-              <th style={{ width: 110 }}>Status</th>
-              <th style={{ width: 200 }}>Progress</th>
-              <th style={{ width: 120 }}>Remaining</th>
-              <th style={{ width: 100 }}>Time Left</th>
-              <th style={{ width: 110 }}>Format</th>
-            </tr>
-          </thead>
-          <tbody>
-            {queue.length === 0 ? (
-              <tr>
-                <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: '#64748b' }}>
-                  No active downloads.
-                </td>
-              </tr>
-            ) : (
-              queue.map((item) => (
-                <tr key={item.id}>
-                  <td>
-                    <span
-                      style={{
-                        fontWeight: 700,
-                        textTransform: 'uppercase',
-                        fontSize: 10,
-                        padding: '1px 6px',
-                        borderRadius: 4,
-                        background:
-                          item.service === 'lidarr'
-                            ? '#dcfce7'
-                            : item.service === 'radarr'
-                            ? '#fef3c7'
-                            : item.service === 'chaptarr'
-                            ? '#ffedd5'
-                            : item.service === 'audiobookshelf'
-                            ? '#f3e8ff'
-                            : '#dbeafe',
-                        color: '#1e293b',
-                      }}
-                    >
-                      {item.service === 'lidarr'
-                        ? 'Music'
-                        : item.service === 'radarr'
-                        ? 'Movie'
-                        : item.service === 'chaptarr'
-                        ? 'Book'
-                        : item.service === 'audiobookshelf'
-                        ? 'Audiobook'
-                        : 'TV'}
-                    </span>
-                  </td>
-                  <td style={{ fontWeight: 600 }}>{item.title}</td>
-                  <td>{item.status}</td>
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <div
-                        style={{
-                          flex: 1,
-                          height: 8,
-                          background: '#e2e8f0',
-                          borderRadius: 4,
-                          overflow: 'hidden',
-                          border: '1px solid #94a3b8',
-                        }}
-                      >
-                        <div
-                          style={{
-                            width: `${item.progressPercent}%`,
-                            height: '100%',
-                            background: 'linear-gradient(90deg, #2563eb, #60a5fa)',
-                          }}
-                        />
-                      </div>
-                      <span style={{ fontSize: 10.5, fontFamily: 'var(--font-mono)' }}>
-                        {item.progressPercent}%
-                      </span>
-                    </div>
-                  </td>
-                  <td>
-                    {formatBytes(item.sizeLeftBytes)} / {formatBytes(item.sizeBytes)}
-                  </td>
-                  <td style={{ fontFamily: 'var(--font-mono)' }}>{item.timeleft}</td>
-                  <td>{item.quality}</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-};

@@ -6,7 +6,7 @@
 
 ## 1. Headless Daemon Flags
 - `--headless` / `--headless-server [--host <0.0.0.0>] [--port <3000>] [--no-open-browser]` — Boot authoritative `rTunes-Server` HTTP/SSE/RPC/OpenSubsonic daemon.
-- `--headless-client [--host <127.0.0.1>] [--port <3000>] [--server <url>] [--no-open-browser]` — Boot local companion client daemon + Web UI.
+- `--headless-client [--host <127.0.0.1>] [--port <3000>] [--server <url>] [--no-open-browser] [--no-web-ui]` — Boot local companion client daemon + Web UI (or headless proxy-only with `--no-web-ui`).
 
 ---
 
@@ -14,6 +14,7 @@
 | Variable | Purpose |
 |---|---|
 | `RTUNES_MODE` | Override app profile (`headless-server`, `headless-client`, `desktop-server`, `client`) |
+| `RTUNES_SERVER_URL` | Remote `rTunes-Server` URL for `client` / `headless-client` modes |
 | `RTUNES_DATA_DIR` | SQLite & logs directory (Docker default: `/config`) |
 | `RTUNES_MEDIA_DIR` | Default media root directory (Docker default: `/media`) |
 | `RTUNES_API_PORT` | Secondary API/OpenSubsonic/media port (`apiPort !== lanServerPort`) |

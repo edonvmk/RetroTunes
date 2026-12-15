@@ -29,7 +29,7 @@ try {
 
 export type AppProfile = 'client' | 'headless-client' | 'desktop-server' | 'headless-server';
 export type ClientSource = 'local' | 'remote';
-export type AuthMode = 'standalone' | 'local-accounts' | 'authentik' | 'proxy-headers' | 'local-pin';
+export type AuthMode = 'standalone' | 'local-accounts' | 'proxy-headers' | 'local-pin';
 export type TranscoderUpdateSchedule = 'off' | 'daily' | 'weekly';
 
 export interface ServerSidebarVisibility {
@@ -268,7 +268,7 @@ export interface AppSettings {
   serverSidebarVisibility: ServerSidebarVisibility;
   backgroundWatchers: boolean;
 
-  // Authentication (Authentik SSO / Local Accounts / Proxy Headers / Local PIN)
+  // Authentication (Local Accounts / Proxy Headers / Local PIN)
   authGateEnabled: boolean;
   authMode: AuthMode;
   allowGuestRoadie: boolean;
@@ -277,10 +277,6 @@ export interface AppSettings {
   guestRoleName?: string;
   openSubsonicEnabled: boolean;
   hasCompletedOnboarding: boolean;
-  authentikIssuerUrl: string;
-  authentikClientId: string;
-  authentikRedirectUri: string;
-  homelabGatewayUrl: string;
   trustedProxyHeader: string;
   localPinHash?: string;
   localPinPlaintext?: string;
@@ -299,9 +295,6 @@ export interface AppSettings {
   autoStarOnDislike?: number | null;
   autoLoveOnStarMin?: number | null;
   autoDislikeOnStarMax?: number | null;
-
-  plexUrl?: string;
-  plexToken?: string;
 
   lidarrUrl: string;
   lidarrApiKey: string;
@@ -336,7 +329,6 @@ const SECRET_KEYS: (keyof AppSettings)[] = [
   'personalListenbrainzToken',
   'lastfmApiKey',
   'theAudioDbApiKey',
-  'plexToken',
   'lidarrApiKey',
   'radarrApiKey',
   'sonarrApiKey',
@@ -480,11 +472,7 @@ export function getDefaultSettings(): AppSettings {
     guestRoleName: 'Roadie',
     openSubsonicEnabled: isServerProfile(runtime.appMode),
     hasCompletedOnboarding: false,
-    authentikIssuerUrl: '',
-    authentikClientId: 'retrotunes-desktop',
-    authentikRedirectUri: 'http://127.0.0.1:42813/callback',
-    homelabGatewayUrl: '',
-    trustedProxyHeader: 'X-authentik-username',
+    trustedProxyHeader: 'X-Forwarded-User',
     localPinHash: '',
     localPinPlaintext: '',
     hasLocalPin: false,
@@ -499,9 +487,6 @@ export function getDefaultSettings(): AppSettings {
     autoStarOnDislike: null,
     autoLoveOnStarMin: null,
     autoDislikeOnStarMax: null,
-
-    plexUrl: 'http://localhost:32400',
-    plexToken: '',
 
     lidarrUrl: 'http://localhost:8686',
     lidarrApiKey: '',
@@ -839,8 +824,7 @@ export async function testIntegrationConnection(
     | 'audiobookshelf'
     | 'chaptarr'
     | 'tmdb'
-    | 'tvdb'
-    | 'authentik',
+    | 'tvdb',
   overrideConfig?: Partial<AppSettings>
 ): Promise<ConnectionTestResult> {
   const start = Date.now();
@@ -957,7 +941,7 @@ export async function testIntegrationConnection(
         });
         const data = (await res.json()) as { valid?: boolean; user_name?: string; message?: string };
         if (res.ok && data.valid) {
-          logger.info('LISTENBRAINZ', `Token validated for user: ${data.user_name}`, data, Date.now() - start);
+          logger.info('INTEGRATIONS', `Token validated for user: ${data.user_name}`, data, Date.now() - start, 'listenbrainz');
           return {
             ok: true,
             target,
@@ -966,7 +950,7 @@ export async function testIntegrationConnection(
             details: { ...data, username: data.user_name || '' },
           };
         }
-        logger.warn('LISTENBRAINZ', 'ListenBrainz token validation failed', data, Date.now() - start);
+        logger.warn('INTEGRATIONS', 'ListenBrainz token validation failed', data, Date.now() - start, 'listenbrainz');
         return {
           ok: false,
           target,
@@ -1032,7 +1016,7 @@ export async function testIntegrationConnection(
           : [];
 
         const msg = `Connected to ${statusData.appName || target.toUpperCase()} v${statusData.version} (${profiles.length} quality profiles, ${rootFolders.length} root folders)`;
-        logger.info('ARR_STORE', msg, { target, version: statusData.version, profiles, rootFolders }, Date.now() - start);
+        logger.info('INTEGRATIONS', msg, { target, version: statusData.version, profiles, rootFolders }, Date.now() - start, 'store_arr');
         return {
           ok: true,
           target,
@@ -1071,7 +1055,7 @@ export async function testIntegrationConnection(
         };
         const libs = Array.isArray(libData?.libraries) ? libData.libraries : [];
         const msg = `Connected to Audiobookshelf (${libs.length} ${libs.length === 1 ? 'library' : 'libraries'} found)`;
-        logger.info('ARR_STORE', msg, { target, libraryCount: libs.length }, Date.now() - start);
+        logger.info('INTEGRATIONS', msg, { target, libraryCount: libs.length }, Date.now() - start, 'store_arr');
         return {
           ok: true,
           target,
@@ -1098,7 +1082,7 @@ export async function testIntegrationConnection(
         if (!res.ok) {
           throw new Error(`TMDB returned HTTP ${res.status}`);
         }
-        logger.info('ARR_STORE', 'TMDB API connection verified.', {}, Date.now() - start);
+        logger.info('INTEGRATIONS', 'TMDB API connection verified.', {}, Date.now() - start, 'store_arr');
         return {
           ok: true,
           target,
@@ -1120,7 +1104,7 @@ export async function testIntegrationConnection(
         if (!res.ok) {
           throw new Error(`TVDB login returned HTTP ${res.status}`);
         }
-        logger.info('ARR_STORE', 'TVDB API v4 connection verified.', {}, Date.now() - start);
+        logger.info('INTEGRATIONS', 'TVDB API v4 connection verified.', {}, Date.now() - start, 'store_arr');
         return {
           ok: true,
           target,
@@ -1129,33 +1113,6 @@ export async function testIntegrationConnection(
         };
       }
 
-      case 'authentik': {
-        const issuer = cfg.authentikIssuerUrl.trim().replace(/\/+$/, '');
-        if (!issuer) {
-          return { ok: false, target, message: 'Authentik Issuer URL is empty.', latencyMs: Date.now() - start };
-        }
-        const wellKnownUrl = issuer.endsWith('.well-known/openid-configuration')
-          ? issuer
-          : `${issuer}/.well-known/openid-configuration`;
-        const res = await fetch(wellKnownUrl, { headers: { Accept: 'application/json' } });
-        if (!res.ok) {
-          throw new Error(`OIDC discovery failed with HTTP ${res.status} at ${wellKnownUrl}`);
-        }
-        const oidc = (await res.json()) as {
-          issuer?: string;
-          authorization_endpoint?: string;
-          token_endpoint?: string;
-          userinfo_endpoint?: string;
-        };
-        logger.info('AUTH_OIDC', 'Authentik OIDC discovery verified.', oidc, Date.now() - start);
-        return {
-          ok: true,
-          target,
-          message: `OIDC Provider Verified (${oidc.issuer || issuer})`,
-          latencyMs: Date.now() - start,
-          details: oidc,
-        };
-      }
     }
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);

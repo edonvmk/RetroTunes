@@ -7,7 +7,7 @@
 ## 1. Four Runtime Profiles (`resolveAppMode` in `electron/settings.ts`)
 1. **`client` (`standalone` vs `remote-client`):** Electron Desktop App in either standalone local mode (`clientSource = 'local'`) or companion client mode (`clientSource = 'remote'`) syncing delta metadata over HTTP from an `rTunes-Server`.
 2. **`desktop-server`:** Electron Desktop App hosting a local LAN HTTP + Web UI + `/rpc` + `/events` server (`lanServerPort`, `desktopServerWebUiEnabled`).
-3. **`headless-client`:** Background local client daemon serving Web UI on `127.0.0.1` (`--headless-client`).
+3. **`headless-client`:** Background local client daemon serving Web UI on `127.0.0.1` (`--headless-client [--host <127.0.0.1>] [--port <3000>] [--no-web-ui]`, `RTUNES_MODE=headless-client`, `RTUNES_SERVER_URL=<url>`).
 4. **`headless-server`:** Authoritative Docker / NAS daemon (`DOCKER_CONTAINER=true` / `--headless-server`, `HOST=0.0.0.0`, `PORT=3000`, `RTUNES_DATA_DIR=/config`, `RTUNES_MEDIA_DIR=/media`, locks profile switcher UI).
 
 ---

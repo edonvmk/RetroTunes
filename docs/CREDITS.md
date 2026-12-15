@@ -60,7 +60,5 @@ RetroTunes (`rTunes`) is built on the shoulders of open-source libraries, multim
 | Project | Role in rTunes | License |
 |---|---|---|
 | **Lidarr, Radarr, Sonarr & Chaptarr (`*arr` Suite)** | Automated homelab music, movie, TV, and book PVR request management, naming-config preview, and live download queue monitoring | GPL-3.0 |
-| **Plex Media Server** | On Deck / Continue Watching progress sync (`view_offset_ms`) and watch-state integration | Plex |
 | **Audiobookshelf** | Audiobook library integration and playback resume-position synchronization | GPL-3.0 |
 | **Immich** | Self-hosted photo library integration and album sync | AGPL-3.0 |
-| **Authentik** | Self-hosted OIDC / OAuth2 PKCE Single Sign-On identity provider with OS Keychain credential persistence | MIT |

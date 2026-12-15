@@ -28,6 +28,7 @@ import {
   AppSettings,
   getSettings,
   getStoredLocalPinHash,
+  resolveEffectiveRemoteServerUrl,
   isServerProfile,
   resolveAppMode,
   saveSettings,
@@ -50,7 +51,6 @@ import {
   ensureRbacSeeded,
   getUserById,
   getUserCount,
-  hashToken,
   provisionExternalUser,
   resolveGuestRoleContext,
   resolveSessionToken,
@@ -108,8 +108,6 @@ function isPrivateOrLanIp(req: http.IncomingMessage): boolean {
 }
 
 const activePinTokens = new Map<string, number>();
-const authentikTokenCache = new Map<string, { caller: CallerContext; expiresAt: number }>();
-const oidcUserinfoEndpointCache = new Map<string, string>();
 const authFailureWindow = new Map<string, number[]>();
 const AUTH_RATE_LIMIT_MAX = 10;
 const AUTH_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -143,65 +141,6 @@ function extractBearerToken(req: http.IncomingMessage, reqUrl: URL): string {
   return (reqUrl.searchParams.get('token') || '').trim();
 }
 
-async function resolveAuthentikCaller(
-  token: string,
-  settings: AppSettings
-): Promise<CallerContext | null> {
-  const cacheKey = hashToken(token);
-  const cached = authentikTokenCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.caller;
-  }
-  authentikTokenCache.delete(cacheKey);
-
-  const issuer = (settings.authentikIssuerUrl || '').trim().replace(/\/+$/, '');
-  if (!issuer) return null;
-
-  try {
-    let userinfoUrl = oidcUserinfoEndpointCache.get(issuer);
-    if (!userinfoUrl) {
-      const discUrl = issuer.endsWith('.well-known/openid-configuration')
-        ? issuer
-        : `${issuer}/.well-known/openid-configuration`;
-      const discRes = await fetch(discUrl, { signal: AbortSignal.timeout(4000) });
-      if (!discRes.ok) return null;
-      const doc = (await discRes.json()) as { userinfo_endpoint?: string };
-      if (!doc.userinfo_endpoint) return null;
-      userinfoUrl = doc.userinfo_endpoint;
-      oidcUserinfoEndpointCache.set(issuer, userinfoUrl);
-    }
-
-    const uiRes = await fetch(userinfoUrl, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!uiRes.ok) return null;
-    const info = (await uiRes.json()) as Record<string, unknown>;
-    const groups = Array.isArray(info.groups) ? (info.groups as string[]) : [];
-    const isAdmin = groups.some((g) => String(g).toLowerCase().includes('admin'));
-    const username = String(info.preferred_username || info.email || info.sub || '').trim();
-    if (!username) return null;
-
-    const caller = provisionExternalUser({
-      username,
-      displayName: String(info.name || username),
-      email: String(info.email || ''),
-      authentikSub: info.sub ? String(info.sub) : null,
-      isAdmin,
-      authSource: 'authentik',
-    });
-    if (!caller) return null;
-
-    authentikTokenCache.set(cacheKey, {
-      caller,
-      expiresAt: Date.now() + 5 * 60 * 1000,
-    });
-    return caller;
-  } catch {
-    return null;
-  }
-}
-
 async function resolveRequestCaller(
   req: http.IncomingMessage,
   reqUrl: URL,
@@ -229,17 +168,10 @@ async function resolveRequestCaller(
       }
       activePinTokens.delete(token);
     }
-
-    if (settings.authMode === 'authentik') {
-      const ssoCaller = await resolveAuthentikCaller(token, settings);
-      if (ssoCaller) {
-        return ssoCaller;
-      }
-    }
   }
 
   if (settings.authMode === 'proxy-headers') {
-    const headerKey = (settings.trustedProxyHeader || 'X-authentik-username').trim().toLowerCase();
+    const headerKey = (settings.trustedProxyHeader || 'X-Forwarded-User').trim().toLowerCase();
     const headerVal = req.headers[headerKey];
     const rawUser = Array.isArray(headerVal) ? headerVal[0] : headerVal;
     const username = typeof rawUser === 'string' ? rawUser.trim() : '';
@@ -330,10 +262,10 @@ async function handleFileUploadRequest(
     filePaths.push(destPath);
   }
 
-  logger.info('IMPORT', `Staged ${filePaths.length} uploaded file(s) via HTTP upload endpoint`, {
+  logger.info('LIBRARY', `Staged ${filePaths.length} uploaded file(s) via HTTP upload endpoint`, {
     stagingDir,
     files: filePaths.map((p) => path.basename(p)),
-  });
+  }, undefined, 'import');
 
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ ok: true, filePaths }));
@@ -459,6 +391,64 @@ export function startUnifiedHttpServer(
         return;
       }
 
+      if (
+        effectiveAppMode === 'headless-client' &&
+        (reqPath === '/rpc' || reqPath.startsWith('/api/auth/') || reqPath === '/events')
+      ) {
+        const remoteUrl = resolveEffectiveRemoteServerUrl();
+        if (remoteUrl) {
+          const targetUrl = `${remoteUrl.replace(/\/+$/, '')}${req.url || reqPath}`;
+          const fwdHeaders: Record<string, string> = {};
+          if (typeof req.headers.authorization === 'string') {
+            fwdHeaders.authorization = req.headers.authorization;
+          }
+          if (typeof req.headers['content-type'] === 'string') {
+            fwdHeaders['content-type'] = req.headers['content-type'];
+          }
+          if (reqPath === '/events' && req.method === 'GET') {
+            const ctrl = new AbortController();
+            req.on('close', () => ctrl.abort());
+            try {
+              const upstreamRes = await fetch(targetUrl, { headers: fwdHeaders, signal: ctrl.signal });
+              res.writeHead(upstreamRes.status, {
+                'Content-Type': upstreamRes.headers.get('content-type') || 'text/event-stream',
+                'Cache-Control': 'no-cache',
+                Connection: 'keep-alive',
+              });
+              if (upstreamRes.body) {
+                Readable.fromWeb(upstreamRes.body as unknown as import('stream/web').ReadableStream).pipe(res);
+              } else {
+                res.end();
+              }
+            } catch {
+              if (!res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: 'Upstream SSE connection failed' }));
+              }
+            }
+            return;
+          }
+          try {
+            const rawBody =
+              req.method !== 'GET' && req.method !== 'HEAD' ? await readJsonBody(req) : undefined;
+            const upstreamRes = await fetch(targetUrl, {
+              method: req.method || 'GET',
+              headers: fwdHeaders,
+              body: rawBody,
+            });
+            const buf = Buffer.from(await upstreamRes.arrayBuffer());
+            res.writeHead(upstreamRes.status, {
+              'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
+            });
+            res.end(buf);
+          } catch (err) {
+            res.writeHead(502, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+          }
+          return;
+        }
+      }
+
       if (req.method === 'GET' && reqPath === '/api/auth/info') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -472,9 +462,6 @@ export function startUnifiedHttpServer(
             authGateEnabled: Boolean(settings.authGateEnabled),
             authMode: settings.authMode,
             allowGuestRoadie: Boolean(settings.allowGuestRoadie),
-            authentikIssuerUrl: settings.authMode === 'authentik' ? settings.authentikIssuerUrl : '',
-            authentikClientId: settings.authMode === 'authentik' ? settings.authentikClientId : '',
-            authentikRedirectUri: settings.authMode === 'authentik' ? settings.authentikRedirectUri : '',
             trustedProxyHeader:
               settings.authMode === 'proxy-headers' ? settings.trustedProxyHeader : '',
           })
@@ -499,11 +486,8 @@ export function startUnifiedHttpServer(
             displayName?: string;
             email?: string;
             password?: string;
-            accessMode?: 'local-accounts' | 'guest-lan' | 'authentik';
+            accessMode?: 'local-accounts' | 'guest-lan';
             allowGuestRoadie?: boolean;
-            authentikIssuerUrl?: string;
-            authentikClientId?: string;
-            authentikRedirectUri?: string;
           };
           const username = String(parsed.username || '').trim();
           const password = String(parsed.password || '');
@@ -519,7 +503,7 @@ export function startUnifiedHttpServer(
             password,
             roleNames: ['Label'],
           });
-          const chosenMode = parsed.accessMode === 'authentik' ? 'authentik' : 'local-accounts';
+          const chosenMode = 'local-accounts';
           const guestEnabled =
             parsed.accessMode === 'guest-lan' || Boolean(parsed.allowGuestRoadie);
           saveSettings({
@@ -527,9 +511,6 @@ export function startUnifiedHttpServer(
             authMode: chosenMode,
             allowGuestRoadie: guestEnabled,
             hasCompletedOnboarding: true,
-            ...(parsed.authentikIssuerUrl ? { authentikIssuerUrl: parsed.authentikIssuerUrl } : {}),
-            ...(parsed.authentikClientId ? { authentikClientId: parsed.authentikClientId } : {}),
-            ...(parsed.authentikRedirectUri ? { authentikRedirectUri: parsed.authentikRedirectUri } : {}),
           });
           const { token, expiresAt } = createSession(user.id, 'local');
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -597,7 +578,6 @@ export function startUnifiedHttpServer(
         if (token) {
           revokeSessionToken(token);
           activePinTokens.delete(token);
-          authentikTokenCache.delete(hashToken(token));
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));

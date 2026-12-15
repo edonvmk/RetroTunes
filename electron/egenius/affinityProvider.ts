@@ -242,9 +242,9 @@ export async function resolveArtistAffinity(
         }
       }
     } catch (err) {
-      logger.debug('LISTENBRAINZ', `Affinity provider fallback for "${artistName}"`, {
+      logger.debug('INTEGRATIONS', `Affinity provider fallback for "${artistName}"`, {
         error: err instanceof Error ? err.message : String(err),
-      });
+      }, undefined, 'listenbrainz');
     }
   }
 

@@ -206,11 +206,11 @@ function applyVideoAuxiliarySnapshot(aux: DeltaSyncAuxiliaryPayload): boolean {
       const upsertVideo = videoDb.prepare(
         `INSERT INTO videos (
            remote_nfs_path, title, type, artist, show_name, season, episode, year,
-           tmdb_id, tvdb_id, imdb_id, radarr_id, sonarr_id, plex_rating_key,
+           tmdb_id, tvdb_id, imdb_id, radarr_id, sonarr_id,
            poster_path, watched, view_offset_ms, duration, width, height, file_size, format
          ) VALUES (
            @remote_nfs_path, @title, COALESCE(@type, 'movie'), @artist, @show_name, @season, @episode, @year,
-           @tmdb_id, @tvdb_id, @imdb_id, @radarr_id, @sonarr_id, @plex_rating_key,
+           @tmdb_id, @tvdb_id, @imdb_id, @radarr_id, @sonarr_id,
            @poster_path, COALESCE(@watched, 0), COALESCE(@view_offset_ms, 0), COALESCE(@duration, 0),
            @width, @height, COALESCE(@file_size, 0), COALESCE(@format, '')
          )
@@ -227,7 +227,6 @@ function applyVideoAuxiliarySnapshot(aux: DeltaSyncAuxiliaryPayload): boolean {
            imdb_id = excluded.imdb_id,
            radarr_id = excluded.radarr_id,
            sonarr_id = excluded.sonarr_id,
-           plex_rating_key = excluded.plex_rating_key,
            poster_path = excluded.poster_path,
            watched = excluded.watched,
            view_offset_ms = excluded.view_offset_ms,
@@ -253,7 +252,6 @@ function applyVideoAuxiliarySnapshot(aux: DeltaSyncAuxiliaryPayload): boolean {
           imdb_id: v.imdb_id ?? null,
           radarr_id: v.radarr_id ?? null,
           sonarr_id: v.sonarr_id ?? null,
-          plex_rating_key: v.plex_rating_key ?? null,
           poster_path: v.poster_path ?? null,
           view_offset_ms: v.view_offset_ms ?? 0,
           width: v.width ?? null,

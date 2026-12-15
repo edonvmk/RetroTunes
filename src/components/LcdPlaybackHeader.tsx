@@ -319,7 +319,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                 onClick={() => setLcdMode('db_sync')}
                 title="Show Database Indexing & Hydration Status"
               >
-                {indexProgress.running ? 'DB●' : 'DB'}
+                {indexProgress?.running ? 'DB●' : 'DB'}
               </button>
               <button
                 className="lcd-mode-btn"
@@ -335,7 +335,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                 onClick={() => setLcdMode('epod_sync')}
                 title="Show ePod Sync Status"
               >
-                {syncProgress.running ? 'ePod●' : 'ePod'}
+                {syncProgress?.running ? 'ePod●' : 'ePod'}
               </button>
             </div>
           </div>
@@ -344,7 +344,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
             <div className="lcd-content">
               <div className="lcd-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span>
-                  {indexProgress.running
+                  {indexProgress?.running
                     ? indexProgress.phase === 'remote_sync'
                       ? 'DB Sync — Syncing with Remote Server...'
                       : indexProgress.phase === 'artists'
@@ -354,7 +354,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                       : 'DB Sync — Step 3/3: Indexing Songs...'
                     : `DB Sync Idle (${trackCount.toLocaleString()} Songs • ${videoCount.toLocaleString()} Videos)`}
                 </span>
-                {indexProgress.running ? (
+                {indexProgress?.running ? (
                   <button
                     className="aqua-btn"
                     style={{ padding: '0 6px', fontSize: 9.5, height: 16 }}
@@ -401,13 +401,13 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
             <div className="lcd-content">
               <div className="lcd-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span>
-                  {syncProgress.running
+                  {syncProgress?.running
                     ? `ePod Sync: ${syncProgress.stage} (${syncProgress.processed}/${syncProgress.total})`
                     : devices.length > 0
                     ? `ePod Ready: ${devices[0].name} (${syncProgress.stage || 'Idle'})`
                     : 'No ePod Connected'}
                 </span>
-                {syncProgress.running ? (
+                {syncProgress?.running ? (
                   <button
                     className="aqua-btn"
                     style={{ padding: '0 6px', fontSize: 9.5, height: 16 }}
@@ -438,7 +438,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
                   className="lcd-scrubber-fill"
                   style={{
                     width: `${
-                      syncProgress.running && syncProgress.total > 0
+                      syncProgress?.running && syncProgress.total > 0
                         ? Math.min(100, Math.round((syncProgress.processed / Math.max(1, syncProgress.total)) * 100))
                         : syncProgress.tracksSynced > 0 || syncProgress.videosSynced > 0
                         ? 100
@@ -547,7 +547,7 @@ export const LcdPlaybackHeader: React.FC<LcdPlaybackHeaderProps> = React.memo(
               <div className="lcd-subtitle" style={{ marginBottom: 0 }}>
                 {bootStatus
                   ? bootStatus
-                  : indexProgress.running && indexProgress.phase === 'remote_sync'
+                  : indexProgress?.running && indexProgress.phase === 'remote_sync'
                   ? indexProgress.currentFile || 'Syncing remote delta...'
                   : `${trackCount.toLocaleString()} Songs • ${albumCount.toLocaleString()} Albums`}
               </div>

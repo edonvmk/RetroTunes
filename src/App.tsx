@@ -829,6 +829,7 @@ export const App: React.FC = () => {
     let lastBatchRefreshAt = 0;
     let batchRefreshInFlight = false;
     const unsubIdx = subscribeEvent<IndexProgress>('indexer:progress', (prog) => {
+      if (!prog) return;
       setIndexProgress(prog);
       if (!prog.running && prog.phase === 'done') {
         void refreshAllData();
@@ -2510,16 +2511,16 @@ export const App: React.FC = () => {
               gap: 5,
               padding: '1px 8px',
               borderRadius: 10,
-              background: indexProgress.running ? '#dbeafe' : 'rgba(255,255,255,0.45)',
+              background: indexProgress?.running ? '#dbeafe' : 'rgba(255,255,255,0.45)',
               border: '1px solid #94a3b8',
               cursor: 'pointer',
               fontSize: 10.5,
-              color: indexProgress.running ? '#1d4ed8' : '#334155',
+              color: indexProgress?.running ? '#1d4ed8' : '#334155',
             }}
             title="Click to flip Top LCD Display to Database Sync view"
           >
-            <span className={`status-dot ${indexProgress.running ? 'green' : 'gray'}`} />
-            {indexProgress.running
+            <span className={`status-dot ${indexProgress?.running ? 'green' : 'gray'}`} />
+            {indexProgress?.running
               ? `DB Sync: ${(indexProgress.processed ?? 0).toLocaleString()}/${(indexProgress.total ?? 0).toLocaleString()}`
               : 'DB Sync: Ready'}
           </span>
@@ -2532,23 +2533,23 @@ export const App: React.FC = () => {
               gap: 5,
               padding: '1px 8px',
               borderRadius: 10,
-              background: syncProgress.running ? '#dcfce7' : 'rgba(255,255,255,0.45)',
+              background: syncProgress?.running ? '#dcfce7' : 'rgba(255,255,255,0.45)',
               border: '1px solid #94a3b8',
               cursor: 'pointer',
               fontSize: 10.5,
-              color: syncProgress.running ? '#15803d' : '#334155',
+              color: syncProgress?.running ? '#15803d' : '#334155',
             }}
             title="Click to flip Top LCD Display to ePod Sync view"
           >
             <span
               className={`status-dot ${
-                syncProgress.running ? 'green' : devices.length > 0 ? 'green' : 'gray'
+                syncProgress?.running ? 'green' : devices.length > 0 ? 'green' : 'gray'
               }`}
             />
-            {syncProgress.running
+            {syncProgress?.running
               ? `ePod Sync: ${syncProgress.stage} (${syncProgress.processed}/${syncProgress.total})`
               : devices.length > 0
-              ? `ePod (${devices[0].name}): ${syncProgress.stage || 'Idle'}`
+              ? `ePod (${devices[0].name}): ${syncProgress?.stage || 'Idle'}`
               : 'ePod Sync: Disconnected'}
           </span>
         </div>

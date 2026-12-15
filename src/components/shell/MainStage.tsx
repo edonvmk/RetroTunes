@@ -880,11 +880,11 @@ export const MainStage: React.FC<MainStageProps> = ({
                           void invokeRpc('indexer:scan');
                         }
                       }}
-                      disabled={indexProgress.running}
+                      disabled={indexProgress?.running}
                     >
                       <RefreshCw size={12} />{' '}
                       {isDesktopRemoteClient
-                        ? indexProgress.running
+                        ? indexProgress?.running
                           ? 'Syncing...'
                           : 'Sync Server'
                         : 'Rescan Library'}

@@ -265,7 +265,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                           onRateTrack(track.id, nextVal);
                         }}
                       >
-                        {star <= (track.local_star_rating ?? 0) ? 'â˜…' : <span className="star-dot">â€¢</span>}
+                        {star <= (track.local_star_rating ?? 0) ? '★' : <span className="star-dot">•</span>}
                       </span>
                     ))}
                   </div>

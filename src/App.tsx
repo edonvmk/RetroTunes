@@ -2384,6 +2384,18 @@ export const App: React.FC = () => {
           activeColumnProfileKind={activeColumnProfileKind}
           visibleTrackColumns={visibleTrackColumns}
           tableColumns={tableColumns}
+          handleRateTrack={(id, stars, loved) =>
+            handleRateTrack(id, stars, loved as -1 | 0 | 1 | boolean | null)
+          }
+          saveColumnConfig={async (cols) => {
+            if (nav.kind === 'playlist') {
+              setPlaylistColumns(cols);
+              await invokeRpc('settings:save', { playlistTableColumnsJson: JSON.stringify(cols) });
+            } else {
+              setLibraryColumns(cols);
+              await invokeRpc('settings:save', { tableColumnsJson: JSON.stringify(cols) });
+            }
+          }}
           toggleColumnVisibility={() => {}}
           showColumnPopover={showColumnPopover}
           setShowColumnPopover={setShowColumnPopover}

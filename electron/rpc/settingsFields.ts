@@ -210,6 +210,7 @@ export const SERVER_HOST_SETTINGS_FIELDS = new Set<string>([
   'lastTranscoderUpdateCheckAt',
   'hardwareAccelMode',
   'metadataHydrationMode',
+  'lyricImportMode',
   'lanServerPort',
   'apiPort',
   'restrictUiToLan',

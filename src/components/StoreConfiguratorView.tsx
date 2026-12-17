@@ -367,6 +367,7 @@ export const StoreConfiguratorView: React.FC<StoreConfiguratorViewProps> = ({
     quotaUnlimited: true,
     quotaCount: 0,
     quotaPeriod: 'week',
+    overQuotaBehavior: 'manual_approval',
   };
 
   return (
@@ -747,6 +748,7 @@ export const StoreConfiguratorView: React.FC<StoreConfiguratorViewProps> = ({
                       <th>Quality Profile</th>
                       <th>Approval Policy</th>
                       <th>Quota</th>
+                      <th>Over-Quota Behavior</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -754,10 +756,11 @@ export const StoreConfiguratorView: React.FC<StoreConfiguratorViewProps> = ({
                       const rk = role.key;
                       const b = svcCfg.roleBindings?.[rk] || {
                         qualityProfileId: pulledQualities[0]?.id || 1,
-                        approvalPolicy: role.isSuperAdmin ? 'auto_all' : 'queue_all',
+                        approvalPolicy: role.isSuperAdmin ? 'auto_all' : 'approve_to_quota',
                         quotaUnlimited: role.isSuperAdmin,
                         quotaCount: 5,
                         quotaPeriod: 'week',
+                        overQuotaBehavior: 'manual_approval',
                       };
                       const updateBinding = (patch: any) =>
                         setConfig({
@@ -801,8 +804,9 @@ export const StoreConfiguratorView: React.FC<StoreConfiguratorViewProps> = ({
                               onChange={(e) => updateBinding({ approvalPolicy: e.target.value })}
                             >
                               <option value="auto_all">Auto-Approve All</option>
-                              <option value="auto_existing">Auto Existing Only</option>
-                              <option value="queue_all">Queue for Approval</option>
+                              <option value="approve_to_quota">Approve to Quota</option>
+                              <option value="auto_existing">Auto-Approve Existing Only</option>
+                              <option value="queue_all">Queue All for Approval</option>
                               <option value="disabled">Disabled</option>
                             </AquaSelect>
                           </td>
@@ -833,6 +837,20 @@ export const StoreConfiguratorView: React.FC<StoreConfiguratorViewProps> = ({
                                   <option value="month">/ month</option>
                                 </AquaSelect>
                               </>
+                            )}
+                          </td>
+                          <td>
+                            {b.quotaUnlimited || b.approvalPolicy === 'disabled' ? (
+                              <span style={{ fontSize: 11, color: '#64748b' }}>N/A</span>
+                            ) : (
+                              <AquaSelect
+                                value={b.overQuotaBehavior || 'hard_limit'}
+                                onChange={(e) => updateBinding({ overQuotaBehavior: e.target.value })}
+                              >
+                                <option value="manual_approval">Manual Approval (Queue)</option>
+                                <option value="auto_queue_next_cycle">Auto-Queue Next Cycle</option>
+                                <option value="hard_limit">Hard Limit (Auto-Cancel)</option>
+                              </AquaSelect>
                             )}
                           </td>
                         </tr>

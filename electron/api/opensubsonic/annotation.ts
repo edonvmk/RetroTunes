@@ -8,6 +8,7 @@ import {
   submitRecordingFeedback,
 } from '../../scrobbler';
 import { invalidateUserTasteProfile } from '../../egenius/tasteProfile';
+import { getUserFeedbackRules, resolveFeedbackAndRating } from '../../db/feedbackRules';
 import {
   SubsonicRequestContext,
   TrackWithUserState,
@@ -170,7 +171,7 @@ function recordCompletedScrobbles(
 }
 
 export function handleAnnotationEndpoint(ctx: SubsonicRequestContext): boolean {
-  const { res, params, format, endpoint, caller, scopes, userId, db, settings } = ctx;
+  const { res, params, format, endpoint, caller, scopes, userId, db } = ctx;
 
   if (endpoint === 'getStarred' || endpoint === 'getStarred2') {
     const starredWhere =
@@ -236,23 +237,27 @@ export function handleAnnotationEndpoint(ctx: SubsonicRequestContext): boolean {
     collectTargetIds(params.getAll('artistId'));
 
     const targetIds = Array.from(targetTrackIdSet);
-    const rowsToUpdate: Array<TrackRow & { nextRating?: number }> = [];
+    const feedbackRules = getUserFeedbackRules(userId);
+    const isUnstar = endpoint === 'unstar';
+    const rowsToUpdate: Array<
+      TrackWithUserState & { nextRating?: number; rulesApplied: string[] }
+    > = [];
     for (const tid of targetIds) {
       const row = db
-        .prepare(
-          'SELECT id, track_uid, artist, title, album, mbid_recording, duration, local_star_rating, is_loved FROM tracks WHERE id = ?'
-        )
-        .get(tid) as TrackRow | undefined;
+        .prepare(`${getTracksWithUserStateSql(userId)} WHERE t.id = ?`)
+        .get(tid) as TrackWithUserState | undefined;
       if (!row) continue;
-      let nextRating: number | undefined;
-      if (
-        lovedVal === 1 &&
-        (row.local_star_rating ?? 0) === 0 &&
-        settings.autoStarOnLove != null
-      ) {
-        nextRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnLove) * 2) / 2));
-      }
-      rowsToUpdate.push({ ...row, nextRating });
+      const resolved = resolveFeedbackAndRating({
+        userId,
+        currentRating: Number(row.user_rating ?? row.local_star_rating ?? 0),
+        currentLoved: Number(row.user_loved ?? row.is_loved ?? 0),
+        explicitLoved: lovedVal,
+        resetRatingOnUnlove: isUnstar,
+        rules: feedbackRules,
+      });
+      const nextRating =
+        resolved.ratingChanged || isUnstar ? resolved.rating : undefined;
+      rowsToUpdate.push({ ...row, nextRating, rulesApplied: resolved.rulesApplied });
     }
 
     let currentRev = 0;
@@ -312,7 +317,13 @@ export function handleAnnotationEndpoint(ctx: SubsonicRequestContext): boolean {
     logger.info(
       'API',
       `${endpoint} processed`,
-      { userId, updatedCount: rowsToUpdate.length, loved: lovedVal, currentRev },
+      {
+        userId,
+        updatedCount: rowsToUpdate.length,
+        loved: lovedVal,
+        rulesApplied: Array.from(new Set(rowsToUpdate.flatMap((r) => r.rulesApplied))),
+        currentRev,
+      },
       undefined,
       'opensubsonic'
     );
@@ -333,31 +344,28 @@ export function handleAnnotationEndpoint(ctx: SubsonicRequestContext): boolean {
     }
     const rating = Math.max(0, Math.min(5, Math.round(Number(rawRating))));
     const row = db
-      .prepare(
-        'SELECT id, track_uid, artist, title, album, mbid_recording, duration, local_star_rating, is_loved FROM tracks WHERE id = ?'
-      )
-      .get(tid) as TrackRow | undefined;
+      .prepare(`${getTracksWithUserStateSql(userId)} WHERE t.id = ?`)
+      .get(tid) as TrackWithUserState | undefined;
     if (!row) {
       sendSubsonicError(res, format, 70, 'Song not found.');
       return true;
     }
 
-    let coupledLoved: -1 | 0 | 1 | undefined;
-    if (settings.autoLoveOnStarMin != null && rating >= Number(settings.autoLoveOnStarMin)) {
-      coupledLoved = 1;
-    } else if (
-      settings.autoDislikeOnStarMax != null &&
-      rating > 0 &&
-      rating <= Number(settings.autoDislikeOnStarMax)
-    ) {
-      coupledLoved = -1;
-    }
+    const feedbackRules = getUserFeedbackRules(userId);
+    const resolved = resolveFeedbackAndRating({
+      userId,
+      currentRating: Number(row.user_rating ?? row.local_star_rating ?? 0),
+      currentLoved: Number(row.user_loved ?? row.is_loved ?? 0),
+      explicitRating: rating,
+      rules: feedbackRules,
+    });
+    const coupledLoved = resolved.lovedChanged ? resolved.loved : undefined;
 
     let currentRev = 0;
     const tx = db.transaction(() => {
       if (coupledLoved !== undefined) {
         db.prepare('UPDATE tracks SET local_star_rating = ?, is_loved = ? WHERE id = ?').run(
-          rating,
+          resolved.rating,
           coupledLoved,
           tid
         );
@@ -368,16 +376,16 @@ export function handleAnnotationEndpoint(ctx: SubsonicRequestContext): boolean {
              ON CONFLICT(user_id, track_uid) DO UPDATE SET
                rating = excluded.rating,
                loved = excluded.loved`
-          ).run(userId, row.track_uid, rating, coupledLoved);
+          ).run(userId, row.track_uid, resolved.rating, coupledLoved);
         }
       } else {
-        db.prepare('UPDATE tracks SET local_star_rating = ? WHERE id = ?').run(rating, tid);
+        db.prepare('UPDATE tracks SET local_star_rating = ? WHERE id = ?').run(resolved.rating, tid);
         if (userId !== null && row.track_uid) {
           db.prepare(
             `INSERT INTO user_track_state (user_id, track_uid, rating)
              VALUES (?, ?, ?)
              ON CONFLICT(user_id, track_uid) DO UPDATE SET rating = excluded.rating`
-          ).run(userId, row.track_uid, rating);
+          ).run(userId, row.track_uid, resolved.rating);
         }
       }
       currentRev = bumpLibraryRevision();
@@ -397,7 +405,14 @@ export function handleAnnotationEndpoint(ctx: SubsonicRequestContext): boolean {
     logger.info(
       'API',
       'setRating processed',
-      { userId, trackId: tid, rating, coupledLoved, currentRev },
+      {
+        userId,
+        trackId: tid,
+        rating: resolved.rating,
+        coupledLoved,
+        rulesApplied: resolved.rulesApplied,
+        currentRev,
+      },
       undefined,
       'opensubsonic'
     );

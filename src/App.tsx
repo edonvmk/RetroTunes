@@ -49,17 +49,13 @@ import {
   subscribeEvent,
 } from './bridge';
 import { UacExternalModalTrigger } from './components/UacWorkspaceView';
-import { LcdPlaybackHeader, RepeatMode } from './components/LcdPlaybackHeader';
+import { LcdPlaybackHeader } from './components/LcdPlaybackHeader';
 import { Sidebar, type NavSelection } from './components/shell/Sidebar';
 import { MainStage } from './components/shell/MainStage';
 import { ContextMenus } from './components/shell/ContextMenus';
 import { ModalHost } from './components/shell/ModalHost';
 import { ExplainTrackPopover } from './components/ExplainTrackPopover';
-import {
-  createOsMediaSessionController,
-  OsMediaSessionController,
-  OsMediaSessionHandlers,
-} from './utils/osMediaSession';
+import { usePlaybackQueue } from './hooks/usePlaybackQueue';
 import {
   DEFAULT_EGENIUS_COLUMNS,
   DEFAULT_LIBRARY_COLUMNS,
@@ -131,41 +127,20 @@ export const App: React.FC = () => {
 
   // Audio / Video Playback Engine
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const preloadAudioRef = useRef<HTMLAudioElement | null>(null);
-  const preloadedTrackKeyRef = useRef<string | null>(null);
-  const preloadedSrcUrlRef = useRef<string | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const [currentTrack, setCurrentTrack] = useState<TrackRow | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
   const [volume, setVolume] = useState(0.85);
   const [isMuted, setIsMuted] = useState(false);
   const isPlayingRef = useRef<boolean>(isPlaying);
   isPlayingRef.current = isPlaying;
-  const shuffleEnabledRef = useRef<boolean>(shuffleEnabled);
-  shuffleEnabledRef.current = shuffleEnabled;
-  const repeatModeRef = useRef<RepeatMode>(repeatMode);
-  repeatModeRef.current = repeatMode;
   const volumeRef = useRef<number>(volume);
   volumeRef.current = volume;
   const isMutedRef = useRef<boolean>(isMuted);
   isMutedRef.current = isMuted;
   const mediaPortRef = useRef<number>(mediaPort);
   mediaPortRef.current = mediaPort;
-  const shuffleDeckRef = useRef<{ scopeKey: string; order: number[]; cursor: number }>({
-    scopeKey: '',
-    order: [],
-    cursor: -1,
-  });
-  const osMediaSessionRef = useRef<OsMediaSessionController | null>(null);
-  const mediaSessionHandlersRef = useRef<OsMediaSessionHandlers>({
-    onPlay: () => {},
-    onPause: () => {},
-    onPreviousTrack: () => {},
-    onNextTrack: () => {},
-  });
   const toggleShuffleRef = useRef<() => void>(() => {});
   const cycleRepeatRef = useRef<() => void>(() => {});
   const [lcdMode, setLcdMode] = useState<'info' | 'spectrum' | 'db_sync' | 'epod_sync'>('info');
@@ -956,6 +931,15 @@ export const App: React.FC = () => {
         void refreshUacState();
       }
     );
+    const unsubLyricsUpdated = subscribeEvent<{ trackId?: number; lyrics?: string | null }>(
+      'tracks:lyricsUpdated',
+      (payload) => {
+        if (!payload || typeof payload.trackId !== 'number') return;
+        if (currentTrackRef.current?.id === payload.trackId) {
+          setActiveLyrics(payload.lyrics ?? null);
+        }
+      }
+    );
 
     const handleAuthRequired = () => {
       void openServerAuthModal();
@@ -971,6 +955,7 @@ export const App: React.FC = () => {
       unsubLibraryUpdated();
       unsubUacPerms();
       unsubUacApprovals();
+      unsubLyricsUpdated();
       unsubIdx();
       unsubBatch();
       unsubCache();
@@ -1407,6 +1392,18 @@ export const App: React.FC = () => {
     return sorted;
   }, [baseTrackList, nav.kind, viewMode, selectedGenre, selectedArtist, selectedAlbum, sortCol, sortAsc, playlistPositionMap]);
 
+  const handleSortHeader = useCallback(
+    (col: keyof TrackRow) => {
+      if (col === sortCol) {
+        setSortAsc((prev) => !prev);
+      } else {
+        setSortCol(col);
+        setSortAsc(true);
+      }
+    },
+    [sortCol]
+  );
+
   const filteredTrackIndexMap = useMemo(() => {
     const map = new Map<number, number>();
     filteredTracks.forEach((t, i) => map.set(t.id, i));
@@ -1519,7 +1516,7 @@ export const App: React.FC = () => {
     [settings?.lcdArtistClickBehavior, viewMode, tracks, currentTrack, jumpToLibraryTrack]
   );
 
-  // Dual-buffer next-track preloader helpers
+  // Dual-buffer next-track preloader & decoupled playback queue
   const buildTrackStreamUrl = (track: TrackRow, base: string) => {
     const activePort = mediaPortRef.current;
     if (window.rtunesElectron && activePort && track.local_cache_path) {
@@ -1530,151 +1527,84 @@ export const App: React.FC = () => {
     );
   };
 
-  const resetPreloader = useCallback(() => {
-    preloadedTrackKeyRef.current = null;
-    preloadedSrcUrlRef.current = null;
-    if (preloadAudioRef.current) {
-      preloadAudioRef.current.removeAttribute('src');
-      preloadAudioRef.current.load();
-    }
-  }, []);
-
-  useEffect(() => {
-    resetPreloader();
-  }, [filteredTracks, mediaPort, shuffleEnabled, repeatMode, resetPreloader]);
-
-  const computeTrackListScopeKey = (list: TrackRow[]): string => {
-    if (list.length === 0) return 'empty';
-    const mid = list[Math.floor(list.length / 2)]?.id ?? 0;
-    return `${list.length}:${list[0].id}:${mid}:${list[list.length - 1].id}`;
-  };
-
-  const buildShuffledOrder = (
-    list: TrackRow[],
-    anchorTrackId?: number | null,
-    avoidFirstTrackId?: number | null
-  ): number[] => {
-    const ids = list.map((t) => t.id);
-    for (let i = ids.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      const tmp = ids[i];
-      ids[i] = ids[j];
-      ids[j] = tmp;
-    }
-    if (anchorTrackId != null) {
-      const anchorIdx = ids.indexOf(anchorTrackId);
-      if (anchorIdx > 0) {
-        ids.splice(anchorIdx, 1);
-        ids.unshift(anchorTrackId);
-      }
-    } else if (avoidFirstTrackId != null && ids.length > 1 && ids[0] === avoidFirstTrackId) {
-      const swapIdx = 1 + Math.floor(Math.random() * (ids.length - 1));
-      const tmp = ids[0];
-      ids[0] = ids[swapIdx];
-      ids[swapIdx] = tmp;
-    }
-    return ids;
-  };
-
-  const ensureShuffleDeck = (list: TrackRow[], currentId?: number | null) => {
-    const scopeKey = computeTrackListScopeKey(list);
-    const deck = shuffleDeckRef.current;
-    if (deck.scopeKey !== scopeKey || deck.order.length !== list.length) {
-      const order = buildShuffledOrder(list, currentId);
-      const foundIdx = currentId != null ? order.indexOf(currentId) : -1;
-      shuffleDeckRef.current = { scopeKey, order, cursor: foundIdx >= 0 ? foundIdx : -1 };
-      return shuffleDeckRef.current;
-    }
-    if (currentId != null && deck.order[deck.cursor] !== currentId) {
-      const foundIdx = deck.order.indexOf(currentId);
-      deck.cursor = foundIdx >= 0 ? foundIdx : -1;
-    }
-    return deck;
-  };
-
-  const peekNextTrackForPreload = (activeTrack: TrackRow, list: TrackRow[]): TrackRow | null => {
-    if (list.length === 0) return null;
-    const mode = repeatModeRef.current;
-    if (mode === 'one') return null;
-
-    const indexMap = filteredTrackIndexMapRef.current;
-    if (shuffleEnabledRef.current) {
-      const deck = ensureShuffleDeck(list, activeTrack.id);
-      const nextCursor = deck.cursor + 1;
-      if (nextCursor < deck.order.length) {
-        const nextIdx = indexMap.get(deck.order[nextCursor]);
-        return nextIdx !== undefined ? list[nextIdx] : null;
-      }
-      return null;
-    }
-
-    const idx = indexMap.get(activeTrack.id) ?? -1;
-    if (idx >= 0 && idx + 1 < list.length) {
-      return list[idx + 1];
-    }
-    if (mode === 'all' && list.length > 1) {
-      return list[0];
-    }
-    return null;
-  };
-
-  const handleToggleShuffle = useCallback(() => {
-    const next = !shuffleEnabledRef.current;
-    shuffleEnabledRef.current = next;
-    setShuffleEnabled(next);
-    shuffleDeckRef.current = { scopeKey: '', order: [], cursor: -1 };
-    resetPreloader();
-    void invokeRpc<AppSettings>('settings:save', {
-      shuffleEnabled: next,
-    })
-      .then((updated) => {
-        if (updated) setSettings(updated);
-      })
-      .catch(() => {});
-  }, [resetPreloader]);
-
-  const handleCycleRepeat = useCallback(() => {
-    const prev = repeatModeRef.current;
-    const next: RepeatMode = prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off';
-    repeatModeRef.current = next;
-    setRepeatMode(next);
-    resetPreloader();
-    void invokeRpc<AppSettings>('settings:save', {
-      repeatMode: next,
-    })
-      .then((updated) => {
-        if (updated) setSettings(updated);
-      })
-      .catch(() => {});
-  }, [resetPreloader]);
+  const {
+    shuffleEnabled,
+    setShuffleEnabled,
+    shuffleEnabledRef,
+    repeatMode,
+    setRepeatMode,
+    repeatModeRef,
+    playbackQueueRef,
+    playbackQueueIndexRef,
+    snapshotPlaybackQueue,
+    shuffleDeckRef,
+    preloadAudioRef,
+    preloadedTrackKeyRef,
+    preloadedSrcUrlRef,
+    osMediaSessionRef,
+    mediaSessionHandlersRef,
+    resetPreloader,
+    buildShuffledOrder,
+    ensureShuffleDeck,
+    peekNextTrackForPreload,
+    handleToggleShuffle,
+    handleCycleRepeat,
+    syncMediaSessionPosition,
+  } = usePlaybackQueue({
+    mediaPort,
+    currentTrack,
+    currentTrackRef,
+    isPlaying,
+    audioRef,
+    getArtworkUrl,
+    setSettings,
+  });
 
   toggleShuffleRef.current = handleToggleShuffle;
   cycleRepeatRef.current = handleCycleRepeat;
 
-  const syncMediaSessionPosition = useCallback((force = false) => {
-    const audio = audioRef.current;
-    const active = currentTrackRef.current;
-    if (!audio || !active || !osMediaSessionRef.current) return;
-    const rawDur = audio.duration;
-    const duration =
-      Number.isFinite(rawDur) && rawDur > 0 ? rawDur : Number(active.duration) || 0;
-    if (duration <= 0) return;
-    osMediaSessionRef.current.updatePositionState(
-      {
-        duration,
-        position: audio.currentTime || 0,
-        playbackRate: audio.playbackRate || 1,
-      },
-      force
-    );
-  }, []);
+  // Trigger lyric lookup/auto-fetch if Lyrics modal is opened on a track with no loaded lyrics
+  useEffect(() => {
+    if (!showLyricsModal || !currentTrack || activeLyrics !== null) return;
+    const trackId = currentTrack.id;
+    let cancelled = false;
+    void invokeRpc<string | null>('tracks:getLyrics', trackId)
+      .then((lrc) => {
+        if (!cancelled && currentTrackRef.current?.id === trackId && lrc !== null) {
+          setActiveLyrics(lrc);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showLyricsModal, currentTrack?.id, activeLyrics]);
 
   // Playback handlers
-  const playTrack = async (track: TrackRow) => {
+  const playTrack = async (
+    track: TrackRow,
+    options?: { fromQueue?: boolean; queueIndex?: number }
+  ) => {
     setCurrentTrack(track);
     currentTrackRef.current = track;
-    if (shuffleEnabledRef.current && filteredTracksRef.current.length > 0) {
-      ensureShuffleDeck(filteredTracksRef.current, track.id);
+    setActiveLyrics(null);
+
+    if (options?.fromQueue) {
+      if (
+        options.queueIndex != null &&
+        options.queueIndex >= 0 &&
+        options.queueIndex < playbackQueueRef.current.length
+      ) {
+        playbackQueueIndexRef.current = options.queueIndex;
+      }
+      if (shuffleEnabledRef.current && playbackQueueRef.current.length > 0) {
+        ensureShuffleDeck(playbackQueueRef.current, playbackQueueIndexRef.current);
+      }
+    } else {
+      const queueIdx = snapshotPlaybackQueue(filteredTracksRef.current, track);
+      if (shuffleEnabledRef.current && playbackQueueRef.current.length > 0) {
+        ensureShuffleDeck(playbackQueueRef.current, queueIdx);
+      }
     }
     if (distinctAlbums.length > 0) {
       const targetArtist = (track.artist || '').toLowerCase();
@@ -1727,6 +1657,10 @@ export const App: React.FC = () => {
         if (hydrated) {
           setTracks((prev) => prev.map((t) => (t.id === hydrated.id ? hydrated : t)));
           setCurrentTrack((prev) => (prev?.id === hydrated.id ? hydrated : prev));
+          const qIdx = playbackQueueIndexRef.current;
+          if (qIdx >= 0 && playbackQueueRef.current[qIdx]?.id === hydrated.id) {
+            playbackQueueRef.current[qIdx] = hydrated;
+          }
         }
       }
       const lrc = await invokeRpc<string | null>('tracks:getLyrics', track.id);
@@ -1740,13 +1674,17 @@ export const App: React.FC = () => {
 
   const resumePlayback = async () => {
     const active = currentTrackRef.current;
-    const list = filteredTracksRef.current;
     if (!active) {
+      const list = filteredTracksRef.current;
       if (list.length === 0) return;
       if (shuffleEnabledRef.current) {
-        const deck = ensureShuffleDeck(list, null);
-        const firstIdx = filteredTrackIndexMapRef.current.get(deck.order[0]) ?? 0;
-        await playTrack(list[firstIdx]);
+        snapshotPlaybackQueue(list, list[0]);
+        const deck = ensureShuffleDeck(playbackQueueRef.current, null);
+        const firstIdx = deck.order[0] ?? 0;
+        await playTrack(playbackQueueRef.current[firstIdx] ?? list[0], {
+          fromQueue: true,
+          queueIndex: firstIdx,
+        });
       } else {
         await playTrack(list[0]);
       }
@@ -1774,12 +1712,15 @@ export const App: React.FC = () => {
   };
 
   const advanceQueue = (reason: 'manual' | 'ended') => {
-    const list = filteredTracksRef.current;
-    const indexMap = filteredTrackIndexMapRef.current;
+    let list = playbackQueueRef.current;
     const active = currentTrackRef.current;
     const mode = repeatModeRef.current;
     const shuffled = shuffleEnabledRef.current;
 
+    if (list.length === 0 && !active && filteredTracksRef.current.length > 0) {
+      snapshotPlaybackQueue(filteredTracksRef.current, filteredTracksRef.current[0]);
+      list = playbackQueueRef.current;
+    }
     if (list.length === 0) {
       pausePlayback();
       return;
@@ -1787,10 +1728,10 @@ export const App: React.FC = () => {
     if (!active) {
       if (shuffled) {
         const deck = ensureShuffleDeck(list, null);
-        const firstIdx = indexMap.get(deck.order[0]) ?? 0;
-        void playTrack(list[firstIdx]);
+        const firstIdx = deck.order[0] ?? 0;
+        void playTrack(list[firstIdx], { fromQueue: true, queueIndex: firstIdx });
       } else {
-        void playTrack(list[0]);
+        void playTrack(list[0], { fromQueue: true, queueIndex: 0 });
       }
       return;
     }
@@ -1811,22 +1752,28 @@ export const App: React.FC = () => {
       return;
     }
 
+    const rawIdx = playbackQueueIndexRef.current;
+    const currentIdx =
+      rawIdx >= 0 && rawIdx < list.length && list[rawIdx]?.id === active.id
+        ? rawIdx
+        : list.findIndex((t) => t.id === active.id);
+
     if (shuffled) {
-      const deck = ensureShuffleDeck(list, active.id);
+      const deck = ensureShuffleDeck(list, currentIdx >= 0 ? currentIdx : null);
       const nextCursor = deck.cursor + 1;
       if (nextCursor < deck.order.length) {
         deck.cursor = nextCursor;
-        const nextIdx = indexMap.get(deck.order[nextCursor]);
-        if (nextIdx !== undefined) {
-          void playTrack(list[nextIdx]);
+        const nextIdx = deck.order[nextCursor];
+        if (nextIdx !== undefined && list[nextIdx]) {
+          void playTrack(list[nextIdx], { fromQueue: true, queueIndex: nextIdx });
           return;
         }
       }
       if (mode === 'all' || (reason === 'manual' && mode === 'one')) {
         const nextOrder = buildShuffledOrder(list, null, active.id);
         shuffleDeckRef.current = { scopeKey: deck.scopeKey, order: nextOrder, cursor: 0 };
-        const nextIdx = indexMap.get(nextOrder[0]) ?? 0;
-        void playTrack(list[nextIdx]);
+        const nextIdx = nextOrder[0] ?? 0;
+        void playTrack(list[nextIdx], { fromQueue: true, queueIndex: nextIdx });
       } else {
         if (audioRef.current) {
           audioRef.current.pause();
@@ -1838,17 +1785,16 @@ export const App: React.FC = () => {
       return;
     }
 
-    const idx = indexMap.get(active.id);
-    if (idx === undefined) {
-      void playTrack(list[0]);
+    if (currentIdx < 0) {
+      void playTrack(list[0], { fromQueue: true, queueIndex: 0 });
       return;
     }
-    if (idx + 1 < list.length) {
-      void playTrack(list[idx + 1]);
+    if (currentIdx + 1 < list.length) {
+      void playTrack(list[currentIdx + 1], { fromQueue: true, queueIndex: currentIdx + 1 });
       return;
     }
     if (mode === 'all' || (reason === 'manual' && mode === 'one')) {
-      void playTrack(list[0]);
+      void playTrack(list[0], { fromQueue: true, queueIndex: 0 });
     } else {
       if (audioRef.current) {
         audioRef.current.pause();
@@ -1868,8 +1814,7 @@ export const App: React.FC = () => {
   };
 
   const playPrev = () => {
-    const list = filteredTracksRef.current;
-    const indexMap = filteredTrackIndexMapRef.current;
+    const list = playbackQueueRef.current;
     const active = currentTrackRef.current;
     if (!active || list.length === 0) return;
 
@@ -1879,22 +1824,28 @@ export const App: React.FC = () => {
       return;
     }
 
+    const rawIdx = playbackQueueIndexRef.current;
+    const currentIdx =
+      rawIdx >= 0 && rawIdx < list.length && list[rawIdx]?.id === active.id
+        ? rawIdx
+        : list.findIndex((t) => t.id === active.id);
+
     const mode = repeatModeRef.current;
     if (shuffleEnabledRef.current) {
-      const deck = ensureShuffleDeck(list, active.id);
+      const deck = ensureShuffleDeck(list, currentIdx >= 0 ? currentIdx : null);
       if (deck.cursor > 0) {
         deck.cursor -= 1;
-        const prevIdx = indexMap.get(deck.order[deck.cursor]);
-        if (prevIdx !== undefined) {
-          void playTrack(list[prevIdx]);
+        const prevIdx = deck.order[deck.cursor];
+        if (prevIdx !== undefined && list[prevIdx]) {
+          void playTrack(list[prevIdx], { fromQueue: true, queueIndex: prevIdx });
           return;
         }
       }
       if (mode === 'all' && deck.order.length > 0) {
         deck.cursor = deck.order.length - 1;
-        const prevIdx = indexMap.get(deck.order[deck.cursor]);
-        if (prevIdx !== undefined) {
-          void playTrack(list[prevIdx]);
+        const prevIdx = deck.order[deck.cursor];
+        if (prevIdx !== undefined && list[prevIdx]) {
+          void playTrack(list[prevIdx], { fromQueue: true, queueIndex: prevIdx });
           return;
         }
       }
@@ -1905,11 +1856,12 @@ export const App: React.FC = () => {
       return;
     }
 
-    const idx = indexMap.get(active.id) ?? 0;
+    const idx = currentIdx >= 0 ? currentIdx : 0;
     if (idx > 0) {
-      void playTrack(list[idx - 1]);
+      void playTrack(list[idx - 1], { fromQueue: true, queueIndex: idx - 1 });
     } else if (mode === 'all') {
-      void playTrack(list[list.length - 1]);
+      const lastIdx = list.length - 1;
+      void playTrack(list[lastIdx], { fromQueue: true, queueIndex: lastIdx });
     } else {
       if (audioRef.current) {
         audioRef.current.currentTime = 0;
@@ -1950,51 +1902,6 @@ export const App: React.FC = () => {
       seekToTime(cur + offsetSec);
     },
   };
-
-  useEffect(() => {
-    const controller = createOsMediaSessionController(mediaSessionHandlersRef);
-    osMediaSessionRef.current = controller;
-    const detach = controller.attach();
-    return () => {
-      detach();
-      osMediaSessionRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!osMediaSessionRef.current) return;
-    if (!currentTrack) {
-      osMediaSessionRef.current.setTrackMetadata(null);
-      return;
-    }
-    const artworkUrl = getArtworkUrl(currentTrack.cover_art_path);
-    osMediaSessionRef.current.setTrackMetadata({
-      id: currentTrack.id,
-      title: currentTrack.title,
-      artist: currentTrack.artist,
-      album: currentTrack.album,
-      artworkUrl,
-      duration: currentTrack.duration,
-    });
-    syncMediaSessionPosition(true);
-  }, [
-    currentTrack?.id,
-    currentTrack?.title,
-    currentTrack?.artist,
-    currentTrack?.album,
-    currentTrack?.cover_art_path,
-    currentTrack?.duration,
-    getArtworkUrl,
-    syncMediaSessionPosition,
-  ]);
-
-  useEffect(() => {
-    if (!osMediaSessionRef.current) return;
-    osMediaSessionRef.current.setPlaybackState(
-      !currentTrack ? 'none' : isPlaying ? 'playing' : 'paused'
-    );
-    syncMediaSessionPosition(true);
-  }, [currentTrack?.id, isPlaying, syncMediaSessionPosition]);
 
   const handleHeaderPlayPrev = useCallback(() => {
     mediaSessionHandlersRef.current.onPreviousTrack();
@@ -2206,7 +2113,7 @@ export const App: React.FC = () => {
           }
 
           // Preload next queued track into standby buffer at 75% progress or 15s remaining
-          const list = filteredTracksRef.current;
+          const list = playbackQueueRef.current;
           if (
             activeTrack &&
             list.length > 1 &&
@@ -2214,7 +2121,11 @@ export const App: React.FC = () => {
             (ct >= dur * 0.75 || dur - ct <= 15) &&
             preloadAudioRef.current
           ) {
-            const nextTrack = peekNextTrackForPreload(activeTrack, list);
+            const nextTrack = peekNextTrackForPreload(
+              activeTrack,
+              list,
+              playbackQueueIndexRef.current
+            );
             if (nextTrack && nextTrack.id !== activeTrack.id) {
               const nextKey = String(nextTrack.track_uid || nextTrack.id);
               const base = getMediaBaseUrl(mediaPortRef.current);
@@ -2381,6 +2292,7 @@ export const App: React.FC = () => {
           setSortCol={setSortCol}
           sortAsc={sortAsc}
           setSortAsc={setSortAsc}
+          handleSortHeader={handleSortHeader}
           activeColumnProfileKind={activeColumnProfileKind}
           visibleTrackColumns={visibleTrackColumns}
           tableColumns={tableColumns}

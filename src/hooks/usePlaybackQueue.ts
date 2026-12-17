@@ -15,8 +15,6 @@ export interface ShuffleDeckState {
 }
 
 export interface UsePlaybackQueueOptions {
-  filteredTracks: TrackRow[];
-  filteredTrackIndexMapRef: React.MutableRefObject<Map<number, number>>;
   mediaPort: number;
   currentTrack: TrackRow | null;
   currentTrackRef: React.MutableRefObject<TrackRow | null>;
@@ -26,9 +24,14 @@ export interface UsePlaybackQueueOptions {
   setSettings: (s: AppSettings) => void;
 }
 
+/**
+ * Manages the decoupled active playback queue, duplicate-safe queue index tracking,
+ * shuffle deck, repeat mode, gapless preloader, and OS Media Session integration.
+ *
+ * @calledBy src/App.tsx
+ * @calls createOsMediaSessionController, invokeRpc
+ */
 export function usePlaybackQueue({
-  filteredTracks,
-  filteredTrackIndexMapRef,
   mediaPort,
   currentTrack,
   currentTrackRef,
@@ -44,6 +47,8 @@ export function usePlaybackQueue({
   const repeatModeRef = useRef<RepeatMode>(repeatMode);
   repeatModeRef.current = repeatMode;
 
+  const playbackQueueRef = useRef<TrackRow[]>([]);
+  const playbackQueueIndexRef = useRef<number>(-1);
   const shuffleDeckRef = useRef<ShuffleDeckState>({ scopeKey: '', order: [], cursor: -1 });
   const preloadAudioRef = useRef<HTMLAudioElement | null>(null);
   const preloadedTrackKeyRef = useRef<string | null>(null);
@@ -71,7 +76,7 @@ export function usePlaybackQueue({
 
   useEffect(() => {
     resetPreloader();
-  }, [filteredTracks, mediaPort, shuffleEnabled, repeatMode, resetPreloader]);
+  }, [mediaPort, shuffleEnabled, repeatMode, resetPreloader]);
 
   const computeTrackListScopeKey = (list: TrackRow[]): string => {
     if (list.length === 0) return 'empty';
@@ -79,76 +84,115 @@ export function usePlaybackQueue({
     return `${list.length}:${list[0].id}:${mid}:${list[list.length - 1].id}`;
   };
 
+  /**
+   * Snapshots the given track list into the active playback queue and returns
+   * the duplicate-safe index of `targetTrack` within that snapshot.
+   */
+  const snapshotPlaybackQueue = useCallback((list: TrackRow[], targetTrack: TrackRow): number => {
+    const snapshot = list.length > 0 ? [...list] : [targetTrack];
+    let idx = snapshot.indexOf(targetTrack);
+    if (idx < 0) {
+      idx = snapshot.findIndex((t) => t.id === targetTrack.id);
+    }
+    if (idx < 0) {
+      snapshot.unshift(targetTrack);
+      idx = 0;
+    }
+    playbackQueueRef.current = snapshot;
+    playbackQueueIndexRef.current = idx;
+    return idx;
+  }, []);
+
+  /**
+   * Builds a Fisher-Yates shuffled array of queue indices (`0 .. list.length - 1`)
+   * so playlists containing duplicate track IDs remain uniquely addressable.
+   */
   const buildShuffledOrder = (
     list: TrackRow[],
-    anchorTrackId?: number | null,
+    anchorIndex?: number | null,
     avoidFirstTrackId?: number | null
   ): number[] => {
-    const ids = list.map((t) => t.id);
-    for (let i = ids.length - 1; i > 0; i--) {
+    const indices = list.map((_, i) => i);
+    for (let i = indices.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
-      const tmp = ids[i];
-      ids[i] = ids[j];
-      ids[j] = tmp;
+      const tmp = indices[i];
+      indices[i] = indices[j];
+      indices[j] = tmp;
     }
-    if (anchorTrackId != null) {
-      const anchorIdx = ids.indexOf(anchorTrackId);
-      if (anchorIdx > 0) {
-        ids.splice(anchorIdx, 1);
-        ids.unshift(anchorTrackId);
+    if (anchorIndex != null && anchorIndex >= 0 && anchorIndex < indices.length) {
+      const anchorPos = indices.indexOf(anchorIndex);
+      if (anchorPos > 0) {
+        indices.splice(anchorPos, 1);
+        indices.unshift(anchorIndex);
       }
-    } else if (avoidFirstTrackId != null && ids.length > 1 && ids[0] === avoidFirstTrackId) {
-      const swapIdx = 1 + Math.floor(Math.random() * (ids.length - 1));
-      const tmp = ids[0];
-      ids[0] = ids[swapIdx];
-      ids[swapIdx] = tmp;
+    } else if (
+      avoidFirstTrackId != null &&
+      indices.length > 1 &&
+      list[indices[0]]?.id === avoidFirstTrackId
+    ) {
+      const diffPos = indices.findIndex((idx) => list[idx]?.id !== avoidFirstTrackId);
+      if (diffPos > 0) {
+        const tmp = indices[0];
+        indices[0] = indices[diffPos];
+        indices[diffPos] = tmp;
+      }
     }
-    return ids;
+    return indices;
   };
 
-  const ensureShuffleDeck = useCallback((list: TrackRow[], currentId?: number | null) => {
+  const ensureShuffleDeck = useCallback((list: TrackRow[], currentIndex?: number | null) => {
     const scopeKey = computeTrackListScopeKey(list);
     const deck = shuffleDeckRef.current;
+    const validIndex =
+      currentIndex != null && currentIndex >= 0 && currentIndex < list.length
+        ? currentIndex
+        : null;
     if (deck.scopeKey !== scopeKey || deck.order.length !== list.length) {
-      const order = buildShuffledOrder(list, currentId);
-      const foundIdx = currentId != null ? order.indexOf(currentId) : -1;
-      shuffleDeckRef.current = { scopeKey, order, cursor: foundIdx >= 0 ? foundIdx : -1 };
+      const order = buildShuffledOrder(list, validIndex);
+      const foundCursor = validIndex != null ? order.indexOf(validIndex) : -1;
+      shuffleDeckRef.current = { scopeKey, order, cursor: foundCursor >= 0 ? foundCursor : -1 };
       return shuffleDeckRef.current;
     }
-    if (currentId != null && deck.order[deck.cursor] !== currentId) {
-      const foundIdx = deck.order.indexOf(currentId);
-      deck.cursor = foundIdx >= 0 ? foundIdx : -1;
+    if (validIndex != null && deck.order[deck.cursor] !== validIndex) {
+      const foundCursor = deck.order.indexOf(validIndex);
+      deck.cursor = foundCursor >= 0 ? foundCursor : -1;
     }
     return deck;
   }, []);
 
   const peekNextTrackForPreload = useCallback(
-    (activeTrack: TrackRow, list: TrackRow[]): TrackRow | null => {
+    (activeTrack: TrackRow, list: TrackRow[], activeIndex?: number | null): TrackRow | null => {
       if (list.length === 0) return null;
       const mode = repeatModeRef.current;
       if (mode === 'one') return null;
 
-      const indexMap = filteredTrackIndexMapRef.current;
+      const resolvedIdx =
+        activeIndex != null &&
+        activeIndex >= 0 &&
+        activeIndex < list.length &&
+        list[activeIndex]?.id === activeTrack.id
+          ? activeIndex
+          : list.findIndex((t) => t.id === activeTrack.id);
+
       if (shuffleEnabledRef.current) {
-        const deck = ensureShuffleDeck(list, activeTrack.id);
+        const deck = ensureShuffleDeck(list, resolvedIdx >= 0 ? resolvedIdx : null);
         const nextCursor = deck.cursor + 1;
         if (nextCursor < deck.order.length) {
-          const nextIdx = indexMap.get(deck.order[nextCursor]);
-          return nextIdx !== undefined ? list[nextIdx] : null;
+          const nextIdx = deck.order[nextCursor];
+          return nextIdx !== undefined ? (list[nextIdx] ?? null) : null;
         }
         return null;
       }
 
-      const idx = indexMap.get(activeTrack.id) ?? -1;
-      if (idx >= 0 && idx + 1 < list.length) {
-        return list[idx + 1];
+      if (resolvedIdx >= 0 && resolvedIdx + 1 < list.length) {
+        return list[resolvedIdx + 1];
       }
       if (mode === 'all' && list.length > 1) {
         return list[0];
       }
       return null;
     },
-    [ensureShuffleDeck, filteredTrackIndexMapRef]
+    [ensureShuffleDeck]
   );
 
   const handleToggleShuffle = useCallback(() => {
@@ -181,19 +225,26 @@ export function usePlaybackQueue({
       .catch(() => {});
   }, [resetPreloader, setSettings]);
 
-  const syncMediaSessionPosition = useCallback(() => {
-    const audio = audioRef.current;
-    const active = currentTrackRef.current;
-    if (!audio || !active || !osMediaSessionRef.current) return;
-    const rawDuration =
-      Number.isFinite(audio.duration) && audio.duration > 0
-        ? audio.duration
-        : active.duration || 0;
-    osMediaSessionRef.current.updatePositionState({
-      duration: rawDuration,
-      position: audio.currentTime || 0,
-    });
-  }, [audioRef, currentTrackRef]);
+  const syncMediaSessionPosition = useCallback(
+    (force = false) => {
+      const audio = audioRef.current;
+      const active = currentTrackRef.current;
+      if (!audio || !active || !osMediaSessionRef.current) return;
+      const rawDur = audio.duration;
+      const duration =
+        Number.isFinite(rawDur) && rawDur > 0 ? rawDur : Number(active.duration) || 0;
+      if (duration <= 0) return;
+      osMediaSessionRef.current.updatePositionState(
+        {
+          duration,
+          position: audio.currentTime || 0,
+          playbackRate: audio.playbackRate || 1,
+        },
+        force
+      );
+    },
+    [audioRef, currentTrackRef]
+  );
 
   useEffect(() => {
     const controller = createOsMediaSessionController(mediaSessionHandlersRef);
@@ -218,9 +269,19 @@ export function usePlaybackQueue({
       artist: currentTrack.artist || 'Unknown Artist',
       album: currentTrack.album || 'Unknown Album',
       artworkUrl: artUrl,
+      duration: currentTrack.duration,
     });
-    syncMediaSessionPosition();
-  }, [currentTrack, getArtworkUrl, syncMediaSessionPosition]);
+    syncMediaSessionPosition(true);
+  }, [
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.album,
+    currentTrack?.cover_art_path,
+    currentTrack?.duration,
+    getArtworkUrl,
+    syncMediaSessionPosition,
+  ]);
 
   useEffect(() => {
     if (!osMediaSessionRef.current) return;
@@ -236,6 +297,9 @@ export function usePlaybackQueue({
     repeatMode,
     setRepeatMode,
     repeatModeRef,
+    playbackQueueRef,
+    playbackQueueIndexRef,
+    snapshotPlaybackQueue,
     shuffleDeckRef,
     preloadAudioRef,
     preloadedTrackKeyRef,

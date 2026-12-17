@@ -40,6 +40,12 @@ import {
   updateRole,
   updateUser,
 } from '../auth/rbac';
+import {
+  FeedbackRules,
+  getUserFeedbackRules,
+  normalizeFeedbackRules,
+  saveUserFeedbackRules,
+} from '../db/feedbackRules';
 import { getScrobbleQueueStats, flushPendingScrobbles } from '../scrobbler';
 import {
   approvePendingUpload,
@@ -177,8 +183,42 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
       permissions: effective.permissions,
       personalListenbrainzUsername: personalLb.username,
       hasPersonalListenbrainzToken: Boolean(personalLb.token),
+      feedbackRules: getUserFeedbackRules(caller.userId),
     };
   });
+
+  registerChannel('uac:getMyFeedbackRules', () => {
+    const caller = getCallerContext();
+    return getUserFeedbackRules(caller.userId);
+  });
+
+  registerChannel(
+    'uac:updateMyFeedbackRules',
+    (patch: Partial<FeedbackRules>) => {
+      const caller = getCallerContext();
+      if (caller.isGuest || caller.authSource === 'guest') {
+        throw new ForbiddenError('Guest sessions cannot modify account feedback rules.');
+      }
+      if (caller.userId !== null && caller.userId > 0) {
+        const feedbackRules = saveUserFeedbackRules(caller.userId, patch || {});
+        return { ok: true, feedbackRules };
+      }
+      if (caller.authSource === 'local-owner') {
+        const next = normalizeFeedbackRules({
+          ...getUserFeedbackRules(null),
+          ...(patch || {}),
+        });
+        saveSettings({
+          autoStarOnLove: next.autoStarOnLove,
+          autoStarOnDislike: next.autoStarOnDislike,
+          autoLoveOnStarMin: next.autoLoveOnStarMin,
+          autoDislikeOnStarMax: next.autoDislikeOnStarMax,
+        });
+        return { ok: true, feedbackRules: next };
+      }
+      throw new UnauthorizedError('Authentication required to save per-user feedback rules.');
+    }
+  );
 
   registerChannel(
     'uac:updateMyProfile',
@@ -188,6 +228,7 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
       phone?: string;
       listenbrainzToken?: string;
       listenbrainzUsername?: string;
+      feedbackRules?: Partial<FeedbackRules>;
     }) => {
       const caller = getCallerContext();
       if (caller.userId === null) {
@@ -199,11 +240,22 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
             ...(patch.listenbrainzUsername !== undefined
               ? { personalListenbrainzUsername: patch.listenbrainzUsername.trim() }
               : {}),
+            ...(patch.feedbackRules
+              ? {
+                  autoStarOnLove: patch.feedbackRules.autoStarOnLove ?? null,
+                  autoStarOnDislike: patch.feedbackRules.autoStarOnDislike ?? null,
+                  autoLoveOnStarMin: patch.feedbackRules.autoLoveOnStarMin ?? null,
+                  autoDislikeOnStarMax: patch.feedbackRules.autoDislikeOnStarMax ?? null,
+                }
+              : {}),
           });
         }
         return { ok: true, user: null };
       }
       const user = await updateUser(caller.userId, patch);
+      if (patch.feedbackRules) {
+        saveUserFeedbackRules(caller.userId, patch.feedbackRules);
+      }
       return { ok: true, user };
     }
   );

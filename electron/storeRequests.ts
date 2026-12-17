@@ -459,6 +459,52 @@ async function dispatchStoreRequestExternal(
   throw new Error('Unsupported media type.');
 }
 
+function resolveTargetService(mediaType: StoreCatalogItem['mediaType']): string {
+  if (mediaType === 'album') return 'lidarr';
+  if (mediaType === 'movie') return 'radarr';
+  if (mediaType === 'series') return 'sonarr';
+  if (mediaType === 'book') return 'chaptarr';
+  return 'audiobookshelf';
+}
+
+function insertPendingStoreRequestRow(
+  item: StoreCatalogItem,
+  targetService: string,
+  status: 'pending' | 'over_quota_pending' | 'deferred_quota',
+  requester: { userId: number | null; username: string }
+): number {
+  const serialized = JSON.stringify(item);
+  const info = getStoreDb()
+    .prepare(
+      `INSERT INTO store_requests (
+         media_type, title, subtitle, foreign_id, service, status,
+         payload_json, approval_status, requested_by_user_id, requested_by_username, staged_payload_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+    )
+    .run(
+      item.mediaType,
+      item.title,
+      item.subtitle,
+      item.foreignId || '',
+      targetService,
+      status,
+      serialized,
+      requester.userId,
+      requester.username,
+      serialized
+    );
+  emitPendingApprovalsUpdate();
+  return Number(info.lastInsertRowid);
+}
+
+/**
+ * Evaluates RBAC, Servarr role approval policy (`auto_all`, `approve_to_quota`, `auto_existing`,
+ * `queue_all`, `disabled`), and quota/over-quota behavior before dispatching or queuing a Store request.
+ * @param item Store catalog item to request.
+ * @returns Result with `ok`, optional `queuedForApproval`, `requestId`, and user-facing `message`.
+ * @calledBy `rpc/store.ts` (`store:request`)
+ * @calls `getCallerContext`, `getStoreConfiguratorState`, `resolveCallerStoreRoleKey`, `checkUserStoreQuota`, `dispatchStoreRequestExternal`, `insertPendingStoreRequestRow`
+ */
 export async function requestStoreItem(item: StoreCatalogItem): Promise<{
   ok: boolean;
   queuedForApproval?: boolean;
@@ -476,53 +522,84 @@ export async function requestStoreItem(item: StoreCatalogItem): Promise<{
     item.mediaType === 'album' ? 'lidarr' : item.mediaType === 'movie' ? 'radarr' : item.mediaType === 'series' ? 'sonarr' : null;
   const serviceBindings = serviceKey ? getStoreConfiguratorState()[serviceKey].roleBindings : undefined;
   const callerRoleKey = resolveCallerStoreRoleKey(caller, serviceBindings);
-  if (serviceKey && serviceBindings && caller.userId !== null) {
+  const targetService = resolveTargetService(item.mediaType);
+
+  let shouldQueueForApproval = storeLevel === 1;
+  let pendingStatus: 'pending' | 'over_quota_pending' | 'deferred_quota' = 'pending';
+  let customQueueMessage: string | null = null;
+
+  if (serviceKey && serviceBindings && caller.userId !== null && !caller.isSuperAdmin) {
     const binding = serviceBindings[callerRoleKey] || serviceBindings.band;
+    if (binding.approvalPolicy === 'disabled') {
+      logger.warn(
+        'INTEGRATIONS',
+        `Blocked Store request for "${item.title}": ${serviceKey} disabled for role "${callerRoleKey}"`,
+        { requester: caller.username, service: serviceKey, roleKey: callerRoleKey },
+        Date.now() - start,
+        'store_arr'
+      );
+      throw new ForbiddenError(`Store requests for ${serviceKey} are disabled for your role.`);
+    }
+
     const quota = checkUserStoreQuota(caller.userId, binding);
     if (!quota.allowed) {
-      throw new ForbiddenError(
-        quota.limit === 0
-          ? `Store requests for ${serviceKey} are disabled for your role.`
-          : `Request quota reached (${quota.used}/${quota.limit} per ${quota.period}).`
-      );
+      const overQuotaBehavior = binding.overQuotaBehavior || 'hard_limit';
+      if (overQuotaBehavior === 'hard_limit') {
+        const reason =
+          quota.limit === 0
+            ? `Store requests for ${serviceKey} are disabled for your role.`
+            : `Request quota reached (${quota.used}/${quota.limit} per ${quota.period}). Hard limit enforced.`;
+        logger.info(
+          'INTEGRATIONS',
+          `Auto-cancelled over-quota Store request for "${item.title}"`,
+          { requester: caller.username, service: serviceKey, overQuotaBehavior, used: quota.used, limit: quota.limit, period: quota.period },
+          Date.now() - start,
+          'store_arr'
+        );
+        throw new ForbiddenError(reason);
+      }
+
+      shouldQueueForApproval = true;
+      if (overQuotaBehavior === 'auto_queue_next_cycle') {
+        pendingStatus = 'deferred_quota';
+        customQueueMessage = `"${item.title}" exceeded your quota (${quota.used}/${quota.limit} per ${quota.period}) and was queued for the next quota cycle`;
+      } else {
+        pendingStatus = 'over_quota_pending';
+        customQueueMessage = `"${item.title}" exceeded your quota (${quota.used}/${quota.limit} per ${quota.period}) and was routed to the Approvals Queue for moderator review`;
+      }
+    } else if (storeLevel >= 2) {
+      if (binding.approvalPolicy === 'queue_all') {
+        shouldQueueForApproval = true;
+      } else if (binding.approvalPolicy === 'auto_existing') {
+        if (item.alreadyInLibrary) {
+          shouldQueueForApproval = false;
+        } else {
+          shouldQueueForApproval = true;
+          customQueueMessage = `"${item.title}" is not yet in the library and was submitted for approval`;
+        }
+      } else {
+        // 'auto_all' or 'approve_to_quota' (within quota)
+        shouldQueueForApproval = false;
+      }
     }
   }
 
   try {
-    if (storeLevel === 1) {
-      const targetService =
-        item.mediaType === 'album'
-          ? 'lidarr'
-          : item.mediaType === 'movie'
-          ? 'radarr'
-          : item.mediaType === 'series'
-          ? 'sonarr'
-          : item.mediaType === 'book'
-          ? 'chaptarr'
-          : 'audiobookshelf';
-      const serialized = JSON.stringify(item);
-      const info = getStoreDb()
-        .prepare(
-          `INSERT INTO store_requests (
-             media_type, title, subtitle, foreign_id, service, status,
-             payload_json, approval_status, requested_by_user_id, requested_by_username, staged_payload_json
-           ) VALUES (?, ?, ?, ?, ?, 'pending', ?, 'pending', ?, ?, ?)`
-        )
-        .run(
-          item.mediaType,
-          item.title,
-          item.subtitle,
-          item.foreignId || '',
-          targetService,
-          serialized,
-          caller.userId,
-          caller.username,
-          serialized
-        );
-      const requestId = Number(info.lastInsertRowid);
-      const msg = `"${item.title}" submitted for Manager/Label approval (Request #${requestId}).`;
-      emitPendingApprovalsUpdate();
-      logger.info('INTEGRATIONS', msg, { requester: caller.username }, Date.now() - start, 'store_arr');
+    if (shouldQueueForApproval) {
+      const requestId = insertPendingStoreRequestRow(item, targetService, pendingStatus, {
+        userId: caller.userId,
+        username: caller.username,
+      });
+      const msg = customQueueMessage
+        ? `${customQueueMessage} (Request #${requestId}).`
+        : `"${item.title}" submitted for Manager/Label approval (Request #${requestId}).`;
+      logger.info(
+        'INTEGRATIONS',
+        msg,
+        { requester: caller.username, status: pendingStatus, service: targetService, roleKey: callerRoleKey },
+        Date.now() - start,
+        'store_arr'
+      );
       return { ok: true, queuedForApproval: true, requestId, message: msg };
     }
 
@@ -544,7 +621,7 @@ export async function requestStoreItem(item: StoreCatalogItem): Promise<{
         caller.userId,
         caller.username
       );
-    logger.info('INTEGRATIONS', dispatched.message, { title: item.title }, Date.now() - start, 'store_arr');
+    logger.info('INTEGRATIONS', dispatched.message, { title: item.title, roleKey: callerRoleKey }, Date.now() - start, 'store_arr');
     return { ok: true, queuedForApproval: false, message: dispatched.message };
   } catch (err) {
     if (err instanceof ForbiddenError) throw err;
@@ -552,6 +629,86 @@ export async function requestStoreItem(item: StoreCatalogItem): Promise<{
     logger.error('INTEGRATIONS', `Store request failed for "${item.title}": ${msg}`, err, undefined, 'store_arr');
     return { ok: false, message: msg };
   }
+}
+
+/**
+ * Promotes deferred over-quota requests (`status = 'deferred_quota'`) once the requester's
+ * quota window has capacity again.
+ * @returns Number of deferred requests promoted and dispatched.
+ * @calledBy `getArrLiveQueue`
+ * @calls `getStoreDb`, `getUserById`, `getStoreConfiguratorState`, `resolveCallerStoreRoleKey`, `checkUserStoreQuota`, `dispatchStoreRequestExternal`
+ */
+export async function processDeferredQuotaRequests(): Promise<number> {
+  const db = getStoreDb();
+  const rows = db
+    .prepare("SELECT * FROM store_requests WHERE status = 'deferred_quota' AND approval_status = 'pending' ORDER BY id ASC")
+    .all() as any[];
+  if (!rows.length) return 0;
+
+  let promoted = 0;
+  for (const row of rows) {
+    try {
+      const item = JSON.parse(row.staged_payload_json || row.payload_json || '{}') as StoreCatalogItem;
+      if (!item?.mediaType || !item?.title) continue;
+
+      const svcKey = item.mediaType === 'album' ? 'lidarr' : item.mediaType === 'movie' ? 'radarr' : item.mediaType === 'series' ? 'sonarr' : null;
+      const bindings = svcKey ? getStoreConfiguratorState()[svcKey].roleBindings : undefined;
+      const reqUser = row.requested_by_user_id ? getUserById(Number(row.requested_by_user_id)) : null;
+
+      let requesterRoleKey = 'band';
+      if (reqUser && bindings) {
+        requesterRoleKey = resolveCallerStoreRoleKey(
+          {
+            userId: reqUser.id,
+            username: reqUser.username,
+            displayName: reqUser.displayName,
+            roles: reqUser.roles.map((r) => r.name),
+            isSuperAdmin: reqUser.roles.some((r) => r.isSuperAdmin),
+            isGuest: false,
+            authSource: 'local',
+            permissions: reqUser.effectivePermissions,
+          },
+          bindings
+        );
+      }
+
+      if (svcKey && bindings && row.requested_by_user_id !== null) {
+        const binding = bindings[requesterRoleKey] || bindings.band;
+        if (binding.approvalPolicy === 'disabled') continue;
+        const quota = checkUserStoreQuota(Number(row.requested_by_user_id), binding);
+        if (!quota.allowed) continue;
+      }
+
+      const dispatched = await dispatchStoreRequestExternal(item, requesterRoleKey);
+      db.prepare(
+        `UPDATE store_requests SET
+           status = 'requested',
+           approval_status = 'approved',
+           service = ?,
+           payload_json = ?,
+           reviewed_at = datetime('now')
+         WHERE id = ?`
+      ).run(dispatched.service, dispatched.payloadJson, row.id);
+      promoted += 1;
+      logger.info(
+        'INTEGRATIONS',
+        `Auto-promoted deferred quota request #${row.id} ("${item.title}") for ${row.requested_by_username || 'user'}`,
+        { requestId: row.id, service: dispatched.service },
+        undefined,
+        'store_arr'
+      );
+    } catch (err) {
+      logger.warn(
+        'INTEGRATIONS',
+        `Deferred quota promotion skipped for request #${row.id}: ${err instanceof Error ? err.message : String(err)}`,
+        { requestId: row.id },
+        undefined,
+        'store_arr'
+      );
+    }
+  }
+  if (promoted > 0) emitPendingApprovalsUpdate();
+  return promoted;
 }
 
 export async function approvePendingStoreRequest(
@@ -629,6 +786,7 @@ export function rejectPendingStoreRequest(
 }
 
 export async function getArrLiveQueue(): Promise<ArrQueueItem[]> {
+  void processDeferredQuotaRequests().catch(() => {});
   const settings = getSettings();
   const combined: ArrQueueItem[] = [];
 

@@ -42,6 +42,8 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ prefs, callerMe, onProfi
     isDockerMode,
     isProfileLocked,
     updateField,
+    feedbackRules,
+    updateFeedbackRule,
     sanitizeFormForSave,
     persistSmartPlaylistFieldPrefs,
   } = prefs;
@@ -181,19 +183,19 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ prefs, callerMe, onProfi
               <div className="aqua-group-box">
                 <strong style={{ display: 'block', marginBottom: 4 }}>Feedback &amp; Rating Rules</strong>
                 <p style={{ margin: '0 0 10px', fontSize: 11, color: '#475569' }}>
-                  Optional coupling between 3-state feedback (♥ Loved / Neutral / ⊘ Disliked) and star ratings. All rules default to Off.
+                  Optional per-account coupling between 3-state feedback (♥ Loved / Neutral / ⊘ Disliked) and star ratings (synced with OpenSubsonic / Symfonium). All rules default to Off.
                 </p>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div>
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>
-                      When I Love a track, set unrated star rating to:
+                      When I Love a track, set star rating to:
                     </label>
                     <select
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.autoStarOnLove == null ? '' : String(form.autoStarOnLove)}
+                      value={feedbackRules.autoStarOnLove == null ? '' : String(feedbackRules.autoStarOnLove)}
                       onChange={(e) =>
-                        updateField('autoStarOnLove', e.target.value === '' ? null : Number(e.target.value))
+                        updateFeedbackRule('autoStarOnLove', e.target.value === '' ? null : Number(e.target.value))
                       }
                     >
                       <option value="">Off</option>
@@ -210,9 +212,9 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ prefs, callerMe, onProfi
                     <select
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.autoStarOnDislike == null ? '' : String(form.autoStarOnDislike)}
+                      value={feedbackRules.autoStarOnDislike == null ? '' : String(feedbackRules.autoStarOnDislike)}
                       onChange={(e) =>
-                        updateField('autoStarOnDislike', e.target.value === '' ? null : Number(e.target.value))
+                        updateFeedbackRule('autoStarOnDislike', e.target.value === '' ? null : Number(e.target.value))
                       }
                     >
                       <option value="">Off</option>
@@ -228,9 +230,9 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ prefs, callerMe, onProfi
                     <select
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.autoLoveOnStarMin == null ? '' : String(form.autoLoveOnStarMin)}
+                      value={feedbackRules.autoLoveOnStarMin == null ? '' : String(feedbackRules.autoLoveOnStarMin)}
                       onChange={(e) =>
-                        updateField('autoLoveOnStarMin', e.target.value === '' ? null : Number(e.target.value))
+                        updateFeedbackRule('autoLoveOnStarMin', e.target.value === '' ? null : Number(e.target.value))
                       }
                     >
                       <option value="">Off</option>
@@ -246,9 +248,9 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ prefs, callerMe, onProfi
                     <select
                       className="aqua-input"
                       style={{ width: '100%' }}
-                      value={form.autoDislikeOnStarMax == null ? '' : String(form.autoDislikeOnStarMax)}
+                      value={feedbackRules.autoDislikeOnStarMax == null ? '' : String(feedbackRules.autoDislikeOnStarMax)}
                       onChange={(e) =>
-                        updateField('autoDislikeOnStarMax', e.target.value === '' ? null : Number(e.target.value))
+                        updateFeedbackRule('autoDislikeOnStarMax', e.target.value === '' ? null : Number(e.target.value))
                       }
                     >
                       <option value="">Off</option>
@@ -258,6 +260,24 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ prefs, callerMe, onProfi
                     </select>
                   </div>
                 </div>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    marginTop: 10,
+                    fontSize: 11,
+                    color: '#334155',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(feedbackRules.overwriteExistingRating)}
+                    onChange={(e) => updateFeedbackRule('overwriteExistingRating', e.target.checked)}
+                  />
+                  Overwrite existing star rating when Loving or Disliking an already-rated track
+                </label>
               </div>
 
               {(() => {

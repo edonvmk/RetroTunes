@@ -11,6 +11,7 @@ export function initUsersSchema(usersDb: Database.Database): void {
       password_hash TEXT DEFAULT '',
       listenbrainz_token TEXT DEFAULT '',
       listenbrainz_username TEXT DEFAULT '',
+      feedback_rules_json TEXT DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT DEFAULT (datetime('now')),
       last_seen_at TEXT
@@ -109,6 +110,9 @@ export function initUsersSchema(usersDb: Database.Database): void {
   const uCols = usersDb.prepare("PRAGMA table_info('users')").all() as { name: string }[];
   if (!uCols.some((c) => c.name === 'last_used_egenius_profile_id')) {
     usersDb.exec('ALTER TABLE users ADD COLUMN last_used_egenius_profile_id INTEGER');
+  }
+  if (!uCols.some((c) => c.name === 'feedback_rules_json')) {
+    usersDb.exec("ALTER TABLE users ADD COLUMN feedback_rules_json TEXT DEFAULT ''");
   }
 
 }

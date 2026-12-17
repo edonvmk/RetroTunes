@@ -16,7 +16,16 @@ import { CallerContext } from './auth/callerContext';
 
 export type ServarrServiceId = 'lidarr' | 'radarr' | 'sonarr';
 export type StoreRoleKey = string;
-export type ApprovalPolicy = 'auto_all' | 'auto_existing' | 'queue_all' | 'disabled';
+export type ApprovalPolicy =
+  | 'auto_all'
+  | 'approve_to_quota'
+  | 'auto_existing'
+  | 'queue_all'
+  | 'disabled';
+export type OverQuotaBehavior =
+  | 'manual_approval'
+  | 'auto_queue_next_cycle'
+  | 'hard_limit';
 export type QuotaPeriod = 'day' | 'week' | 'month';
 export type RTunesQualityTier = 'lossless_max' | 'standard_balanced' | 'compact_mobile' | 'ignore' | 'NEEDS_MAPPING';
 export type SchemaDriftResolution = 'OMIT_FIELD' | 'DEFAULT_ID_1' | 'ALIAS_CUSTOM';
@@ -27,6 +36,7 @@ export interface RoleAcquisitionBinding {
   quotaUnlimited: boolean;
   quotaCount: number;
   quotaPeriod: QuotaPeriod;
+  overQuotaBehavior?: OverQuotaBehavior;
 }
 
 export interface ServarrServiceConfig {
@@ -98,6 +108,7 @@ export interface DryRunPayloadResult {
   body: Record<string, unknown>;
   appliedQualityProfileId: number;
   approvalDecision: ApprovalPolicy;
+  overQuotaBehavior: OverQuotaBehavior;
   quotaStatus: { allowed: boolean; used: number; limit: number | null; period: QuotaPeriod };
 }
 
@@ -105,10 +116,10 @@ const STORE_CONFIG_KEY = 'store_config_v1';
 
 function defaultRoleBindings(defaultQualityId = 1): Record<StoreRoleKey, RoleAcquisitionBinding> {
   return {
-    label: { qualityProfileId: defaultQualityId, approvalPolicy: 'auto_all', quotaUnlimited: true, quotaCount: 0, quotaPeriod: 'week' },
-    manager: { qualityProfileId: defaultQualityId, approvalPolicy: 'auto_all', quotaUnlimited: true, quotaCount: 0, quotaPeriod: 'week' },
-    band: { qualityProfileId: defaultQualityId, approvalPolicy: 'queue_all', quotaUnlimited: false, quotaCount: 5, quotaPeriod: 'week' },
-    roadie: { qualityProfileId: defaultQualityId, approvalPolicy: 'disabled', quotaUnlimited: false, quotaCount: 0, quotaPeriod: 'week' },
+    label: { qualityProfileId: defaultQualityId, approvalPolicy: 'auto_all', quotaUnlimited: true, quotaCount: 0, quotaPeriod: 'week', overQuotaBehavior: 'manual_approval' },
+    manager: { qualityProfileId: defaultQualityId, approvalPolicy: 'auto_all', quotaUnlimited: true, quotaCount: 0, quotaPeriod: 'week', overQuotaBehavior: 'manual_approval' },
+    band: { qualityProfileId: defaultQualityId, approvalPolicy: 'approve_to_quota', quotaUnlimited: false, quotaCount: 5, quotaPeriod: 'week', overQuotaBehavior: 'manual_approval' },
+    roadie: { qualityProfileId: defaultQualityId, approvalPolicy: 'disabled', quotaUnlimited: false, quotaCount: 0, quotaPeriod: 'week', overQuotaBehavior: 'hard_limit' },
   };
 }
 
@@ -479,6 +490,7 @@ export function checkUserStoreQuota(
       `SELECT COUNT(*) as c FROM store_requests
        WHERE requested_by_user_id = ?
          AND COALESCE(dismissed_by_requester, 0) = 0
+         AND COALESCE(status, '') != 'deferred_quota'
          AND datetime(created_at) >= datetime('now', ?)`
     )
     .get(userId, windowSql) as { c: number } | undefined;
@@ -573,6 +585,7 @@ export function buildOutboundPayload(
     body,
     appliedQualityProfileId: qualityProfileId,
     approvalDecision: binding.approvalPolicy,
+    overQuotaBehavior: binding.overQuotaBehavior || 'hard_limit',
     quotaStatus,
   };
 }

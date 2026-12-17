@@ -15,7 +15,30 @@ import {
 } from './state';
 import { parseTrackFromHierarchy, parseVideoFilename } from './pathParsing';
 import { hydrateVideoArtwork } from './videoPosters';
+import { importLyricsForTrack, scheduleBackgroundLyricImport } from './lyrics';
 
+function maybeTriggerLyricImportForTrack(trackId: number, lrcPath: string | null | undefined, reason: string): void {
+  if (lrcPath) return;
+  const settings = getSettings();
+  if (settings.lyricImportMode === 'off') return;
+  if (indexerState.backgroundHydrationRunning) {
+    if (settings.lyricImportMode === 'auto') {
+      scheduleBackgroundLyricImport(reason);
+    }
+    return;
+  }
+  void importLyricsForTrack(trackId, { reason });
+}
+
+/**
+ * Hydrates ID3/tag metadata, embedded artwork, and embedded/external lyrics for a single track.
+ *
+ * @param trackId - SQLite track ID to hydrate.
+ * @param extractCoverIfMissing - Whether to extract embedded album artwork if `cover_art_path` is empty.
+ * @returns Updated `TrackRow` or `null` if the track does not exist.
+ * @calledBy electron/rpc/library.ts (`tracks:hydrate`), hydrateAlbumMetadata, startBackgroundMetadataTrickle
+ * @calls getDb, getSettings, resolveReachableTrackPath, maybeTriggerLyricImportForTrack, logger.debug
+ */
 export async function hydrateTrackMetadata(
   trackId: number,
   extractCoverIfMissing = true
@@ -27,7 +50,10 @@ export async function hydrateTrackMetadata(
   if (!isServerProfile(activeSettings.appMode) && activeSettings.clientSource === 'remote') {
     return track;
   }
-  if (track.metadata_loaded === 1 && track.duration > 0) return track;
+  if (track.metadata_loaded === 1 && track.duration > 0) {
+    maybeTriggerLyricImportForTrack(track.id, track.lrc_path, 'hydrateTrackMetadata');
+    return track;
+  }
 
   const filePath = resolveReachableTrackPath(track);
   try {
@@ -124,10 +150,13 @@ export async function hydrateTrackMetadata(
       track.id
     );
 
-    return db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow;
+    const updated = db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow;
+    maybeTriggerLyricImportForTrack(updated.id, updated.lrc_path, 'hydrateTrackMetadata');
+    return updated;
   } catch (err) {
     // Mark metadata_loaded = -1 so a missing/offline network file isn't retried endlessly
     db.prepare('UPDATE tracks SET metadata_loaded = -1 WHERE id = ?').run(track.id);
+    maybeTriggerLyricImportForTrack(track.id, track.lrc_path, 'hydrateTrackMetadata');
     logger.debug('LIBRARY', `Skipped tag hydration for ${filePath}`, { error: String(err) }, undefined, 'hydration');
     return track;
   }
@@ -135,6 +164,13 @@ export async function hydrateTrackMetadata(
 
 /**
  * On-demand hydration for an entire album when the user views it in Cover Flow, Grid, or Column Browser.
+ * Also triggers non-blocking missing-lyric import for album tracks lacking `lrc_path` when `lyricImportMode !== 'off'`.
+ *
+ * @param artist - Album artist name.
+ * @param album - Album title.
+ * @returns Updated list of `TrackRow` records for the album.
+ * @calledBy electron/rpc/library.ts (`tracks:hydrateAlbum`)
+ * @calls getDb, getSettings, hydrateTrackMetadata, maybeTriggerLyricImportForTrack, yieldToEventLoop
  */
 export async function hydrateAlbumMetadata(artist: string, album: string): Promise<TrackRow[]> {
   const db = getDb();
@@ -156,9 +192,19 @@ export async function hydrateAlbumMetadata(artist: string, album: string): Promi
     }
   }
 
-  return db
+  const refreshed = db
     .prepare('SELECT * FROM tracks WHERE artist = ? AND album = ? ORDER BY disc_num ASC, track_num ASC')
     .all(artist, album) as TrackRow[];
+
+  if (activeSettings.lyricImportMode !== 'off') {
+    for (const t of refreshed) {
+      if (!t.lrc_path) {
+        maybeTriggerLyricImportForTrack(t.id, t.lrc_path, 'hydrateAlbumMetadata');
+      }
+    }
+  }
+
+  return refreshed;
 }
 
 /**

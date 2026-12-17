@@ -96,6 +96,7 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'handbrakeBinaryPath',
   'hardwareAccelMode',
   'metadataHydrationMode',
+  'lyricImportMode',
   'transcoderUpdateSchedule',
   'lastTranscoderUpdateCheckAt',
   'authGateEnabled',
@@ -258,6 +259,20 @@ export function usePrefsForm({
   const [smartFieldsDirty, setSmartFieldsDirty] = useState(false);
   const [smartFieldsSaving, setSmartFieldsSaving] = useState(false);
   const [smartFieldFilter, setSmartFieldFilter] = useState('');
+  const [feedbackRules, setFeedbackRules] = useState<{
+    autoStarOnLove: number | null;
+    autoStarOnDislike: number | null;
+    autoLoveOnStarMin: number | null;
+    autoDislikeOnStarMax: number | null;
+    overwriteExistingRating: boolean;
+  }>({
+    autoStarOnLove: settings.autoStarOnLove ?? null,
+    autoStarOnDislike: settings.autoStarOnDislike ?? null,
+    autoLoveOnStarMin: settings.autoLoveOnStarMin ?? null,
+    autoDislikeOnStarMax: settings.autoDislikeOnStarMax ?? null,
+    overwriteExistingRating: false,
+  });
+  const [feedbackRulesDirty, setFeedbackRulesDirty] = useState(false);
 
   useEffect(() => {
     if (initialRuntimeInfo) {
@@ -394,6 +409,25 @@ export function usePrefsForm({
         setHasSavedPersonalLbToken(
           Boolean(me.hasPersonalListenbrainzToken || me.user?.hasListenbrainzToken)
         );
+      })
+      .catch(() => {});
+    invokeForAccountScope<{
+      autoStarOnLove: number | null;
+      autoStarOnDislike: number | null;
+      autoLoveOnStarMin: number | null;
+      autoDislikeOnStarMax: number | null;
+      overwriteExistingRating: boolean;
+    }>('uac:getMyFeedbackRules')
+      .then((rules) => {
+        if (rules && typeof rules === 'object') {
+          setFeedbackRules({
+            autoStarOnLove: rules.autoStarOnLove ?? null,
+            autoStarOnDislike: rules.autoStarOnDislike ?? null,
+            autoLoveOnStarMin: rules.autoLoveOnStarMin ?? null,
+            autoDislikeOnStarMax: rules.autoDislikeOnStarMax ?? null,
+            overwriteExistingRating: Boolean(rules.overwriteExistingRating),
+          });
+        }
       })
       .catch(() => {});
     invokeRpc<RuntimeModeInfo>('system:runtimeInfo')
@@ -780,6 +814,26 @@ export function usePrefsForm({
         await persistSmartPlaylistFieldPrefs(smartVisibleFields);
       }
 
+      if (feedbackRulesDirty && !callerMe?.isGuest) {
+        try {
+          const res = await invokeForAccountScope<{
+            ok: boolean;
+            feedbackRules?: typeof feedbackRules;
+          }>('uac:updateMyFeedbackRules', feedbackRules);
+          if (res?.feedbackRules) {
+            setFeedbackRules(res.feedbackRules);
+          }
+          setFeedbackRulesDirty(false);
+        } catch (fbErr) {
+          setStatusBanner(
+            `Local preferences saved, but per-user feedback rules save failed: ${
+              fbErr instanceof Error ? fbErr.message : String(fbErr)
+            }`
+          );
+          return;
+        }
+      }
+
       if (
         remoteServerForm &&
         ((isRemoteDesktopApiMode && remoteApiDirty) || (isRemoteDesktopServerMode && remoteHostDirty))
@@ -965,6 +1019,24 @@ export function usePrefsForm({
     loadMyApiKeys,
     loadRemoteServerSettings,
     updateField,
+    feedbackRules,
+    updateFeedbackRule: <
+      K extends
+        | 'autoStarOnLove'
+        | 'autoStarOnDislike'
+        | 'autoLoveOnStarMin'
+        | 'autoDislikeOnStarMax'
+        | 'overwriteExistingRating',
+    >(
+      key: K,
+      value: K extends 'overwriteExistingRating' ? boolean : number | null
+    ) => {
+      setFeedbackRules((prev) => ({ ...prev, [key]: value }));
+      setFeedbackRulesDirty(true);
+      if (key !== 'overwriteExistingRating') {
+        updateField(key as keyof AppSettings, value as never);
+      }
+    },
     apiForm,
     updateApiField,
     serverHostForm,

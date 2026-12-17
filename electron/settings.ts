@@ -31,6 +31,7 @@ export type AppProfile = 'client' | 'headless-client' | 'desktop-server' | 'head
 export type ClientSource = 'local' | 'remote';
 export type AuthMode = 'standalone' | 'local-accounts' | 'proxy-headers' | 'local-pin';
 export type TranscoderUpdateSchedule = 'off' | 'daily' | 'weekly';
+export type LyricImportMode = 'auto' | 'on_demand' | 'off';
 
 export interface ServerSidebarVisibility {
   music: boolean;
@@ -245,6 +246,7 @@ export interface AppSettings {
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
+  lyricImportMode: LyricImportMode;
   tableColumnsJson: string;
   playlistColumnsJson?: string;
   egeniusPlaylistColumnsJson?: string;
@@ -442,6 +444,7 @@ export function getDefaultSettings(): AppSettings {
     lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',
     metadataHydrationMode: 'hybrid',
+    lyricImportMode: 'auto',
     tableColumnsJson: '',
     playlistColumnsJson: '',
     egeniusPlaylistColumnsJson: '',
@@ -758,6 +761,14 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   if (sanitized.repeatMode !== undefined) {
     const rm = sanitized.repeatMode;
     sanitized.repeatMode = rm === 'all' || rm === 'one' ? rm : 'off';
+  }
+  if (sanitized.metadataHydrationMode !== undefined) {
+    sanitized.metadataHydrationMode =
+      sanitized.metadataHydrationMode === 'on_demand' ? 'on_demand' : 'hybrid';
+  }
+  if (sanitized.lyricImportMode !== undefined) {
+    const lm = sanitized.lyricImportMode;
+    sanitized.lyricImportMode = lm === 'on_demand' || lm === 'off' ? lm : 'auto';
   }
   if (sanitized.smartPlaylistVisibleFields !== undefined) {
     if (Array.isArray(sanitized.smartPlaylistVisibleFields)) {

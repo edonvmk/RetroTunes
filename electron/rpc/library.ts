@@ -11,6 +11,7 @@ import {
   TrackRow,
 } from '../db';
 import { getSettings } from '../settings';
+import { resolveFeedbackAndRating } from '../db/feedbackRules';
 import { ForbiddenError, getCallerContext } from '../auth/callerContext';
 import { resolvePersonalListenBrainzCredentials } from '../auth/rbac';
 import {
@@ -27,6 +28,7 @@ import {
   hydrateTrackMetadata,
   hydrateAlbumMetadata,
   hydrateVideoArtwork,
+  importLyricsForTrack,
   syncListenBrainzPopularity,
   cleanAndHydrateAllLibraryTitles,
   pruneOutOfScopeLibraryItems,
@@ -90,35 +92,15 @@ export function registerLibraryRpcHandlers(registerChannel: RpcRegisterFn): void
             : 0
           : undefined;
 
-      const settings = getSettings();
-      let newRating = explicitRating ?? current.local_star_rating ?? 0;
-      let newLoved: number = explicitLoved ?? current.is_loved ?? 0;
-
-      // Optional feedback <-> star coupling (only active when explicitly enabled in settings)
-      if (
-        explicitLoved === 1 &&
-        explicitRating === undefined &&
-        (current.local_star_rating ?? 0) === 0 &&
-        settings.autoStarOnLove != null
-      ) {
-        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnLove) * 2) / 2));
-      } else if (
-        explicitLoved === -1 &&
-        explicitRating === undefined &&
-        settings.autoStarOnDislike != null
-      ) {
-        newRating = Math.max(0, Math.min(5, Math.round(Number(settings.autoStarOnDislike) * 2) / 2));
-      } else if (explicitLoved === undefined && explicitRating !== undefined) {
-        if (settings.autoLoveOnStarMin != null && newRating >= Number(settings.autoLoveOnStarMin)) {
-          newLoved = 1;
-        } else if (
-          settings.autoDislikeOnStarMax != null &&
-          newRating > 0 &&
-          newRating <= Number(settings.autoDislikeOnStarMax)
-        ) {
-          newLoved = -1;
-        }
-      }
+      const resolved = resolveFeedbackAndRating({
+        userId: caller.userId,
+        currentRating: current.local_star_rating ?? 0,
+        currentLoved: current.is_loved ?? 0,
+        explicitRating,
+        explicitLoved,
+      });
+      const newRating = resolved.rating;
+      const newLoved: number = resolved.loved;
 
       db.prepare('UPDATE tracks SET local_star_rating = ?, is_loved = ? WHERE id = ?').run(
         newRating,
@@ -176,7 +158,13 @@ export function registerLibraryRpcHandlers(registerChannel: RpcRegisterFn): void
   registerChannel('tracks:getLyrics', (trackId: number) => {
     const db = getDb();
     const track = db.prepare('SELECT * FROM tracks WHERE id = ?').get(trackId) as TrackRow | undefined;
-    if (!track || !track.lrc_path || !fs.existsSync(track.lrc_path)) return null;
+    if (!track) return null;
+    if (!track.lrc_path || !fs.existsSync(track.lrc_path)) {
+      if (getSettings().lyricImportMode === 'auto') {
+        void importLyricsForTrack(trackId, { reason: 'tracks:getLyrics' });
+      }
+      return null;
+    }
     return fs.readFileSync(track.lrc_path, 'utf8');
   });
 

@@ -569,6 +569,13 @@ export interface UserRecord {
   roles: RoleRecord[];
   overrides: Partial<RolePermissions> | null;
   effectivePermissions: RolePermissions;
+  feedbackRules?: {
+    autoStarOnLove: number | null;
+    autoStarOnDislike: number | null;
+    autoLoveOnStarMin: number | null;
+    autoDislikeOnStarMax: number | null;
+    overwriteExistingRating: boolean;
+  };
 }
 
 export interface ServerSidebarVisibility {
@@ -638,6 +645,7 @@ export interface AppSettings {
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
+  lyricImportMode?: 'auto' | 'on_demand' | 'off';
   tableColumnsJson: string;
   playlistColumnsJson?: string;
   egeniusPlaylistColumnsJson?: string;
@@ -791,6 +799,13 @@ export interface CallerMeResponse {
   permissions: RolePermissions;
   personalListenbrainzUsername?: string;
   hasPersonalListenbrainzToken?: boolean;
+  feedbackRules?: {
+    autoStarOnLove: number | null;
+    autoStarOnDislike: number | null;
+    autoLoveOnStarMin: number | null;
+    autoDislikeOnStarMax: number | null;
+    overwriteExistingRating: boolean;
+  };
 }
 
 export interface ScrobbleQueueStats {

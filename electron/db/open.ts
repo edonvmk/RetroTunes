@@ -175,6 +175,12 @@ export function initDatabase(customPath?: string): Database.Database {
   initStoreSchema(storeDb);
   initUsersSchema(usersDb);
 
+  // Idempotent migration guard for per-user Feedback & Rating Rules storage
+  const userCols = usersDb.prepare("PRAGMA table_info('users')").all() as { name: string }[];
+  if (!userCols.some((c) => c.name === 'feedback_rules_json')) {
+    usersDb.exec("ALTER TABLE users ADD COLUMN feedback_rules_json TEXT DEFAULT ''");
+  }
+
   coreDbInstance = coreDb;
   cacheDbInstance = cacheDb;
   videoDbInstance = videoDb;

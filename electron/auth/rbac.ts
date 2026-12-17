@@ -4,6 +4,13 @@ import { logger } from '../logger';
 import { getSettings } from '../settings';
 import { encryptSecret, decryptSecret, isEncryptedSecret } from './secretVault';
 import {
+  FeedbackRules,
+  getUserFeedbackRules,
+  normalizeFeedbackRules,
+  saveUserFeedbackRules,
+} from '../db/feedbackRules';
+export { getUserFeedbackRules, saveUserFeedbackRules, type FeedbackRules };
+import {
   BAND_PERMISSIONS,
   CallerContext,
   ForbiddenError,
@@ -33,6 +40,7 @@ export interface UserRecord {
   phone: string;
   listenbrainzUsername: string;
   hasListenbrainzToken: boolean;
+  feedbackRules?: FeedbackRules;
   status: 'active' | 'suspended';
   createdAt: string;
   lastSeenAt: string | null;
@@ -307,6 +315,9 @@ function mapUserRow(row: any): UserRecord {
     phone: String(row.phone || ''),
     listenbrainzUsername: String(row.listenbrainz_username || ''),
     hasListenbrainzToken: Boolean(row.listenbrainz_token),
+    ...(typeof row.feedback_rules_json === 'string' && row.feedback_rules_json.trim()
+      ? { feedbackRules: normalizeFeedbackRules(row.feedback_rules_json) }
+      : {}),
     status: row.status === 'suspended' ? 'suspended' : 'active',
     createdAt: String(row.created_at || ''),
     lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,

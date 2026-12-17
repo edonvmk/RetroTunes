@@ -64,7 +64,7 @@ export const LibraryCacheTab: React.FC<LibraryCacheTabProps> = ({ prefs, onResca
                       <span>Enable background filesystem watchers &amp; periodic scans</span>
                     </label>
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      Metadata Hydration Strategy:
+                      Media Metadata Hydration:
                     </label>
                     <select
                       className="aqua-input"
@@ -74,6 +74,19 @@ export const LibraryCacheTab: React.FC<LibraryCacheTabProps> = ({ prefs, onResca
                     >
                       <option value="hybrid">Hybrid (Recommended): Phased Scan + Gentle Background Tagging</option>
                       <option value="on_demand">On-Demand Only: Load Tags/Covers When Viewing or Playing</option>
+                    </select>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+                      Lyric Import:
+                    </label>
+                    <select
+                      className="aqua-input"
+                      style={{ width: '100%', marginBottom: 10 }}
+                      value={(form as any).lyricImportMode || 'auto'}
+                      onChange={(e) => updateField('lyricImportMode' as any, e.target.value as any)}
+                    >
+                      <option value="auto">Automatic (Recommended): Background Sweep + Auto-Fetch on Play</option>
+                      <option value="on_demand">On-Demand Only: Import During Manual Hydration (No Background Sweep)</option>
+                      <option value="off">Off: Disable Local &amp; Provider Lyric Import</option>
                     </select>
                     <button
                       type="button"

@@ -256,6 +256,53 @@ export function normalizeProviderPayload(
       };
     }
 
+    if (providerId === 'lidarr') {
+      const artist =
+        typeof raw.artistName === 'string' && raw.artistName.trim()
+          ? raw.artistName.trim()
+          : undefined;
+      const title =
+        typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : undefined;
+      const releaseDate = typeof raw.releaseDate === 'string' ? raw.releaseDate : '';
+      const year = releaseDate ? parseInt(releaseDate.slice(0, 4), 10) || null : undefined;
+      const foreignArtistId =
+        typeof raw.foreignArtistId === 'string' && raw.foreignArtistId.trim()
+          ? raw.foreignArtistId.trim()
+          : undefined;
+      const foreignAlbumId =
+        typeof raw.foreignAlbumId === 'string' && raw.foreignAlbumId.trim()
+          ? raw.foreignAlbumId.trim()
+          : undefined;
+      const lidarrId =
+        typeof raw.id === 'number' && Number.isFinite(raw.id)
+          ? String(raw.id)
+          : typeof raw.id === 'string' && raw.id.trim()
+          ? raw.id.trim()
+          : undefined;
+
+      const externalIds: Record<string, string> = {};
+      if (foreignArtistId) externalIds.mbid_artist = foreignArtistId;
+      if (foreignAlbumId) externalIds.mbid_release_group = foreignAlbumId;
+      if (lidarrId) externalIds.lidarr_id = lidarrId;
+
+      if (!artist && !title && Object.keys(externalIds).length === 0) {
+        logger.warn(
+          'INTEGRATIONS',
+          'Lidarr payload missing artistName/title and MusicBrainz foreign IDs',
+          { providerId, mediaType, keys: Object.keys(raw).slice(0, 8) },
+          undefined,
+          'metadata_router'
+        );
+        return null;
+      }
+      return {
+        ...(artist ? { artist } : {}),
+        ...(title ? { title } : {}),
+        ...(year !== undefined ? { year } : {}),
+        ...(Object.keys(externalIds).length > 0 ? { externalIds } : {}),
+      };
+    }
+
     if (providerId === 'listenbrainz') {
       const rawListen = raw.total_listen_count !== undefined ? raw.total_listen_count : raw.listen_count;
       const rawUsers = raw.total_user_count !== undefined ? raw.total_user_count : raw.unique_listeners;

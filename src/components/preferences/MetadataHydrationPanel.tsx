@@ -210,6 +210,13 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
   };
 
   const handleCleanAllTitles = async () => {
+    if (
+      !window.confirm(
+        'Clean all library track and video titles from filenames/tags and queue a full metadata hydration sweep? Existing edited display titles may be normalized.'
+      )
+    ) {
+      return;
+    }
     setCleaningTitles(true);
     try {
       setStatusBanner('Cleaning library filenames & queuing tag hydration...');
@@ -409,7 +416,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
 
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
-              <span style={{ fontWeight: 600 }}>Lyrics (LRCLIB)</span>
+              <span style={{ fontWeight: 600 }}>Lyrics (Local .lrc &amp; LRCLIB)</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: '#334155' }}>
                 {(progress?.lyricsImported ?? 0).toLocaleString()} imported •{' '}
                 {(progress?.lyricsMissing ?? 0).toLocaleString()} missing ({lyricsPct}%)
@@ -522,7 +529,6 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
         </div>
 
         <AquaButton
-          variant="primary"
           disabled={cleaningTitles}
           onClick={() => void handleCleanAllTitles()}
         >
@@ -588,14 +594,14 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
               <input
                 type="number"
                 min={1}
-                max={10000}
+                max={6000}
                 className="aqua-input"
                 style={{ width: '100%' }}
                 value={cfg.lrclibRequestsPerMin ?? 45}
                 onChange={(e) =>
                   onChangeField(
                     'lrclibRequestsPerMin',
-                    Math.max(1, Math.min(10000, Number(e.target.value) || 45))
+                    Math.max(1, Math.min(6000, Number(e.target.value) || 45))
                   )
                 }
               />
@@ -684,6 +690,14 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
             </AquaButton>
           </div>
         </div>
+
+        {providersDirty && (
+          <AquaBanner tone="warn" style={{ marginBottom: 8 }}>
+            <span>
+              <strong>Unsaved provider order:</strong> click <strong>Save Provider Order</strong> above to persist changes (the bottom <em>Save Preferences</em> button does not save provider order).
+            </span>
+          </AquaBanner>
+        )}
 
         {providersError && (
           <AquaBanner tone="danger" style={{ marginBottom: 8 }}>

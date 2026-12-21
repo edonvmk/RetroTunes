@@ -721,6 +721,79 @@ export const App: React.FC = () => {
     return p;
   };
 
+  const handleRemoteSessionEnded = (reason: 'expired' | 'signed-out', serverUrl?: string) => {
+    const preservedUrl =
+      normalizeServerUrl(serverUrl) ||
+      normalizeServerUrl(settings?.dockerServerUrl) ||
+      getConfiguredRemoteServerUrl() ||
+      '';
+    setStoredAuthToken(null);
+    if (!window.rtunesElectron) {
+      if (preservedUrl) {
+        setConfiguredRemoteServerUrl(preservedUrl);
+        setOnboardingServerUrl(preservedUrl);
+      }
+      resetSharedEventSource();
+    } else {
+      setConfiguredRemoteServerUrl(null);
+      if (preservedUrl) {
+        setOnboardingServerUrl(preservedUrl);
+      }
+      resetSharedEventSource();
+    }
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    }
+    setCurrentTrack(null);
+    setIsPlaying(false);
+    setActiveLyrics(null);
+    setTracks([]);
+    setVideos([]);
+    setPlaylists([]);
+    setPlaylistTracks([]);
+    setBooks([]);
+    setAudiobooks([]);
+    setPhotos([]);
+    setDetailItem(null);
+    setShowPreferences(false);
+    if (!window.rtunesElectron) {
+      setWebAuthGate('signin');
+      return;
+    }
+    setSettings((prev) =>
+      prev
+        ? {
+            ...prev,
+            clientSource: 'local',
+            remoteServerToken: '',
+            ...(preservedUrl ? { dockerServerUrl: preservedUrl } : {}),
+          }
+        : prev
+    );
+    setNav({ kind: 'music' });
+    setCallerMe({
+      user: null,
+      username: 'local-owner',
+      displayName: 'Local Owner',
+      roles: ['Label'],
+      isGuest: false,
+      isSuperAdmin: true,
+      authSource: 'local-owner',
+      permissions: DEFAULT_LOCAL_OWNER_PERMISSIONS,
+    });
+    showToast(
+      reason === 'expired'
+        ? 'Remote session expired — switched to Standalone Local Library (server address saved).'
+        : 'Signed out — switched to Standalone Local Library (server address saved).'
+    );
+    void refreshAllData('');
+    void refreshUacState();
+  };
+  const handleRemoteSessionEndedRef = useRef(handleRemoteSessionEnded);
+  handleRemoteSessionEndedRef.current = handleRemoteSessionEnded;
+
   const openServerAuthModal = async (
     explicitUrl?: string,
     explicitInfo?: RemoteAuthInfo | null
@@ -960,21 +1033,21 @@ export const App: React.FC = () => {
       }
     );
 
-      const handleAuthRequired = () => {
-        if (!window.rtunesElectron) {
-          setTracks([]);
-          setVideos([]);
-          setPlaylists([]);
-          setPlaylistTracks([]);
-          setWebAuthGate('signin');
-          return;
-        }
-        void openServerAuthModal();
-      };
+    const unsubSessionExpired = subscribeEvent<{ serverUrl?: string }>(
+      'auth:sessionExpired',
+      (payload) => {
+        handleRemoteSessionEndedRef.current('expired', payload?.serverUrl);
+      }
+    );
+
+    const handleAuthRequired = () => {
+      handleRemoteSessionEndedRef.current('expired');
+    };
     window.addEventListener('rtunes:auth-required', handleAuthRequired);
 
     return () => {
       window.removeEventListener('rtunes:auth-required', handleAuthRequired);
+      unsubSessionExpired();
       unsubOpenAbout();
       unsubOpenPrefs();
       unsubMediaCmd();
@@ -3016,6 +3089,7 @@ export const App: React.FC = () => {
         onboardingServerUrl={onboardingServerUrl}
         setOnboardingServerUrl={setOnboardingServerUrl}
         openServerAuthModal={openServerAuthModal}
+        onRemoteSignedOut={() => handleRemoteSessionEnded('signed-out')}
         detailItem={detailItem}
         setDetailItem={setDetailItem}
         showIgnoredModal={showIgnoredModal}

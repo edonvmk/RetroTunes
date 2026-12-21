@@ -18,6 +18,7 @@ export type LibraryNamespace =
 
 let coreDbInstance: Database.Database | null = null;
 let rootCoreDbInstance: Database.Database | null = null;
+let rootCoreFilePath = '';
 let cacheDbInstance: Database.Database | null = null;
 let videoDbInstance: Database.Database | null = null;
 let storeDbInstance: Database.Database | null = null;
@@ -241,6 +242,7 @@ export function closeAllDatabases(): void {
   }
   coreDbInstance = null;
   rootCoreDbInstance = null;
+  rootCoreFilePath = '';
   cacheDbInstance = null;
   videoDbInstance = null;
   storeDbInstance = null;
@@ -273,8 +275,10 @@ export function getActiveLibraryNamespace(): LibraryNamespace {
 /**
  * Switches the active `core.sqlite` and `video.sqlite` connections to either the root Standalone
  * namespace or an isolated per-server/per-user mirror under `<dataDir>/remote_mirrors/<serverHash>_u<userId>/`,
- * leaving `affinity_cache.sqlite`, `store.sqlite`, and `users.sqlite` anchored at root `<dataDir>`.
- * @calledBy electron/main.ts, electron/rpc/settingsFields.ts, electron/cli/client.ts
+ * leaving `affinity_cache.sqlite`, `store.sqlite`, `users.sqlite`, and `rootCoreDbInstance` anchored at root `<dataDir>`.
+ * @param next Target library namespace (`standalone` or `remote` with serverUrl and userId).
+ * @returns Whether the active namespace changed along with the resolved namespace and active DB paths.
+ * @calledBy electron/main.ts, electron/rpc/settingsFields.ts, electron/rpc/uac.ts, electron/providers/remoteServer.ts, electron/cli/client.ts
  * @calls resolveWritableDataDir, resolveNamespacePaths, ensureNamespaceDir, closeDbSafe, openConfiguredDb, initCoreSchema, initVideoSchema, backfillTrackUids, registerDbShutdownHooks
  */
 export function switchActiveLibraryNamespace(next: LibraryNamespace): {
@@ -307,24 +311,32 @@ export function switchActiveLibraryNamespace(next: LibraryNamespace): {
   const start = Date.now();
   ensureNamespaceDir(target.namespaceDir);
 
+  if (prevNamespace.kind === 'standalone' && coreDbInstance && !rootCoreDbInstance) {
+    rootCoreDbInstance = coreDbInstance;
+    rootCoreFilePath = dbFilePath;
+  }
+
   closeDbSafe('core', coreDbInstance !== rootCoreDbInstance ? coreDbInstance : null);
   closeDbSafe('video', videoDbInstance);
-  if (normalizedNext.kind === 'standalone' && rootCoreDbInstance) {
-    coreDbInstance = rootCoreDbInstance;
-    videoDbInstance = null;
-  } else {
-    coreDbInstance = null;
-    videoDbInstance = null;
-  }
+  coreDbInstance = null;
+  videoDbInstance = null;
   dbFilePath = '';
   videoDbFilePath = '';
 
+  const reusingRootCore = normalizedNext.kind === 'standalone' && rootCoreDbInstance !== null;
   let openedCore: { db: Database.Database; actualPath: string } | null = null;
   let openedVideo: { db: Database.Database; actualPath: string } | null = null;
   try {
-    openedCore = openConfiguredDb(target.corePath, 'core.sqlite', target.fallbackSubdir);
+    openedCore = reusingRootCore
+      ? {
+          db: rootCoreDbInstance!,
+          actualPath: rootCoreFilePath || target.corePath,
+        }
+      : openConfiguredDb(target.corePath, 'core.sqlite', target.fallbackSubdir);
     openedVideo = openConfiguredDb(target.videoPath, 'video.sqlite', target.fallbackSubdir);
-    initCoreSchema(openedCore.db);
+    if (!reusingRootCore) {
+      initCoreSchema(openedCore.db);
+    }
     initVideoSchema(openedVideo.db);
 
     activeNamespace = normalizedNext;
@@ -332,8 +344,14 @@ export function switchActiveLibraryNamespace(next: LibraryNamespace): {
     videoDbInstance = openedVideo.db;
     dbFilePath = openedCore.actualPath;
     videoDbFilePath = openedVideo.actualPath;
+    if (normalizedNext.kind === 'standalone' && !rootCoreDbInstance) {
+      rootCoreDbInstance = openedCore.db;
+      rootCoreFilePath = openedCore.actualPath;
+    }
   } catch (err) {
-    closeDbSafe('core', openedCore?.db ?? null);
+    if (!reusingRootCore) {
+      closeDbSafe('core', openedCore?.db ?? null);
+    }
     closeDbSafe('video', openedVideo?.db ?? null);
     coreDbInstance = null;
     videoDbInstance = null;
@@ -419,19 +437,28 @@ export function initDatabase(customPath?: string): Database.Database {
   });
 
   if (!coreDbInstance) {
-    if (activeNamespace.kind === 'remote' && !ensuredRemoteDir) {
-      ensureNamespaceDir(nsTarget.namespaceDir);
-      ensuredRemoteDir = true;
+    if (activeNamespace.kind === 'standalone' && rootCoreDbInstance) {
+      coreDbInstance = rootCoreDbInstance;
+      dbFilePath = rootCoreFilePath || nsTarget.corePath;
+    } else {
+      if (activeNamespace.kind === 'remote' && !ensuredRemoteDir) {
+        ensureNamespaceDir(nsTarget.namespaceDir);
+        ensuredRemoteDir = true;
+      }
+      const coreOpened = openConfiguredDb(nsTarget.corePath, 'core.sqlite', nsTarget.fallbackSubdir);
+      try {
+        initCoreSchema(coreOpened.db);
+      } catch (err) {
+        closeDbSafe('core', coreOpened.db);
+        throw err;
+      }
+      coreDbInstance = coreOpened.db;
+      dbFilePath = coreOpened.actualPath;
+      if (activeNamespace.kind === 'standalone' && !rootCoreDbInstance) {
+        rootCoreDbInstance = coreOpened.db;
+        rootCoreFilePath = coreOpened.actualPath;
+      }
     }
-    const coreOpened = openConfiguredDb(nsTarget.corePath, 'core.sqlite', nsTarget.fallbackSubdir);
-    try {
-      initCoreSchema(coreOpened.db);
-    } catch (err) {
-      closeDbSafe('core', coreOpened.db);
-      throw err;
-    }
-    coreDbInstance = coreOpened.db;
-    dbFilePath = coreOpened.actualPath;
   }
 
   if (!cacheDbInstance) {
@@ -532,12 +559,19 @@ export function getRootCoreDb(): Database.Database {
   }
   if (activeNamespace.kind === 'standalone' && coreDbInstance) {
     rootCoreDbInstance = coreDbInstance;
+    rootCoreFilePath = dbFilePath;
     return rootCoreDbInstance;
   }
   const targetPath = rootCorePath || path.join(rootDataDir || resolveWritableDataDir().dataDir, 'core.sqlite');
   const opened = openConfiguredDb(targetPath, 'core.sqlite');
-  initCoreSchema(opened.db);
+  try {
+    initCoreSchema(opened.db);
+  } catch (err) {
+    closeDbSafe('root_core', opened.db);
+    throw err;
+  }
   rootCoreDbInstance = opened.db;
+  rootCoreFilePath = opened.actualPath;
   return rootCoreDbInstance;
 }
 

@@ -6,12 +6,37 @@ import { getEnabledProvidersForDomain } from '../metadataProviders';
 import {
   broadcastBatchCommitted,
   broadcastProgress,
+  emitHydrationProgress,
   getProviderDelayMs,
   indexerState,
   isProviderEnabled,
   resolveMetadataProviderMap,
   routeProviderPayload,
 } from './state';
+
+const BODY_SNIPPET_MAX_CHARS = 240;
+const MAX_POP_BACKOFF_MS = 30_000;
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const LIDARR_TIMEOUT_MS = 6_000;
+const LIDARR_THROTTLE_MS = 100;
+const POPULARITY_RECHECK_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+interface FetchJsonContext {
+  providerId: string;
+  stage: string;
+  artist?: string;
+  trackId?: number;
+  retries?: number;
+  timeoutMs?: number;
+  redactValues?: string[];
+  allowStatuses?: number[];
+}
+
+interface LidarrArtistEntry {
+  mbidArtist: string;
+  lidarrId: string | null;
+  name: string;
+}
 
 function normalizeSongTitle(title: string): string {
   return title
@@ -22,27 +47,213 @@ function normalizeSongTitle(title: string): string {
     .trim();
 }
 
+function normalizeEntityName(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/^the\s+/i, '')
+    .replace(/\(.*?\)/g, '')
+    .replace(/\[.*?\]/g, '')
+    .replace(/[^a-z0-9]+/g, '')
+    .trim();
+}
+
+function truncateAndRedact(text: string, secretValues: string[] = []): string {
+  let cleaned = text.replace(/\s+/g, ' ').trim();
+  for (const secret of secretValues) {
+    if (secret && secret.length >= 3) {
+      cleaned = cleaned.split(secret).join('[REDACTED]');
+    }
+  }
+  if (cleaned.length <= BODY_SNIPPET_MAX_CHARS) return cleaned;
+  return `${cleaned.slice(0, BODY_SNIPPET_MAX_CHARS)}…`;
+}
+
+function sanitizeUrlForLog(rawUrl: string, secretValues: string[] = []): string {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (/api[_-]?key|token|secret|auth/i.test(key)) {
+        parsed.searchParams.set(key, '[REDACTED]');
+      }
+    }
+    return truncateAndRedact(parsed.toString(), secretValues);
+  } catch {
+    return truncateAndRedact(rawUrl, secretValues);
+  }
+}
+
+function parseRetryAfterMs(retryAfterHeader: string | null, attempt: number): number {
+  if (retryAfterHeader) {
+    const trimmed = retryAfterHeader.trim();
+    const numericSec = Number(trimmed);
+    if (Number.isFinite(numericSec) && numericSec >= 0) {
+      return Math.min(MAX_POP_BACKOFF_MS, Math.max(1000, Math.round(numericSec * 1000)));
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      return Math.min(MAX_POP_BACKOFF_MS, Math.max(1000, parsedDate - Date.now()));
+    }
+  }
+  return Math.min(MAX_POP_BACKOFF_MS, 1000 * Math.pow(2, Math.min(attempt, 5)));
+}
+
+async function sleepCancelable(ms: number): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, ms);
+  while (Date.now() < deadline) {
+    if (indexerState.cancelRequested) return false;
+    const chunk = Math.min(250, deadline - Date.now());
+    await new Promise((r) => setTimeout(r, chunk));
+  }
+  return !indexerState.cancelRequested;
+}
+
+function formatErrorWithRedaction(err: unknown, timeoutMs: number, secretValues: string[] = []): string {
+  if (err && typeof err === 'object') {
+    const name = 'name' in err ? String((err as { name?: unknown }).name || '') : '';
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      return `timeout (${timeoutMs}ms)`;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return truncateAndRedact(msg, secretValues);
+}
+
 /**
- * Queries ListenBrainz & MusicBrainz APIs to populate global_listen_count
- * and mbid_recording for indexed tracks, then recalculates Artist-Relative
- * Median Popularity scores (Section 5).
+ * Fetches JSON with HTTP `429`/`503` `Retry-After` + exponential backoff, timeout protection,
+ * secret-redacted URLs/bodies, and structured `LIBRARY [hydration]` warnings on every non-2xx or parse failure.
+ *
+ * @param url - Target request URL.
+ * @param init - Standard `fetch` request options.
+ * @param ctx - Provider/stage logging context and optional secret values to redact.
+ * @returns Parsed JSON payload, or `null` if the request failed or was cancelled.
+ * @calledBy syncListenBrainzPopularity, loadLidarrArtistIndex
+ * @calls logger.warn, logger.debug, parseRetryAfterMs, sleepCancelable
  */
-async function fetchJsonWithBackoff(url: string, init?: RequestInit, retries = 3): Promise<any | null> {
+async function fetchJsonWithBackoff(
+  url: string,
+  init: RequestInit | undefined,
+  ctx: FetchJsonContext
+): Promise<unknown | null> {
+  const retries = ctx.retries ?? 3;
+  const timeoutMs = ctx.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const redactValues = ctx.redactValues || [];
+  const safeUrl = sanitizeUrlForLog(url, redactValues);
+
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (indexerState.cancelRequested) return null;
     try {
-      const res = await fetch(url, init);
-      if (res.status === 429 && attempt < retries) {
-        const waitMs = Math.min(8000, 600 * Math.pow(2, attempt));
-        await new Promise((r) => setTimeout(r, waitMs));
+      const res = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if ((res.status === 429 || res.status === 503) && attempt < retries) {
+        const rawBody = await res.text().catch(() => '');
+        const bodySnippet = truncateAndRedact(rawBody, redactValues);
+        const waitMs = parseRetryAfterMs(res.headers.get('retry-after'), attempt);
+        logger.warn(
+          'LIBRARY',
+          `${ctx.providerId} HTTP ${res.status} on ${ctx.stage}; retrying in ${Math.ceil(waitMs / 1000)}s.`,
+          {
+            providerId: ctx.providerId,
+            stage: ctx.stage,
+            status: res.status,
+            retryAfterMs: waitMs,
+            attempt: attempt + 1,
+            maxAttempts: retries + 1,
+            url: safeUrl,
+            bodySnippet,
+            ...(ctx.artist ? { artist: ctx.artist } : {}),
+            ...(ctx.trackId !== undefined ? { trackId: ctx.trackId } : {}),
+          },
+          undefined,
+          'hydration'
+        );
+        const ok = await sleepCancelable(waitMs);
+        if (!ok) return null;
         continue;
       }
-      if (!res.ok) return null;
-      return await res.json();
-    } catch {
-      if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+
+      if (!res.ok && !ctx.allowStatuses?.includes(res.status)) {
+        const rawBody = await res.text().catch(() => '');
+        const bodySnippet = truncateAndRedact(rawBody, redactValues);
+        logger.warn(
+          'LIBRARY',
+          `${ctx.providerId} returned HTTP ${res.status} on ${ctx.stage}.`,
+          {
+            providerId: ctx.providerId,
+            stage: ctx.stage,
+            status: res.status,
+            attempt: attempt + 1,
+            url: safeUrl,
+            bodySnippet,
+            ...(ctx.artist ? { artist: ctx.artist } : {}),
+            ...(ctx.trackId !== undefined ? { trackId: ctx.trackId } : {}),
+          },
+          undefined,
+          'hydration'
+        );
+        return null;
+      }
+
+      const rawText = await res.text();
+      try {
+        return JSON.parse(rawText) as unknown;
+      } catch {
+        logger.warn(
+          'LIBRARY',
+          `${ctx.providerId} returned invalid JSON on ${ctx.stage}.`,
+          {
+            providerId: ctx.providerId,
+            stage: ctx.stage,
+            status: res.status,
+            url: safeUrl,
+            bodySnippet: truncateAndRedact(rawText, redactValues),
+            ...(ctx.artist ? { artist: ctx.artist } : {}),
+            ...(ctx.trackId !== undefined ? { trackId: ctx.trackId } : {}),
+          },
+          undefined,
+          'hydration'
+        );
+        return null;
+      }
+    } catch (err) {
+      const errMsg = formatErrorWithRedaction(err, timeoutMs, redactValues);
+      if (attempt < retries && !indexerState.cancelRequested) {
+        logger.debug(
+          'LIBRARY',
+          `${ctx.providerId} transient error on ${ctx.stage}; retrying.`,
+          {
+            providerId: ctx.providerId,
+            stage: ctx.stage,
+            attempt: attempt + 1,
+            url: safeUrl,
+            error: errMsg,
+            ...(ctx.artist ? { artist: ctx.artist } : {}),
+            ...(ctx.trackId !== undefined ? { trackId: ctx.trackId } : {}),
+          },
+          undefined,
+          'hydration'
+        );
+        const ok = await sleepCancelable(500 * (attempt + 1));
+        if (!ok) return null;
         continue;
       }
+      logger.warn(
+        'LIBRARY',
+        `${ctx.providerId} request failed on ${ctx.stage}: ${errMsg}`,
+        {
+          providerId: ctx.providerId,
+          stage: ctx.stage,
+          attempt: attempt + 1,
+          url: safeUrl,
+          error: errMsg,
+          ...(ctx.artist ? { artist: ctx.artist } : {}),
+          ...(ctx.trackId !== undefined ? { trackId: ctx.trackId } : {}),
+        },
+        undefined,
+        'hydration'
+      );
       return null;
     }
   }
@@ -50,12 +261,92 @@ async function fetchJsonWithBackoff(url: string, init?: RequestInit, retries = 3
 }
 
 /**
- * Queries enabled music metadata providers (`ListenBrainz`, `MusicBrainz`, `Last.fm`, `TheAudioDB`)
- * via the canonical metadata provider registry (`getMetadataProviders`) and normalization router
- * (`normalizeProviderPayload`), then recalculates Artist-Relative Median Popularity scores.
+ * Loads a read-only normalized artist index from Lidarr (`GET /api/v1/artist`) when
+ * `settings.lidarrUrl` and `settings.lidarrApiKey` are configured. API keys are never logged.
  *
- * @calledBy electron/rpcHandlers.ts (`indexer:syncPopularity`), electron/cli.ts (`db sync-popularity`)
- * @calls getDb, getSettings, resolveMetadataProviderMap, routeProviderPayload, recalculateArtistPopularityScores, rebuildGenreMatrix, broadcastProgress, broadcastBatchCommitted, logger.info, logger.warn
+ * @param baseUrl - Normalized Lidarr base URL without trailing slash.
+ * @param apiKey - Lidarr `X-Api-Key` secret.
+ * @returns Artist lookup maps keyed by normalized name and MusicBrainz artist MBID.
+ * @calledBy syncListenBrainzPopularity
+ * @calls fetchJsonWithBackoff, routeProviderPayload, logger.info, logger.warn
+ */
+async function loadLidarrArtistIndex(
+  baseUrl: string,
+  apiKey: string
+): Promise<{
+  available: boolean;
+  byName: Map<string, LidarrArtistEntry>;
+  byMbid: Map<string, LidarrArtistEntry>;
+}> {
+  const byName = new Map<string, LidarrArtistEntry>();
+  const byMbid = new Map<string, LidarrArtistEntry>();
+  const raw = await fetchJsonWithBackoff(
+    `${baseUrl}/api/v1/artist`,
+    { headers: { 'X-Api-Key': apiKey, Accept: 'application/json' } },
+    {
+      providerId: 'lidarr',
+      stage: 'lidarr-artist-index',
+      retries: 1,
+      timeoutMs: LIDARR_TIMEOUT_MS,
+      redactValues: [apiKey],
+    }
+  );
+  if (!Array.isArray(raw)) {
+    if (raw !== null) {
+      logger.warn(
+        'LIBRARY',
+        'Isolated malformed Lidarr artist index payload (expected JSON array).',
+        { providerId: 'lidarr', stage: 'lidarr-artist-index', payloadType: typeof raw },
+        undefined,
+        'hydration'
+      );
+    }
+    return { available: false, byName, byMbid };
+  }
+
+  let withMbid = 0;
+  for (const item of raw) {
+    const patch = routeProviderPayload('lidarr', 'music', item, { stage: 'lidarr-artist-index' });
+    const mbidArtist = patch?.externalIds?.mbid_artist;
+    if (!patch?.artist || !mbidArtist) continue;
+    const entry: LidarrArtistEntry = {
+      mbidArtist,
+      lidarrId: patch.externalIds?.lidarr_id || null,
+      name: patch.artist,
+    };
+    const key = normalizeEntityName(patch.artist);
+    if (key && !byName.has(key)) byName.set(key, entry);
+    byMbid.set(mbidArtist.toLowerCase(), entry);
+    withMbid++;
+  }
+
+  logger.info(
+    'LIBRARY',
+    `Loaded Lidarr read-only artist index for Servarr-first MBID resolution (${withMbid}/${raw.length} artists with MBID).`,
+    { providerId: 'lidarr', lidarrArtistsLoaded: raw.length, lidarrArtistsWithMbid: withMbid },
+    undefined,
+    'hydration'
+  );
+  return { available: true, byName, byMbid };
+}
+
+function resolveNextActiveStepAfterPopularity(): 'id3' | 'lyrics' | 'video_posters' | 'idle' {
+  if (indexerState.backgroundHydrationRunning) return 'id3';
+  if (indexerState.backgroundLyricImportRunning) return 'lyrics';
+  if (indexerState.videoPosterHydrationRunning) return 'video_posters';
+  return 'idle';
+}
+
+/**
+ * Queries enabled music metadata providers (`ListenBrainz`, `Lidarr` read-only Servarr-first MBID
+ * resolution → `MusicBrainz` fallback, `Last.fm`, `TheAudioDB`) via `routeProviderPayload`,
+ * rotates unmatched artists via `popularity_last_checked_at`, and recalculates Artist-Relative
+ * Median Popularity scores without modifying `tracks.genre` or user `play_count`.
+ *
+ * @param options - Optional `force` (ignore cooldown) and `limit` (Step 3 track batch size).
+ * @returns Summary counts of tracks checked, MBIDs resolved, listen counts updated, and artists normalized.
+ * @calledBy electron/rpc/library.ts (`indexer:syncPopularity`), electron/cli.ts (`db sync-popularity`)
+ * @calls getDb, getSettings, resolveMetadataProviderMap, loadLidarrArtistIndex, fetchJsonWithBackoff, routeProviderPayload, recalculateArtistPopularityScores, rebuildGenreMatrix, broadcastProgress, broadcastBatchCommitted, emitHydrationProgress, logger.info, logger.warn
  */
 export async function syncListenBrainzPopularity(options: {
   force?: boolean;
@@ -67,6 +358,7 @@ export async function syncListenBrainzPopularity(options: {
   artistsNormalized: number;
 }> {
   const start = Date.now();
+  const runNowMs = start;
   const db = getDb();
   const settings = getSettings();
   const providerMap = resolveMetadataProviderMap();
@@ -76,78 +368,179 @@ export async function syncListenBrainzPopularity(options: {
   const audiodbEnabled = isProviderEnabled(providerMap, 'theaudiodb');
   const mbRateLimitMs = getProviderDelayMs(providerMap, 'musicbrainz', 1100);
   const lbRateLimitMs = getProviderDelayMs(providerMap, 'listenbrainz', 350);
-  const totalTracksCount = (db.prepare('SELECT COUNT(*) as c FROM tracks').get() as { c: number }).c;
+
+  const lbToken = settings.listenbrainzToken?.trim() || '';
+  const lfmSettingKey = settings.lastfmApiKey?.trim() || '';
+  const audiodbCustomKey = settings.theAudioDbApiKey?.trim() || '';
+  const lidarrUrl = (settings.lidarrUrl || '').trim().replace(/\/+$/, '');
+  const lidarrApiKey = (settings.lidarrApiKey || '').trim();
+  const lidarrConfigured = Boolean(lidarrUrl && lidarrApiKey);
+
+  const candidateStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS totalTracks,
+         COALESCE(SUM(CASE WHEN mbid_recording IS NOT NULL AND mbid_recording != '' THEN 1 ELSE 0 END), 0) AS tracksWithMbid,
+         COALESCE(SUM(CASE WHEN mbid_recording IS NULL OR mbid_recording = '' THEN 1 ELSE 0 END), 0) AS tracksMissingMbid
+       FROM tracks`
+    )
+    .get() as { totalTracks: number; tracksWithMbid: number; tracksMissingMbid: number };
+  const totalTracksCount = Number(candidateStats.totalTracks) || 0;
+  const tracksWithMbidRows = Number(candidateStats.tracksWithMbid) || 0;
+  const tracksMissingMbidRows = Number(candidateStats.tracksMissingMbid) || 0;
 
   if (totalTracksCount === 0) {
     logger.info('LIBRARY', 'No tracks in database to fetch popularity metadata for.', undefined, undefined, 'hydration');
     return { tracksChecked: 0, mbidsResolved: 0, popularityUpdated: 0, artistsNormalized: 0 };
   }
 
-  broadcastProgress(
-    {
-      running: true,
-      phase: 'popularity',
-      processed: 0,
-      total: totalTracksCount,
-      currentFile: 'Fetching ListenBrainz global listen counts for known MBIDs...',
-    },
-    true
-  );
-
-  logger.info(
-    'LIBRARY',
-    `Starting multi-provider popularity hydration for ${totalTracksCount} tracks.`,
-    {
-      enabledProviders: {
-        musicbrainz: musicbrainzEnabled,
-        listenbrainz: listenbrainzEnabled,
-        lastfm: lastfmEnabled,
-        theaudiodb: audiodbEnabled,
-      },
-    },
-    undefined,
-    'hydration'
-  );
-
+  indexerState.popularitySyncRunning = true;
   let mbidsResolved = 0;
+  let albumMbidsResolved = 0;
   let popularityUpdated = 0;
+  let lidarrArtistsMatched = 0;
+  let mbArtistsMatched = 0;
+  let artistsUnresolved = 0;
+  let lbBatchHits = 0;
+  let lbBatchZeroHits = 0;
+  let lbRouterDrops = 0;
+  let titleNormMisses = 0;
+  let lastfmUpdated = 0;
+  let audiodbUpdated = 0;
 
-  const updateListenCountByMbid = db.prepare(
-    'UPDATE tracks SET global_listen_count = ?, lb_unique_listeners = COALESCE(?, lb_unique_listeners) WHERE mbid_recording = ?'
-  );
+  try {
+    const distinctMbids = db
+      .prepare("SELECT DISTINCT mbid_recording FROM tracks WHERE mbid_recording IS NOT NULL AND mbid_recording != ''")
+      .all() as { mbid_recording: string }[];
 
-  // STEP 1: Immediately batch-query all tracks that already have mbid_recording in SQLite (100 MBIDs per request!)
-  const tracksWithMbid = db
-    .prepare("SELECT DISTINCT mbid_recording FROM tracks WHERE mbid_recording IS NOT NULL AND mbid_recording != ''")
-    .all() as { mbid_recording: string }[];
+    const cooldownCutoffMs = runNowMs - POPULARITY_RECHECK_COOLDOWN_MS;
+    const forceFlag = options.force ? 1 : 0;
+    const artistsToSync = listenbrainzEnabled
+      ? (db
+          .prepare(
+            `SELECT
+               artist,
+               MAX(NULLIF(mbid_artist, '')) AS mbid_artist,
+               COUNT(*) AS cnt,
+               SUM(CASE WHEN popularity_last_checked_at IS NULL THEN 1 ELSE 0 END) AS never_checked_cnt,
+               SUM(CASE WHEN mbid_release_group IS NULL OR mbid_release_group = '' THEN 1 ELSE 0 END) AS missing_album_mbid_cnt
+             FROM tracks
+             WHERE artist IS NOT NULL AND artist != '' AND artist != 'Unknown Artist'
+               AND COALESCE(global_listen_count, 0) = 0
+             GROUP BY artist
+             HAVING ? = 1 OR never_checked_cnt > 0 OR MIN(popularity_last_checked_at) < ?
+             ORDER BY
+               CASE WHEN never_checked_cnt > 0 THEN 0 ELSE 1 END ASC,
+               COALESCE(MIN(popularity_last_checked_at), 0) ASC,
+               CASE WHEN MAX(NULLIF(mbid_artist, '')) IS NOT NULL THEN 0 ELSE 1 END ASC,
+               cnt DESC
+             LIMIT 60`
+          )
+          .all(forceFlag, cooldownCutoffMs) as {
+            artist: string;
+            mbid_artist: string | null;
+            cnt: number;
+            never_checked_cnt: number;
+            missing_album_mbid_cnt: number;
+          }[])
+      : [];
 
-  if (listenbrainzEnabled && tracksWithMbid.length > 0) {
-    const mbidList = tracksWithMbid.map((t) => t.mbid_recording);
-    const batchSize = 100;
-    for (let i = 0; i < mbidList.length; i += batchSize) {
-      if (indexerState.cancelRequested) break;
-      const batch = mbidList.slice(i, i + batchSize);
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        };
-        if (settings.listenbrainzToken) {
-          headers.Authorization = `Token ${settings.listenbrainzToken.trim()}`;
-        }
-        const res = await fetch('https://api.listenbrainz.org/1/popularity/recording', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ recording_mbids: batch }),
-        });
+    broadcastProgress(
+      {
+        running: true,
+        phase: 'popularity',
+        processed: 0,
+        total: Math.max(1, distinctMbids.length || artistsToSync.length || totalTracksCount),
+        currentFile: 'Fetching global listen counts...',
+      },
+      true
+    );
+    emitHydrationProgress(
+      { status: 'running', activeStep: 'popularity', currentItem: 'Syncing global plays & MBIDs...' },
+      true
+    );
 
-        if (res.ok) {
-          const rawPopData: unknown = await res.json().catch(() => null);
+    logger.info(
+      'LIBRARY',
+      `Starting multi-provider popularity hydration (${totalTracksCount} tracks, ${distinctMbids.length} distinct recording MBIDs, ${artistsToSync.length} artists queued).`,
+      {
+        totalTracks: totalTracksCount,
+        tracksWithMbid: tracksWithMbidRows,
+        distinctRecordingMbids: distinctMbids.length,
+        tracksMissingMbid: tracksMissingMbidRows,
+        artistsToSync: artistsToSync.length,
+        force: Boolean(options.force),
+        enabledProviders: {
+          musicbrainz: musicbrainzEnabled,
+          listenbrainz: listenbrainzEnabled,
+          lastfm: lastfmEnabled,
+          theaudiodb: audiodbEnabled,
+        },
+        tokensConfigured: {
+          listenbrainz: Boolean(lbToken),
+          lastfm: Boolean(lfmSettingKey),
+          theaudiodbCustomKey: Boolean(audiodbCustomKey),
+          lidarr: lidarrConfigured,
+        },
+      },
+      undefined,
+      'hydration'
+    );
+
+    const updateListenCountByMbid = db.prepare(
+      `UPDATE tracks
+       SET global_listen_count = CASE WHEN ? > 0 THEN ? ELSE COALESCE(global_listen_count, 0) END,
+           lb_unique_listeners = COALESCE(?, lb_unique_listeners),
+           popularity_last_checked_at = ?
+       WHERE mbid_recording = ?`
+    );
+    const markMbidBatchCheckedStmt = db.prepare(
+      'UPDATE tracks SET popularity_last_checked_at = ? WHERE mbid_recording = ?'
+    );
+
+    // STEP 1: Batch-query all tracks that already have mbid_recording in SQLite (100 MBIDs per request)
+    if (listenbrainzEnabled && distinctMbids.length > 0) {
+      const mbidList = distinctMbids.map((t) => t.mbid_recording);
+      const batchSize = 100;
+      const lbHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+      if (lbToken) {
+        lbHeaders.Authorization = `Token ${lbToken}`;
+      }
+
+      for (let i = 0; i < mbidList.length; i += batchSize) {
+        if (indexerState.cancelRequested) break;
+        const batch = mbidList.slice(i, i + batchSize);
+        const batchIndex = Math.floor(i / batchSize) + 1;
+        const rawPopData = await fetchJsonWithBackoff(
+          'https://api.listenbrainz.org/1/popularity/recording',
+          {
+            method: 'POST',
+            headers: lbHeaders,
+            body: JSON.stringify({ recording_mbids: batch }),
+          },
+          {
+            providerId: 'listenbrainz',
+            stage: 'recording-batch',
+            retries: 3,
+            redactValues: lbToken ? [lbToken] : [],
+          }
+        );
+
+        let batchHits = 0;
+        let batchZeroOrNull = 0;
+        let batchDrops = 0;
+        const checkedAt = Date.now();
+        const returnedMbids = new Set<string>();
+
+        if (rawPopData !== null) {
           if (!Array.isArray(rawPopData)) {
             logger.warn(
               'LIBRARY',
               'Isolated malformed ListenBrainz batch popularity payload (expected JSON array).',
-              { providerId: 'listenbrainz', stage: 'recording-batch', payloadType: typeof rawPopData },
+              { providerId: 'listenbrainz', stage: 'recording-batch', batchIndex, payloadType: typeof rawPopData },
               undefined,
               'hydration'
             );
@@ -156,100 +549,233 @@ export async function syncListenBrainzPopularity(options: {
               for (const item of rawPopData) {
                 const patch = routeProviderPayload('listenbrainz', 'music', item, {
                   stage: 'recording-batch',
+                  batchIndex,
                 });
-                const recordingMbid = patch?.externalIds?.mbid_recording;
-                if (recordingMbid && typeof patch.globalPlays === 'number') {
+                if (!patch) {
+                  batchDrops++;
+                  lbRouterDrops++;
+                  continue;
+                }
+                const recordingMbid = patch.externalIds?.mbid_recording;
+                if (recordingMbid) returnedMbids.add(recordingMbid);
+                if (recordingMbid && typeof patch.globalPlays === 'number' && patch.globalPlays > 0) {
                   const listeners =
                     typeof patch.popularityScore === 'number' ? patch.popularityScore : null;
-                  const info = updateListenCountByMbid.run(patch.globalPlays, listeners, recordingMbid);
+                  const info = updateListenCountByMbid.run(
+                    patch.globalPlays,
+                    patch.globalPlays,
+                    listeners,
+                    checkedAt,
+                    recordingMbid
+                  );
                   popularityUpdated += info.changes;
+                  batchHits++;
+                  lbBatchHits++;
+                } else {
+                  batchZeroOrNull++;
+                  lbBatchZeroHits++;
+                  if (recordingMbid) {
+                    markMbidBatchCheckedStmt.run(checkedAt, recordingMbid);
+                  }
+                }
+              }
+              for (const mbid of batch) {
+                if (!returnedMbids.has(mbid)) {
+                  markMbidBatchCheckedStmt.run(checkedAt, mbid);
                 }
               }
             });
             tx();
           }
         }
-      } catch (err) {
-        logger.warn(
+
+        logger.info(
           'LIBRARY',
-          'ListenBrainz popularity batch fetch error',
-          { providerId: 'listenbrainz', error: String(err) },
+          `ListenBrainz batch #${batchIndex}: ${batchHits} hit(s), ${batchZeroOrNull} zero/null, ${batchDrops} dropped, ${Math.max(0, batch.length - returnedMbids.size)} absent (${batch.length} queried).`,
+          {
+            providerId: 'listenbrainz',
+            stage: 'recording-batch',
+            batchIndex,
+            batchSize: batch.length,
+            apiItemsReturned: Array.isArray(rawPopData) ? rawPopData.length : 0,
+            fetchSucceeded: rawPopData !== null,
+            hitsUpdated: batchHits,
+            zeroOrNullHits: batchZeroOrNull,
+            routerDropped: batchDrops,
+            absentFromResponse: Math.max(0, batch.length - returnedMbids.size),
+          },
           undefined,
           'hydration'
         );
+
+        broadcastProgress({
+          phase: 'popularity',
+          processed: Math.min(mbidList.length, i + batchSize),
+          total: mbidList.length,
+          currentFile: `Updated ${popularityUpdated} tracks from recording MBIDs...`,
+        });
+        if (i + batchSize < mbidList.length) {
+          await sleepCancelable(lbRateLimitMs);
+        }
       }
+      recalculateArtistPopularityScores();
+      broadcastBatchCommitted();
+    }
+
+    // STEP 2: Artist-level Servarr-first (Lidarr -> MusicBrainz fallback) + ListenBrainz top-recordings
+    const lidarrIndex =
+      lidarrConfigured && artistsToSync.length > 0 && !indexerState.cancelRequested
+        ? await loadLidarrArtistIndex(lidarrUrl, lidarrApiKey)
+        : { available: false, byName: new Map<string, LidarrArtistEntry>(), byMbid: new Map<string, LidarrArtistEntry>() };
+
+    const setArtistMbidStmt = db.prepare('UPDATE tracks SET mbid_artist = ? WHERE artist = ?');
+    const setArtistLidarrIdStmt = db.prepare(
+      'UPDATE tracks SET lidarr_id = COALESCE(lidarr_id, ?) WHERE artist = ?'
+    );
+    const setAlbumReleaseGroupStmt = db.prepare(
+      `UPDATE tracks
+       SET mbid_release_group = COALESCE(mbid_release_group, ?),
+           lidarr_id = COALESCE(lidarr_id, ?)
+       WHERE id = ?`
+    );
+    const getArtistTracksStmt = db.prepare(
+      'SELECT id, title, album, mbid_recording, mbid_release_group, global_listen_count FROM tracks WHERE artist = ?'
+    );
+    const markArtistCheckedStmt = db.prepare(
+      'UPDATE tracks SET popularity_last_checked_at = ? WHERE artist = ?'
+    );
+    const updateTrackPopAndMbid = db.prepare(
+      `UPDATE tracks
+       SET global_listen_count = CASE WHEN ? > 0 THEN ? ELSE COALESCE(global_listen_count, 0) END,
+           lb_unique_listeners = COALESCE(?, lb_unique_listeners),
+           mbid_recording = COALESCE(mbid_recording, ?),
+           mbid_artist = COALESCE(mbid_artist, ?),
+           popularity_last_checked_at = ?
+       WHERE id = ?`
+    );
+    const updateArtistTotalsStmt = db.prepare(
+      `UPDATE tracks
+       SET artist_top_track_plays = MAX(COALESCE(artist_top_track_plays, 0), ?),
+           artist_total_plays = MAX(COALESCE(artist_total_plays, 0), ?)
+       WHERE artist = ?`
+    );
+
+    for (let idx = 0; idx < artistsToSync.length; idx++) {
+      if (indexerState.cancelRequested) break;
+      const artRow = artistsToSync[idx];
+      let artistMbid = artRow.mbid_artist;
+      let mbidSource: 'existing' | 'lidarr' | 'musicbrainz' | 'unresolved' = artistMbid
+        ? 'existing'
+        : 'unresolved';
+      let albumsMatched = 0;
+      const checkedAt = Date.now();
+
       broadcastProgress({
         phase: 'popularity',
-        processed: Math.min(mbidList.length, i + batchSize),
-        total: mbidList.length,
-        currentFile: `Updated ${popularityUpdated} tracks from recording MBIDs...`,
+        processed: idx + 1,
+        total: artistsToSync.length,
+        currentFile: `Syncing artist catalog: ${artRow.artist} (${idx + 1}/${artistsToSync.length})`,
       });
-    }
-    recalculateArtistPopularityScores();
-    broadcastBatchCommitted();
-  }
+      emitHydrationProgress({
+        activeStep: 'popularity',
+        currentItem: `Popularity: ${artRow.artist} (${idx + 1}/${artistsToSync.length})`,
+      });
 
-  // STEP 2: Artist-level bulk resolution via ListenBrainz top-recordings-for-artist
-  // Resolves entire artist catalogs (all songs at once) instead of 1 track per second!
-  const artistsToSync = listenbrainzEnabled
-    ? (db
-        .prepare(
-          `SELECT artist, MAX(mbid_artist) as mbid_artist, COUNT(*) as cnt
-           FROM tracks
-           WHERE artist IS NOT NULL AND artist != '' AND artist != 'Unknown Artist'
-             AND global_listen_count = 0
-           GROUP BY artist
-           ORDER BY (CASE WHEN MAX(mbid_artist) IS NOT NULL AND MAX(mbid_artist) != '' THEN 0 ELSE 1 END), cnt DESC
-           LIMIT 60`
-        )
-        .all() as { artist: string; mbid_artist: string | null; cnt: number }[])
-    : [];
+      const localTracks = getArtistTracksStmt.all(artRow.artist) as {
+        id: number;
+        title: string;
+        album: string;
+        mbid_recording: string | null;
+        mbid_release_group: string | null;
+        global_listen_count: number;
+      }[];
 
-  const setArtistMbidStmt = db.prepare('UPDATE tracks SET mbid_artist = ? WHERE artist = ?');
-  const getArtistTracksStmt = db.prepare(
-    'SELECT id, title, mbid_recording, global_listen_count FROM tracks WHERE artist = ?'
-  );
-  const updateTrackPopAndMbid = db.prepare(
-    `UPDATE tracks
-     SET global_listen_count = ?,
-         lb_unique_listeners = COALESCE(?, lb_unique_listeners),
-         mbid_recording = COALESCE(mbid_recording, ?),
-         mbid_artist = COALESCE(mbid_artist, ?)
-     WHERE id = ?`
-  );
-  const updateArtistTotalsStmt = db.prepare(
-    `UPDATE tracks
-     SET artist_top_track_plays = MAX(COALESCE(artist_top_track_plays, 0), ?),
-         artist_total_plays = MAX(COALESCE(artist_total_plays, 0), ?)
-     WHERE artist = ?`
-  );
+      // Servarr-first Lidarr artist lookup (before falling back to public MusicBrainz)
+      const lidarrMatch = lidarrIndex.available
+        ? (artistMbid ? lidarrIndex.byMbid.get(artistMbid.toLowerCase()) : undefined) ??
+          lidarrIndex.byName.get(normalizeEntityName(artRow.artist))
+        : undefined;
 
-  for (let idx = 0; idx < artistsToSync.length; idx++) {
-    if (indexerState.cancelRequested) break;
-    const artRow = artistsToSync[idx];
-    let artistMbid = artRow.mbid_artist;
+      if (lidarrMatch) {
+        if (!artistMbid && lidarrMatch.mbidArtist) {
+          artistMbid = lidarrMatch.mbidArtist;
+          mbidSource = 'lidarr';
+          lidarrArtistsMatched++;
+          setArtistMbidStmt.run(artistMbid, artRow.artist);
+          mbidsResolved++;
+        }
+        if (lidarrMatch.lidarrId) {
+          setArtistLidarrIdStmt.run(lidarrMatch.lidarrId, artRow.artist);
+        }
+        if (lidarrMatch.lidarrId && artRow.missing_album_mbid_cnt > 0 && !indexerState.cancelRequested) {
+          await sleepCancelable(LIDARR_THROTTLE_MS);
+          const rawAlbums = await fetchJsonWithBackoff(
+            `${lidarrUrl}/api/v1/album?artistId=${encodeURIComponent(lidarrMatch.lidarrId)}`,
+            { headers: { 'X-Api-Key': lidarrApiKey, Accept: 'application/json' } },
+            {
+              providerId: 'lidarr',
+              stage: 'lidarr-album-lookup',
+              artist: artRow.artist,
+              retries: 1,
+              timeoutMs: LIDARR_TIMEOUT_MS,
+              redactValues: [lidarrApiKey],
+            }
+          );
+          if (Array.isArray(rawAlbums)) {
+            const albumMbidByNorm = new Map<string, { releaseGroupMbid: string; lidarrId: string | null }>();
+            for (const alb of rawAlbums) {
+              const albPatch = routeProviderPayload('lidarr', 'music', alb, {
+                stage: 'lidarr-album-lookup',
+                artist: artRow.artist,
+              });
+              const rgMbid = albPatch?.externalIds?.mbid_release_group;
+              if (albPatch?.title && rgMbid) {
+                const key = normalizeEntityName(albPatch.title);
+                if (key && !albumMbidByNorm.has(key)) {
+                  albumMbidByNorm.set(key, {
+                    releaseGroupMbid: rgMbid,
+                    lidarrId: albPatch.externalIds?.lidarr_id || lidarrMatch.lidarrId,
+                  });
+                }
+              }
+            }
+            const albTx = db.transaction(() => {
+              for (const lt of localTracks) {
+                if (lt.mbid_release_group || !lt.album) continue;
+                const matchedAlb = albumMbidByNorm.get(normalizeEntityName(lt.album));
+                if (matchedAlb) {
+                  setAlbumReleaseGroupStmt.run(matchedAlb.releaseGroupMbid, matchedAlb.lidarrId, lt.id);
+                  albumsMatched++;
+                  albumMbidsResolved++;
+                }
+              }
+            });
+            albTx();
+          }
+        }
+      }
 
-    broadcastProgress({
-      phase: 'popularity',
-      processed: idx + 1,
-      total: artistsToSync.length,
-      currentFile: `Syncing artist catalog: ${artRow.artist} (${idx + 1}/${artistsToSync.length})`,
-    });
-
-    // Resolve artist MBID via MusicBrainz if missing & enabled
-    if (!artistMbid && musicbrainzEnabled) {
-      try {
+      // Fallback to public MusicBrainz artist search only if Lidarr did not resolve artist MBID
+      if (!artistMbid && musicbrainzEnabled && !indexerState.cancelRequested) {
         const mbUrl = `https://musicbrainz.org/ws/2/artist/?query=artist:${encodeURIComponent(`"${artRow.artist.replace(/"/g, '')}"`)}&limit=1&fmt=json`;
-        const mbRes = await fetch(mbUrl, {
-          headers: {
-            'User-Agent': 'RetroTunes/1.0.0 ( https://retrotunes.local )',
-            Accept: 'application/json',
+        const mbRaw = await fetchJsonWithBackoff(
+          mbUrl,
+          {
+            headers: {
+              'User-Agent': 'RetroTunes/1.0.0 ( https://retrotunes.local )',
+              Accept: 'application/json',
+            },
           },
-        });
-        if (mbRes.ok) {
-          const mbRaw: unknown = await mbRes.json().catch(() => null);
+          {
+            providerId: 'musicbrainz',
+            stage: 'artist-search',
+            artist: artRow.artist,
+            retries: 3,
+          }
+        );
+        if (mbRaw !== null) {
           const mbArtists =
-            mbRaw && typeof mbRaw === 'object' && !Array.isArray(mbRaw)
+            typeof mbRaw === 'object' && !Array.isArray(mbRaw)
               ? (mbRaw as { artists?: unknown }).artists
               : undefined;
           if (!Array.isArray(mbArtists)) {
@@ -268,212 +794,287 @@ export async function syncListenBrainzPopularity(options: {
             const resolvedId = mbPatch?.externalIds?.mbid_artist || mbPatch?.externalIds?.mbid_recording;
             if (resolvedId) {
               artistMbid = resolvedId;
+              mbidSource = 'musicbrainz';
+              mbArtistsMatched++;
               setArtistMbidStmt.run(artistMbid, artRow.artist);
+              mbidsResolved++;
+            } else {
+              lbRouterDrops++;
             }
           }
         }
-        await new Promise((r) => setTimeout(r, mbRateLimitMs));
-      } catch (err) {
-        logger.debug(
+        await sleepCancelable(mbRateLimitMs);
+      }
+
+      if (indexerState.cancelRequested) break;
+
+      if (!artistMbid) {
+        artistsUnresolved++;
+        markArtistCheckedStmt.run(checkedAt, artRow.artist);
+        logger.info(
           'LIBRARY',
-          `MusicBrainz artist lookup skipped for ${artRow.artist}`,
-          { providerId: 'musicbrainz', error: String(err) },
+          `Artist popularity unresolved for "${artRow.artist}" (missing_mbid).`,
+          {
+            artist: artRow.artist,
+            mbidSource,
+            lidarrChecked: lidarrIndex.available,
+            musicbrainzEnabled,
+            localTrackCount: localTracks.length,
+            unmatchedReason: 'missing_mbid',
+          },
           undefined,
           'hydration'
         );
+        continue;
       }
-    }
 
-    if (!artistMbid) continue;
-
-    try {
-      const headers: Record<string, string> = { Accept: 'application/json' };
-      if (settings.listenbrainzToken) {
-        headers.Authorization = `Token ${settings.listenbrainzToken.trim()}`;
+      const lbHeaders: Record<string, string> = { Accept: 'application/json' };
+      if (lbToken) {
+        lbHeaders.Authorization = `Token ${lbToken}`;
       }
-      const lbRes = await fetch(
-        `https://api.listenbrainz.org/1/popularity/top-recordings-for-artist/${artistMbid}`,
-        { headers }
+      const rawRecordings = await fetchJsonWithBackoff(
+        `https://api.listenbrainz.org/1/popularity/top-recordings-for-artist/${encodeURIComponent(artistMbid)}`,
+        { headers: lbHeaders },
+        {
+          providerId: 'listenbrainz',
+          stage: 'artist-top-recordings',
+          artist: artRow.artist,
+          retries: 3,
+          redactValues: lbToken ? [lbToken] : [],
+        }
       );
-      if (lbRes.ok) {
-        const rawRecordings: unknown = await lbRes.json().catch(() => null);
-        if (!Array.isArray(rawRecordings)) {
-          logger.warn(
-            'LIBRARY',
-            'Isolated malformed ListenBrainz artist top-recordings payload (expected JSON array).',
-            { providerId: 'listenbrainz', stage: 'artist-top-recordings', artist: artRow.artist },
-            undefined,
-            'hydration'
-          );
-        } else if (rawRecordings.length > 0) {
-          const normMap = new Map<string, { mbid: string | null; count: number; listeners: number | null }>();
-          let artistTopTrackPlays = 0;
-          let artistTotalPlays = 0;
-          for (const rec of rawRecordings) {
-            const patch = routeProviderPayload('listenbrainz', 'music', rec, {
-              stage: 'artist-top-recordings',
-              artist: artRow.artist,
-            });
-            if (!patch || typeof patch.globalPlays !== 'number') continue;
-            artistTopTrackPlays = Math.max(artistTopTrackPlays, patch.globalPlays);
-            artistTotalPlays += patch.globalPlays;
-            if (!patch.title) continue;
-            const key = normalizeSongTitle(patch.title);
-            if (!key) continue;
-            const existing = normMap.get(key);
-            const listeners = typeof patch.popularityScore === 'number' ? patch.popularityScore : null;
-            if (!existing || patch.globalPlays > existing.count) {
-              normMap.set(key, {
-                mbid: patch.externalIds?.mbid_recording || null,
-                count: patch.globalPlays,
-                listeners,
-              });
-            }
+
+      if (indexerState.cancelRequested) break;
+
+      let artistMatchedTracks = 0;
+      let artistRouterDrops = 0;
+      let lbReturnedCount = 0;
+      let unmatchedReason:
+        | 'matched'
+        | 'lb_fetch_failed'
+        | 'lb_empty_response'
+        | 'lb_all_zero_or_dropped'
+        | 'title_normalization_miss' = 'matched';
+
+      if (rawRecordings === null) {
+        unmatchedReason = 'lb_fetch_failed';
+        markArtistCheckedStmt.run(checkedAt, artRow.artist);
+      } else if (!Array.isArray(rawRecordings)) {
+        unmatchedReason = 'lb_fetch_failed';
+        logger.warn(
+          'LIBRARY',
+          'Isolated malformed ListenBrainz artist top-recordings payload (expected JSON array).',
+          { providerId: 'listenbrainz', stage: 'artist-top-recordings', artist: artRow.artist },
+          undefined,
+          'hydration'
+        );
+        markArtistCheckedStmt.run(checkedAt, artRow.artist);
+      } else if (rawRecordings.length === 0) {
+        unmatchedReason = 'lb_empty_response';
+        markArtistCheckedStmt.run(checkedAt, artRow.artist);
+      } else {
+        lbReturnedCount = rawRecordings.length;
+        const normMap = new Map<string, { mbid: string | null; count: number; listeners: number | null }>();
+        let artistTopTrackPlays = 0;
+        let artistTotalPlays = 0;
+
+        for (const rec of rawRecordings) {
+          const patch = routeProviderPayload('listenbrainz', 'music', rec, {
+            stage: 'artist-top-recordings',
+            artist: artRow.artist,
+          });
+          if (!patch) {
+            artistRouterDrops++;
+            lbRouterDrops++;
+            continue;
           }
+          if (typeof patch.globalPlays !== 'number' || patch.globalPlays <= 0) continue;
+          artistTopTrackPlays = Math.max(artistTopTrackPlays, patch.globalPlays);
+          artistTotalPlays += patch.globalPlays;
+          if (!patch.title) continue;
+          const key = normalizeSongTitle(patch.title);
+          if (!key) continue;
+          const existing = normMap.get(key);
+          const listeners = typeof patch.popularityScore === 'number' ? patch.popularityScore : null;
+          if (!existing || patch.globalPlays > existing.count) {
+            normMap.set(key, {
+              mbid: patch.externalIds?.mbid_recording || null,
+              count: patch.globalPlays,
+              listeners,
+            });
+          }
+        }
 
-          const localTracks = getArtistTracksStmt.all(artRow.artist) as {
-            id: number;
-            title: string;
-            mbid_recording: string | null;
-            global_listen_count: number;
-          }[];
-
+        if (normMap.size === 0) {
+          unmatchedReason = 'lb_all_zero_or_dropped';
+          markArtistCheckedStmt.run(checkedAt, artRow.artist);
+        } else {
           const tx = db.transaction(() => {
             if (artistTopTrackPlays > 0 || artistTotalPlays > 0) {
               updateArtistTotalsStmt.run(artistTopTrackPlays, artistTotalPlays, artRow.artist);
             }
+            markArtistCheckedStmt.run(checkedAt, artRow.artist);
             for (const lt of localTracks) {
               const normTitle = normalizeSongTitle(lt.title);
               const matched = normMap.get(normTitle);
               if (matched) {
                 updateTrackPopAndMbid.run(
                   matched.count,
+                  matched.count,
                   matched.listeners,
                   matched.mbid,
                   artistMbid,
+                  checkedAt,
                   lt.id
                 );
                 popularityUpdated++;
+                artistMatchedTracks++;
                 if (!lt.mbid_recording && matched.mbid) mbidsResolved++;
+              } else {
+                titleNormMisses++;
               }
             }
           });
           tx();
+          if (artistMatchedTracks === 0) {
+            unmatchedReason = 'title_normalization_miss';
+          }
         }
       }
-      await new Promise((r) => setTimeout(r, lbRateLimitMs));
-    } catch (err) {
-      logger.debug(
+
+      logger.info(
         'LIBRARY',
-        `Artist popularity fetch skipped for ${artRow.artist}`,
-        { providerId: 'listenbrainz', error: String(err) },
+        `Artist "${artRow.artist}" (${mbidSource}): matched ${artistMatchedTracks}/${localTracks.length} track(s) (${unmatchedReason}).`,
+        {
+          artist: artRow.artist,
+          mbidSource,
+          mbidArtist: artistMbid,
+          albumsMatched,
+          localTrackCount: localTracks.length,
+          lbRecordingsReturned: lbReturnedCount,
+          routerDropped: artistRouterDrops,
+          matchedTracks: artistMatchedTracks,
+          unmatchedTracks: Math.max(0, localTracks.length - artistMatchedTracks),
+          unmatchedReason,
+        },
         undefined,
         'hydration'
       );
+
+      if ((idx + 1) % 5 === 0) {
+        recalculateArtistPopularityScores();
+        broadcastBatchCommitted();
+      }
+      await sleepCancelable(lbRateLimitMs);
     }
 
-    if ((idx + 1) % 5 === 0) {
-      recalculateArtistPopularityScores();
-      broadcastBatchCommitted();
-    }
-  }
+    // STEP 3: Multi-Source Global Plays (Last.fm track.getInfo + TheAudioDB searchtrack.php/track-mb.php)
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ttlCutoff = nowSec - 30 * 24 * 60 * 60;
+    const trackBatchLimit = Math.max(1, Math.min(500, options.limit ?? 120));
+    let lastfmKey = lastfmEnabled ? lfmSettingKey : '';
+    const audiodbKey = audiodbCustomKey || '123';
+    let lastfmDisabledReasonLogged = false;
+    const step3Providers = getEnabledProvidersForDomain('music')
+      .filter((p) => p.id === 'lastfm' || p.id === 'theaudiodb')
+      .map((p) => p.id);
+    const step3DelayMs = Math.max(
+      150,
+      Math.min(
+        getProviderDelayMs(providerMap, 'lastfm', 250),
+        getProviderDelayMs(providerMap, 'theaudiodb', 500)
+      )
+    );
 
-  // STEP 3: Multi-Source Global Plays (Last.fm track.getInfo + TheAudioDB searchtrack.php/track-mb.php)
-  const nowSec = Math.floor(Date.now() / 1000);
-  const ttlCutoff = nowSec - 30 * 24 * 60 * 60;
-  const trackBatchLimit = Math.max(1, Math.min(500, options.limit ?? 120));
-  let lastfmKey = lastfmEnabled ? settings.lastfmApiKey?.trim() || '' : '';
-  const audiodbKey = settings.theAudioDbApiKey?.trim() || '123';
-  let lastfmDisabledReasonLogged = false;
-  const step3Providers = getEnabledProvidersForDomain('music')
-    .filter((p) => p.id === 'lastfm' || p.id === 'theaudiodb')
-    .map((p) => p.id);
-  const step3DelayMs = Math.max(
-    150,
-    Math.min(
-      getProviderDelayMs(providerMap, 'lastfm', 250),
-      getProviderDelayMs(providerMap, 'theaudiodb', 500)
-    )
-  );
+    const tracksToHydrate =
+      step3Providers.length > 0
+        ? (db
+            .prepare(
+              options.force
+                ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
+                   FROM tracks
+                   WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
+                   ORDER BY artist_relative_popularity_score DESC, id ASC
+                   LIMIT ?`
+                : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
+                   FROM tracks
+                   WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
+                     AND COALESCE(popularity_updated_at, 0) < ?
+                   ORDER BY COALESCE(popularity_updated_at, 0) ASC, id ASC
+                   LIMIT ?`
+            )
+            .all(...(options.force ? [trackBatchLimit] : [ttlCutoff, trackBatchLimit])) as {
+            id: number;
+            title: string;
+            artist: string;
+            mbid_recording: string | null;
+            global_listen_count: number;
+            lastfm_plays: number;
+            audiodb_plays: number;
+            audiodb_listeners: number;
+          }[])
+        : [];
 
-  const tracksToHydrate =
-    step3Providers.length > 0
-      ? (db
-          .prepare(
-            options.force
-              ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
-                 FROM tracks
-                 WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
-                 ORDER BY artist_relative_popularity_score DESC, id ASC
-                 LIMIT ?`
-              : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
-                 FROM tracks
-                 WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
-                   AND COALESCE(popularity_updated_at, 0) < ?
-                 ORDER BY COALESCE(popularity_updated_at, 0) ASC, id ASC
-                 LIMIT ?`
-          )
-          .all(...(options.force ? [trackBatchLimit] : [ttlCutoff, trackBatchLimit])) as {
-          id: number;
-          title: string;
-          artist: string;
-          mbid_recording: string | null;
-          global_listen_count: number;
-          lastfm_plays: number;
-          audiodb_plays: number;
-          audiodb_listeners: number;
-        }[])
-      : [];
+    const updateMultiSourceStmt = db.prepare(`
+      UPDATE tracks
+      SET lastfm_plays = ?,
+          audiodb_plays = ?,
+          audiodb_listeners = ?,
+          combined_global_plays = COALESCE(global_listen_count, 0) + ? + ?,
+          popularity_updated_at = ?,
+          popularity_last_checked_at = ?
+      WHERE id = ?
+    `);
 
-  const updateMultiSourceStmt = db.prepare(`
-    UPDATE tracks
-    SET lastfm_plays = ?,
-        audiodb_plays = ?,
-        audiodb_listeners = ?,
-        combined_global_plays = COALESCE(global_listen_count, 0) + ? + ?,
-        popularity_updated_at = ?
-    WHERE id = ?
-  `);
+    const CONCURRENCY = 4;
+    for (let i = 0; i < tracksToHydrate.length; i += CONCURRENCY) {
+      if (indexerState.cancelRequested) break;
+      const chunk = tracksToHydrate.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        chunk.map(async (tr) => {
+          let lfmPlays = tr.lastfm_plays || 0;
+          let adbPlays = tr.audiodb_plays || 0;
+          let adbListeners = tr.audiodb_listeners || 0;
 
-  const CONCURRENCY = 4;
-  for (let i = 0; i < tracksToHydrate.length; i += CONCURRENCY) {
-    if (indexerState.cancelRequested) break;
-    const chunk = tracksToHydrate.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      chunk.map(async (tr) => {
-        let lfmPlays = tr.lastfm_plays || 0;
-        let adbPlays = tr.audiodb_plays || 0;
-        let adbListeners = tr.audiodb_listeners || 0;
-
-        for (const providerId of step3Providers) {
-          if (providerId === 'lastfm' && lastfmKey) {
-            const lfmUrl = tr.mbid_recording
-              ? `https://ws.audioscrobbler.com/2.0/?method=track.getInfo&mbid=${encodeURIComponent(
-                  tr.mbid_recording
-                )}&api_key=${encodeURIComponent(lastfmKey)}&format=json`
-              : `https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=${encodeURIComponent(
-                  tr.artist
-                )}&track=${encodeURIComponent(tr.title)}&autocorrect=1&api_key=${encodeURIComponent(
-                  lastfmKey
-                )}&format=json`;
-            try {
-              const lfmRes = await fetch(lfmUrl, { headers: { Accept: 'application/json' } });
-              const lfmRaw: unknown = await lfmRes.json().catch(() => null);
+          for (const providerId of step3Providers) {
+            if (providerId === 'lastfm' && lastfmKey) {
+              const lfmUrl = tr.mbid_recording
+                ? `https://ws.audioscrobbler.com/2.0/?method=track.getInfo&mbid=${encodeURIComponent(
+                    tr.mbid_recording
+                  )}&api_key=${encodeURIComponent(lastfmKey)}&format=json`
+                : `https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=${encodeURIComponent(
+                    tr.artist
+                  )}&track=${encodeURIComponent(tr.title)}&autocorrect=1&api_key=${encodeURIComponent(
+                    lastfmKey
+                  )}&format=json`;
+              const lfmRaw = await fetchJsonWithBackoff(
+                lfmUrl,
+                { headers: { Accept: 'application/json' } },
+                {
+                  providerId: 'lastfm',
+                  stage: 'track-info',
+                  artist: tr.artist,
+                  trackId: tr.id,
+                  retries: 2,
+                  redactValues: [lastfmKey],
+                  allowStatuses: [403],
+                }
+              );
               const lfmErrCode =
                 lfmRaw && typeof lfmRaw === 'object' ? (lfmRaw as { error?: unknown }).error : undefined;
-              if (lfmRes.status === 403 || lfmErrCode === 33) {
+              if (lfmErrCode === 33 || lfmErrCode === 10 || lfmErrCode === 26) {
                 lastfmKey = '';
                 if (!lastfmDisabledReasonLogged) {
                   lastfmDisabledReasonLogged = true;
                   logger.warn(
                     'LIBRARY',
-                    'Last.fm API returned Error 33 (Pro Required); skipping Last.fm track lookups for this pass.',
-                    { providerId: 'lastfm' },
+                    `Last.fm API returned Error ${String(lfmErrCode)}; skipping Last.fm track lookups for this pass.`,
+                    { providerId: 'lastfm', errorCode: lfmErrCode },
                     undefined,
                     'hydration'
                   );
                 }
-              } else if (lfmRes.ok) {
+              } else if (lfmRaw !== null) {
                 const lfmPatch = routeProviderPayload('lastfm', 'music', lfmRaw, {
                   stage: 'track-info',
                   trackId: tr.id,
@@ -484,121 +1085,178 @@ export async function syncListenBrainzPopularity(options: {
                   lfmPlays = lfmPatch.globalPlays;
                 }
               }
-            } catch {
-              // ignore transient Last.fm error
             }
-          }
 
-          if (providerId === 'theaudiodb' && audiodbEnabled) {
-            let adbRaw: unknown = null;
-            if (tr.mbid_recording) {
-              adbRaw = await fetchJsonWithBackoff(
-                `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
-                  audiodbKey
-                )}/track-mb.php?i=${encodeURIComponent(tr.mbid_recording)}`
-              );
-            }
-            const firstTracks =
-              adbRaw && typeof adbRaw === 'object' && !Array.isArray(adbRaw)
-                ? (adbRaw as { track?: unknown }).track
-                : undefined;
-            if (!Array.isArray(firstTracks) || firstTracks.length === 0) {
-              adbRaw = await fetchJsonWithBackoff(
-                `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
-                  audiodbKey
-                )}/searchtrack.php?s=${encodeURIComponent(tr.artist)}&t=${encodeURIComponent(tr.title)}`
-              );
-            }
-            if (adbRaw !== null) {
-              if (typeof adbRaw !== 'object' || Array.isArray(adbRaw)) {
-                logger.warn(
-                  'LIBRARY',
-                  'Isolated malformed TheAudioDB response (expected JSON object).',
-                  { providerId: 'theaudiodb', trackId: tr.id, payloadType: typeof adbRaw },
+            if (providerId === 'theaudiodb' && audiodbEnabled) {
+              const adbRedact = audiodbCustomKey ? [audiodbCustomKey] : [];
+              let adbRaw: unknown = null;
+              if (tr.mbid_recording) {
+                adbRaw = await fetchJsonWithBackoff(
+                  `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
+                    audiodbKey
+                  )}/track-mb.php?i=${encodeURIComponent(tr.mbid_recording)}`,
                   undefined,
-                  'hydration'
+                  {
+                    providerId: 'theaudiodb',
+                    stage: 'track-mb',
+                    artist: tr.artist,
+                    trackId: tr.id,
+                    retries: 2,
+                    redactValues: adbRedact,
+                  }
                 );
-              } else {
-                const adbTrackList = (adbRaw as { track?: unknown }).track;
-                if (adbTrackList !== null && adbTrackList !== undefined && !Array.isArray(adbTrackList)) {
+              }
+              const firstTracks =
+                adbRaw && typeof adbRaw === 'object' && !Array.isArray(adbRaw)
+                  ? (adbRaw as { track?: unknown }).track
+                  : undefined;
+              if (!Array.isArray(firstTracks) || firstTracks.length === 0) {
+                adbRaw = await fetchJsonWithBackoff(
+                  `https://www.theaudiodb.com/api/v1/json/${encodeURIComponent(
+                    audiodbKey
+                  )}/searchtrack.php?s=${encodeURIComponent(tr.artist)}&t=${encodeURIComponent(tr.title)}`,
+                  undefined,
+                  {
+                    providerId: 'theaudiodb',
+                    stage: 'searchtrack',
+                    artist: tr.artist,
+                    trackId: tr.id,
+                    retries: 2,
+                    redactValues: adbRedact,
+                  }
+                );
+              }
+              if (adbRaw !== null) {
+                if (typeof adbRaw !== 'object' || Array.isArray(adbRaw)) {
                   logger.warn(
                     'LIBRARY',
-                    'Isolated malformed TheAudioDB track field (expected array or null).',
-                    { providerId: 'theaudiodb', trackId: tr.id, fieldType: typeof adbTrackList },
+                    'Isolated malformed TheAudioDB response (expected JSON object).',
+                    { providerId: 'theaudiodb', trackId: tr.id, payloadType: typeof adbRaw },
                     undefined,
                     'hydration'
                   );
-                } else if (Array.isArray(adbTrackList) && adbTrackList.length > 0) {
-                  const adbPatch = routeProviderPayload('theaudiodb', 'music', adbTrackList[0], {
-                    stage: 'track-lookup',
-                    trackId: tr.id,
-                    artist: tr.artist,
-                    title: tr.title,
-                  });
-                  if (typeof adbPatch?.globalPlays === 'number' && adbPatch.globalPlays >= 0) {
-                    adbPlays = adbPatch.globalPlays;
-                  }
-                  if (typeof adbPatch?.popularityScore === 'number' && adbPatch.popularityScore >= 0) {
-                    adbListeners = adbPatch.popularityScore;
+                } else {
+                  const adbTrackList = (adbRaw as { track?: unknown }).track;
+                  if (adbTrackList !== null && adbTrackList !== undefined && !Array.isArray(adbTrackList)) {
+                    logger.warn(
+                      'LIBRARY',
+                      'Isolated malformed TheAudioDB track field (expected array or null).',
+                      { providerId: 'theaudiodb', trackId: tr.id, fieldType: typeof adbTrackList },
+                      undefined,
+                      'hydration'
+                    );
+                  } else if (Array.isArray(adbTrackList) && adbTrackList.length > 0) {
+                    const adbPatch = routeProviderPayload('theaudiodb', 'music', adbTrackList[0], {
+                      stage: 'track-lookup',
+                      trackId: tr.id,
+                      artist: tr.artist,
+                      title: tr.title,
+                    });
+                    if (typeof adbPatch?.globalPlays === 'number' && adbPatch.globalPlays >= 0) {
+                      adbPlays = adbPatch.globalPlays;
+                    }
+                    if (typeof adbPatch?.popularityScore === 'number' && adbPatch.popularityScore >= 0) {
+                      adbListeners = adbPatch.popularityScore;
+                    }
                   }
                 }
               }
             }
           }
-        }
 
-        updateMultiSourceStmt.run(lfmPlays, adbPlays, adbListeners, lfmPlays, adbPlays, nowSec, tr.id);
-        if (
-          lfmPlays > (tr.lastfm_plays || 0) ||
-          adbPlays > (tr.audiodb_plays || 0) ||
-          adbListeners > (tr.audiodb_listeners || 0)
-        ) {
-          popularityUpdated++;
-        }
-      })
+          updateMultiSourceStmt.run(
+            lfmPlays,
+            adbPlays,
+            adbListeners,
+            lfmPlays,
+            adbPlays,
+            nowSec,
+            Date.now(),
+            tr.id
+          );
+          if (lfmPlays > (tr.lastfm_plays || 0)) lastfmUpdated++;
+          if (adbPlays > (tr.audiodb_plays || 0) || adbListeners > (tr.audiodb_listeners || 0)) {
+            audiodbUpdated++;
+          }
+          if (
+            lfmPlays > (tr.lastfm_plays || 0) ||
+            adbPlays > (tr.audiodb_plays || 0) ||
+            adbListeners > (tr.audiodb_listeners || 0)
+          ) {
+            popularityUpdated++;
+          }
+        })
+      );
+
+      broadcastProgress({
+        phase: 'popularity',
+        processed: Math.min(tracksToHydrate.length, i + CONCURRENCY),
+        total: tracksToHydrate.length,
+        currentFile: `Hydrating Last.fm & TheAudioDB plays (${Math.min(
+          tracksToHydrate.length,
+          i + CONCURRENCY
+        )}/${tracksToHydrate.length})`,
+      });
+      await sleepCancelable(step3DelayMs);
+    }
+
+    const norm = recalculateArtistPopularityScores();
+    rebuildGenreMatrix();
+
+    broadcastProgress(
+      {
+        running: false,
+        phase: 'done',
+        processed: artistsToSync.length,
+        total: artistsToSync.length,
+        currentFile: `Updated ${popularityUpdated} tracks across ${norm.artistsUpdated} artists.`,
+      },
+      true
+    );
+    broadcastBatchCommitted();
+
+    logger.info(
+      'LIBRARY',
+      `Multi-provider popularity sync finished: ${mbidsResolved} MBIDs (${lidarrArtistsMatched} Lidarr, ${mbArtistsMatched} MusicBrainz, ${albumMbidsResolved} album RG), ${popularityUpdated} listen counts updated, ${artistsUnresolved} unresolved artist(s), ${norm.artistsUpdated} artists normalized.`,
+      {
+        tracksChecked: totalTracksCount,
+        tracksWithMbid: tracksWithMbidRows,
+        tracksMissingMbid: tracksMissingMbidRows,
+        artistsAttempted: artistsToSync.length,
+        lidarrArtistsMatched,
+        mbArtistsMatched,
+        artistsUnresolved,
+        albumMbidsResolved,
+        mbidsResolved,
+        popularityUpdated,
+        lbBatchHits,
+        lbBatchZeroHits,
+        lbRouterDrops,
+        titleNormMisses,
+        lastfmUpdated,
+        audiodbUpdated,
+        artistsNormalized: norm.artistsUpdated,
+      },
+      Date.now() - start,
+      'hydration'
     );
 
-    broadcastProgress({
-      phase: 'popularity',
-      processed: Math.min(tracksToHydrate.length, i + CONCURRENCY),
-      total: tracksToHydrate.length,
-      currentFile: `Hydrating Last.fm & TheAudioDB plays (${Math.min(
-        tracksToHydrate.length,
-        i + CONCURRENCY
-      )}/${tracksToHydrate.length})`,
-    });
-    await new Promise((r) => setTimeout(r, step3DelayMs));
+    return {
+      tracksChecked: totalTracksCount,
+      mbidsResolved,
+      popularityUpdated,
+      artistsNormalized: norm.artistsUpdated,
+    };
+  } finally {
+    indexerState.popularitySyncRunning = false;
+    emitHydrationProgress(
+      {
+        activeStep: resolveNextActiveStepAfterPopularity(),
+        currentItem: indexerState.hydrationPaused ? 'Paused by user' : '',
+      },
+      true
+    );
   }
-
-  const norm = recalculateArtistPopularityScores();
-  rebuildGenreMatrix();
-
-  broadcastProgress(
-    {
-      running: false,
-      phase: 'done',
-      processed: artistsToSync.length,
-      total: artistsToSync.length,
-      currentFile: `Updated ${popularityUpdated} tracks across ${norm.artistsUpdated} artists.`,
-    },
-    true
-  );
-  broadcastBatchCommitted();
-
-  logger.info(
-    'LIBRARY',
-    `Multi-provider popularity sync finished: ${mbidsResolved} MBIDs resolved, ${popularityUpdated} listen counts updated, ${norm.artistsUpdated} artists normalized.`,
-    { mbidsResolved, popularityUpdated, artistsNormalized: norm.artistsUpdated },
-    Date.now() - start,
-    'hydration'
-  );
-
-  return {
-    tracksChecked: totalTracksCount,
-    mbidsResolved,
-    popularityUpdated,
-    artistsNormalized: norm.artistsUpdated,
-  };
 }
 
 /**

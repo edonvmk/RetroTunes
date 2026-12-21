@@ -5,12 +5,16 @@ import {
   getCoreDb,
   getVideoDb,
   PlaybackDeltaUpdate,
+  switchActiveLibraryNamespace,
   TrackRow,
 } from '../db';
 import { emitRendererEvent } from '../runtimeBus';
 import {
+  getSettings,
+  normalizeConfiguredServerUrl,
   resolveEffectiveRemoteServerToken,
   resolveEffectiveRemoteServerUrl,
+  saveSettings,
 } from '../settings';
 import { logger } from '../logger';
 
@@ -45,7 +49,38 @@ interface RemoteDeltaResponse {
 
 export interface RemoteDeltaSyncOptions {
   forceFull?: boolean;
+  /**
+   * @deprecated Ignored for write safety per SPEC-004 / BUG-013.
+   * Remote delta sync never writes into the Standalone namespace.
+   */
   allowStandaloneNamespace?: boolean;
+}
+
+export interface RemoteSessionVerifyResult {
+  ok: boolean;
+  authenticated: boolean;
+  status: number;
+  serverUrl: string;
+  user?: {
+    id?: number | null;
+    username?: string;
+    displayName?: string;
+    [key: string]: unknown;
+  } | null;
+  username?: string;
+  displayName?: string;
+  roles?: unknown[];
+  isGuest?: boolean;
+  isSuperAdmin?: boolean;
+  authSource?: string;
+  permissions?: Record<string, unknown>;
+  error?: string;
+}
+
+interface NamespaceCheckResult {
+  ok: boolean;
+  activeNamespace: ReturnType<typeof getActiveLibraryNamespace>;
+  reason?: 'active_namespace_standalone' | 'server_url_mismatch' | 'user_id_mismatch';
 }
 
 let activeSyncPromise: Promise<RemoteDeltaSyncResult> | null = null;
@@ -71,10 +106,219 @@ function writeSettingValue(db: ReturnType<typeof getCoreDb>, key: string, value:
   ).run(key, value);
 }
 
+/**
+ * Verifies that the active SQLite library namespace is an isolated `remote` mirror
+ * matching `targetServerUrl` (and optional `expectedUserId`) before any mirror write.
+ * @param targetServerUrl Normalized or raw remote rTunes-Server URL being synced.
+ * @param expectedUserId Optional user ID captured at sync start to block cross-user writes mid-flight.
+ * @returns Match status, snapshot of active namespace, and failure reason when mismatched.
+ * @calledBy assertRemoteMirrorNamespace, runSyncDeltaInternal
+ * @calls getActiveLibraryNamespace, normalizeConfiguredServerUrl
+ */
+function checkRemoteMirrorNamespace(
+  targetServerUrl: string,
+  expectedUserId?: number | null
+): NamespaceCheckResult {
+  const activeNamespace = getActiveLibraryNamespace();
+  if (activeNamespace.kind !== 'remote') {
+    return {
+      ok: false,
+      activeNamespace,
+      reason: 'active_namespace_standalone',
+    };
+  }
+  const normalizedActive = normalizeConfiguredServerUrl(activeNamespace.serverUrl);
+  const normalizedTarget = normalizeConfiguredServerUrl(targetServerUrl);
+  if (!normalizedActive || !normalizedTarget || normalizedActive !== normalizedTarget) {
+    return {
+      ok: false,
+      activeNamespace,
+      reason: 'server_url_mismatch',
+    };
+  }
+  if (expectedUserId !== undefined && activeNamespace.userId !== expectedUserId) {
+    return {
+      ok: false,
+      activeNamespace,
+      reason: 'user_id_mismatch',
+    };
+  }
+  return { ok: true, activeNamespace };
+}
+
+/**
+ * Logs a structured `SYSTEM [sync]` warning when a remote mirror write is aborted
+ * due to standalone or mismatched namespace isolation.
+ * @param action Internal sync step that was aborted.
+ * @param targetServerUrl Remote server URL targeted by the aborted operation.
+ * @param check Result returned by `checkRemoteMirrorNamespace`.
+ * @param expectedUserId Optional user ID expected by the in-flight sync.
+ * @returns void
+ * @calledBy assertRemoteMirrorNamespace, runSyncDeltaInternal
+ * @calls logger.warn, normalizeConfiguredServerUrl
+ */
+function warnNamespaceAbort(
+  action: string,
+  targetServerUrl: string,
+  check: NamespaceCheckResult,
+  expectedUserId?: number | null
+): void {
+  logger.warn(
+    'SYSTEM',
+    `Aborting remote mirror operation (${action}): active library namespace is ${check.activeNamespace.kind} (${check.reason || 'mismatch'}); refusing to pollute Standalone or mismatched databases.`,
+    {
+      action,
+      serverUrl: normalizeConfiguredServerUrl(targetServerUrl) || targetServerUrl,
+      activeNamespaceKind: check.activeNamespace.kind,
+      reason: check.reason,
+      ...(check.activeNamespace.kind === 'remote'
+        ? {
+            activeNamespaceServerUrl: normalizeConfiguredServerUrl(check.activeNamespace.serverUrl),
+            activeUserId: check.activeNamespace.userId,
+          }
+        : {}),
+      ...(expectedUserId !== undefined ? { expectedUserId } : {}),
+    },
+    undefined,
+    'sync'
+  );
+}
+
+/**
+ * Checks that the active namespace matches the target remote mirror and logs a warning if aborted.
+ * @param action Internal sync step label for diagnostic logs.
+ * @param targetServerUrl Target remote rTunes-Server URL.
+ * @param expectedUserId Optional user ID captured at sync start.
+ * @returns `true` if mirror writes are permitted, `false` if they must be aborted immediately.
+ * @calledBy applyCoreAuxiliarySnapshot, applyVideoAuxiliarySnapshot, runSyncDeltaInternal
+ * @calls checkRemoteMirrorNamespace, warnNamespaceAbort
+ */
+function assertRemoteMirrorNamespace(
+  action: string,
+  targetServerUrl: string,
+  expectedUserId?: number | null
+): boolean {
+  const check = checkRemoteMirrorNamespace(targetServerUrl, expectedUserId);
+  if (!check.ok) {
+    warnNamespaceAbort(action, targetServerUrl, check, expectedUserId);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Handles an HTTP 401 (expired or revoked session) from a remote rTunes-Server endpoint per SPEC-004:
+ * switches the active DB namespace back to `'standalone'` first (so `clientSource === 'local'`
+ * is never observed while `coreDbInstance` still points at a remote mirror), then purges
+ * `remoteServerToken`, preserves normalized `dockerServerUrl`, sets `clientSource: 'local'`,
+ * logs a structured warning without secrets, and emits `auth:sessionExpired` (plus `library:updated`
+ * if the active namespace actually switched).
+ * @param serverUrl Remote server URL that returned HTTP 401.
+ * @param endpoint Remote endpoint path (e.g. `/api/sync/delta`, `/api/sync/playback`, `/api/auth/me`).
+ * @param status HTTP status code (401).
+ * @param explicitAuthToken Optional caller-supplied token override (skips purging if it differs from stored token).
+ * @returns `true` if the stored local remote session was purged and reset to standalone.
+ * @calledBy runSyncDeltaInternal, remoteServerProvider.pushPlaybackToRemoteServer, remoteServerProvider.verifyRemoteSession
+ * @calls getSettings, normalizeConfiguredServerUrl, getActiveLibraryNamespace, switchActiveLibraryNamespace, saveSettings, bumpLibraryRevision, emitRendererEvent, logger.warn, logger.error
+ */
+function handleRemoteSessionExpired(
+  serverUrl: string,
+  endpoint: string,
+  status: number,
+  explicitAuthToken?: string
+): boolean {
+  const base = normalizeConfiguredServerUrl(serverUrl);
+  const storedSettings = getSettings();
+  const configuredUrl = normalizeConfiguredServerUrl(storedSettings.dockerServerUrl);
+  const storedToken = (storedSettings.remoteServerToken || '').trim();
+  const activeNs = getActiveLibraryNamespace();
+  const matchesActiveNs =
+    activeNs.kind === 'remote' && normalizeConfiguredServerUrl(activeNs.serverUrl) === base;
+  const matchesConfiguredServer = !configuredUrl || configuredUrl === base;
+  const trimmedExplicit = typeof explicitAuthToken === 'string' ? explicitAuthToken.trim() : '';
+  const usesStoredToken = !trimmedExplicit || trimmedExplicit === storedToken;
+  const shouldPurgeLocalSession =
+    Boolean(base) && (matchesConfiguredServer || matchesActiveNs) && usesStoredToken;
+
+  if (!shouldPurgeLocalSession) {
+    logger.warn(
+      'SYSTEM',
+      `Remote request to ${endpoint} returned HTTP ${status}; skipping local session purge because target or token does not match the active remote session.`,
+      {
+        serverUrl: base,
+        endpoint,
+        status,
+        matchesConfiguredServer,
+        matchesActiveNs,
+        usesStoredToken,
+        activeNamespaceKind: activeNs.kind,
+      },
+      undefined,
+      'sync'
+    );
+    return false;
+  }
+
+  let switchedToStandalone = false;
+  try {
+    const nsRes = switchActiveLibraryNamespace({ kind: 'standalone' });
+    switchedToStandalone = nsRes.switched;
+  } catch (nsErr) {
+    logger.error(
+      'SYSTEM',
+      'Failed to switch active library namespace to standalone after remote HTTP 401.',
+      { serverUrl: base, endpoint, status, error: String(nsErr) },
+      undefined,
+      'sync'
+    );
+  }
+
+  saveSettings({
+    remoteServerToken: '',
+    clientSource: 'local',
+    ...(base ? { dockerServerUrl: base } : {}),
+  });
+
+  logger.warn(
+    'SYSTEM',
+    `Remote session expired or revoked (HTTP ${status}) on ${endpoint}; purged token, preserved server URL, switched clientSource to local and namespace to standalone.`,
+    {
+      serverUrl: base,
+      endpoint,
+      status,
+      previousNamespaceKind: activeNs.kind,
+      activeNamespaceKind: getActiveLibraryNamespace().kind,
+      switchedToStandalone,
+      clientSource: 'local',
+      tokenPurged: true,
+    },
+    undefined,
+    'sync'
+  );
+
+  if (switchedToStandalone) {
+    bumpLibraryRevision();
+    emitRendererEvent('library:updated', { source: 'auth-session-expired' });
+  }
+
+  emitRendererEvent('auth:sessionExpired', {
+    serverUrl: base,
+    status,
+    endpoint,
+  });
+
+  return true;
+}
+
 function applyCoreAuxiliarySnapshot(
   db: ReturnType<typeof getCoreDb>,
-  aux: DeltaSyncAuxiliaryPayload
+  aux: DeltaSyncAuxiliaryPayload,
+  targetServerUrl: string,
+  expectedUserId: number | null
 ): boolean {
+  if (!assertRemoteMirrorNamespace('applyCoreAuxiliarySnapshot', targetServerUrl, expectedUserId)) {
+    return false;
+  }
   let changed = false;
 
   // 1. Subgenre affinity matrix
@@ -207,7 +451,14 @@ function applyCoreAuxiliarySnapshot(
   return changed;
 }
 
-function applyVideoAuxiliarySnapshot(aux: DeltaSyncAuxiliaryPayload): boolean {
+function applyVideoAuxiliarySnapshot(
+  aux: DeltaSyncAuxiliaryPayload,
+  targetServerUrl: string,
+  expectedUserId: number | null
+): boolean {
+  if (!assertRemoteMirrorNamespace('applyVideoAuxiliarySnapshot', targetServerUrl, expectedUserId)) {
+    return false;
+  }
   const videoDb = getVideoDb();
   let changed = false;
 
@@ -458,25 +709,29 @@ async function runSyncDeltaInternal(
   if (!base) {
     throw new Error('No remote rTunes-Server URL configured.');
   }
-  const activeNamespace = getActiveLibraryNamespace();
-  if (activeNamespace.kind === 'standalone' && !options?.allowStandaloneNamespace) {
-    logger.warn(
-      'SYSTEM',
-      'Remote delta sync invoked while active library namespace is standalone; switch to an isolated remote mirror namespace to avoid polluting standalone data.',
-      {
-        serverUrl: base,
-        activeNamespaceKind: activeNamespace.kind,
-      },
-      undefined,
-      'sync'
-    );
+  const initialNsCheck = checkRemoteMirrorNamespace(base);
+  if (!initialNsCheck.ok) {
+    warnNamespaceAbort('runSyncDeltaInternal:entry', base, initialNsCheck);
+    return {
+      ok: false,
+      previousRev: 0,
+      currentRev: 0,
+      upsertedCount: 0,
+      deletedCount: 0,
+    };
   }
+  const expectedUserId =
+    initialNsCheck.activeNamespace.kind === 'remote'
+      ? initialNsCheck.activeNamespace.userId
+      : null;
+
   const token = resolveEffectiveRemoteServerToken(authToken);
   const authHeaders: Record<string, string> = token
     ? { Authorization: `Bearer ${token}` }
     : {};
   const db = getCoreDb();
   let touchedSyncFlag = false;
+  let abortedByNamespace = false;
 
   const previousRev = Number(readSettingValue(db, 'remote_sync_rev')) || 0;
   const savedServerUrl = readSettingValue(db, 'remote_sync_server_url');
@@ -616,19 +871,8 @@ async function runSyncDeltaInternal(
       });
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
-          logger.warn(
-            'SYSTEM',
-            `Remote delta sync rejected with HTTP ${res.status}; aborting without mutating local database.`,
-            {
-              serverUrl: base,
-              status: res.status,
-              activeNamespaceKind: activeNamespace.kind,
-              sinceRev,
-            },
-            undefined,
-            'sync'
-          );
           if (res.status === 401) {
+            handleRemoteSessionExpired(base, '/api/sync/delta', 401, authToken);
             const err = new Error(
               'Delta sync failed (HTTP 401: remote server authentication required — run "cli client login" or sign in).'
             ) as Error & { status?: number; code?: string };
@@ -636,6 +880,18 @@ async function runSyncDeltaInternal(
             err.code = 'AUTH_REQUIRED';
             throw err;
           }
+          logger.warn(
+            'SYSTEM',
+            `Remote delta sync rejected with HTTP ${res.status}; aborting without mutating local database.`,
+            {
+              serverUrl: base,
+              status: res.status,
+              activeNamespaceKind: getActiveLibraryNamespace().kind,
+              sinceRev,
+            },
+            undefined,
+            'sync'
+          );
         }
         throw new Error(`Delta sync failed (HTTP ${res.status})`);
       }
@@ -654,12 +910,19 @@ async function runSyncDeltaInternal(
         ((batch.server_db_id && savedDbId && batch.server_db_id !== savedDbId) ||
           (typeof batch.current_rev === 'number' && batch.current_rev < previousRev))
       ) {
-        logger.info('SYSTEM', 'Server DB reset or switched; escalating to full mirror reconciliation.', {
-          previousRev,
-          serverCurrentRev: batch.current_rev,
-          savedDbId,
-          serverDbId: batch.server_db_id,
-        });
+        logger.info(
+          'SYSTEM',
+          'Server DB reset or switched; escalating to full mirror reconciliation.',
+          {
+            serverUrl: base,
+            previousRev,
+            serverCurrentRev: batch.current_rev,
+            savedDbId,
+            serverDbId: batch.server_db_id,
+          },
+          undefined,
+          'sync'
+        );
         isFullReconcile = true;
         sinceRev = 0;
         latestRev = 0;
@@ -668,6 +931,11 @@ async function runSyncDeltaInternal(
       }
       isFirstPage = false;
       latestRev = Math.max(latestRev, batch.current_rev || 0);
+
+      if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:applyTrackBatch', base, expectedUserId)) {
+        abortedByNamespace = true;
+        return { serverTotalTracks, lastAuxiliary, seenServerUids };
+      }
 
       let batchMaxRev = sinceRev;
       const applyTx = db.transaction(() => {
@@ -749,16 +1017,27 @@ async function runSyncDeltaInternal(
 
       const rawHasMore = Boolean(batch.has_more);
       if (rawHasMore && batchMaxRev <= sinceRev) {
-        logger.warn('SYSTEM', 'Remote delta page did not advance sync_rev; stopping pagination.', {
-          sinceRev,
-          batchMaxRev,
-          upsertedInPage: batch.upserted?.length || 0,
-        });
+        logger.warn(
+          'SYSTEM',
+          'Remote delta page did not advance sync_rev; stopping pagination.',
+          {
+            serverUrl: base,
+            sinceRev,
+            batchMaxRev,
+            upsertedInPage: batch.upserted?.length || 0,
+          },
+          undefined,
+          'sync'
+        );
       }
       hasMore = rawHasMore && batchMaxRev > sinceRev;
       sinceRev = hasMore ? batchMaxRev : latestRev;
 
       if (!isFullReconcile) {
+        if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:writePageRev', base, expectedUserId)) {
+          abortedByNamespace = true;
+          return { serverTotalTracks, lastAuxiliary, seenServerUids };
+        }
         writeSettingValue(db, 'remote_sync_rev', String(hasMore ? sinceRev : latestRev));
       }
 
@@ -796,22 +1075,67 @@ async function runSyncDeltaInternal(
     });
 
     let outcome = await runLoop();
+    if (abortedByNamespace) {
+      return {
+        ok: false,
+        previousRev,
+        currentRev: previousRev,
+        upsertedCount,
+        deletedCount,
+      };
+    }
 
     if (!isFullReconcile && !autoRetriedDrift && typeof outcome.serverTotalTracks === 'number') {
+      if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:driftCheck', base, expectedUserId)) {
+        abortedByNamespace = true;
+        return {
+          ok: false,
+          previousRev,
+          currentRev: previousRev,
+          upsertedCount,
+          deletedCount,
+        };
+      }
       const localCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM tracks').get() as { cnt: number };
       const localTrackCount = localCountRow?.cnt || 0;
       if (localTrackCount !== outcome.serverTotalTracks) {
-        logger.info('SYSTEM', 'Detected client/server track count drift; running full mirror reconciliation.', {
-          localTrackCount,
-          serverTotalTracks: outcome.serverTotalTracks,
-        });
+        logger.info(
+          'SYSTEM',
+          'Detected client/server track count drift; running full mirror reconciliation.',
+          {
+            serverUrl: base,
+            localTrackCount,
+            serverTotalTracks: outcome.serverTotalTracks,
+          },
+          undefined,
+          'sync'
+        );
         autoRetriedDrift = true;
         isFullReconcile = true;
         outcome = await runLoop();
+        if (abortedByNamespace) {
+          return {
+            ok: false,
+            previousRev,
+            currentRev: previousRev,
+            upsertedCount,
+            deletedCount,
+          };
+        }
       }
     }
 
     if (isFullReconcile && (outcome.seenServerUids.size > 0 || outcome.serverTotalTracks === 0)) {
+      if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:pruneTracks', base, expectedUserId)) {
+        abortedByNamespace = true;
+        return {
+          ok: false,
+          previousRev,
+          currentRev: previousRev,
+          upsertedCount,
+          deletedCount,
+        };
+      }
       const pruneTx = db.transaction(() => {
         touchedSyncFlag = true;
         setSyncFlagStmt.run('1');
@@ -833,11 +1157,21 @@ async function runSyncDeltaInternal(
     }
 
     if (outcome.lastAuxiliary) {
+      if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:applyCoreAux', base, expectedUserId)) {
+        abortedByNamespace = true;
+        return {
+          ok: false,
+          previousRev,
+          currentRev: previousRev,
+          upsertedCount,
+          deletedCount,
+        };
+      }
       const auxCoreTx = db.transaction(() => {
         touchedSyncFlag = true;
         setSyncFlagStmt.run('1');
         try {
-          if (applyCoreAuxiliarySnapshot(db, outcome.lastAuxiliary!)) {
+          if (applyCoreAuxiliarySnapshot(db, outcome.lastAuxiliary!, base, expectedUserId)) {
             auxChanged = true;
           }
         } finally {
@@ -845,9 +1179,30 @@ async function runSyncDeltaInternal(
         }
       });
       auxCoreTx();
-      if (applyVideoAuxiliarySnapshot(outcome.lastAuxiliary)) {
+      if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:applyVideoAux', base, expectedUserId)) {
+        abortedByNamespace = true;
+        return {
+          ok: false,
+          previousRev,
+          currentRev: previousRev,
+          upsertedCount,
+          deletedCount,
+        };
+      }
+      if (applyVideoAuxiliarySnapshot(outcome.lastAuxiliary, base, expectedUserId)) {
         auxChanged = true;
       }
+    }
+
+    if (!assertRemoteMirrorNamespace('runSyncDeltaInternal:writeSyncState', base, expectedUserId)) {
+      abortedByNamespace = true;
+      return {
+        ok: false,
+        previousRev,
+        currentRev: previousRev,
+        upsertedCount,
+        deletedCount,
+      };
     }
 
     writeSettingValue(db, 'remote_sync_rev', String(latestRev));
@@ -874,7 +1229,8 @@ async function runSyncDeltaInternal(
         auxChanged,
         serverTotalTracks: outcome.serverTotalTracks,
       },
-      Date.now() - startMs
+      Date.now() - startMs,
+      'sync'
     );
 
     return {
@@ -885,11 +1241,11 @@ async function runSyncDeltaInternal(
       deletedCount,
     };
   } finally {
-    if (touchedSyncFlag) {
+    if (touchedSyncFlag && checkRemoteMirrorNamespace(base, expectedUserId).ok) {
       try {
         setSyncFlagStmt.run('0');
       } catch {
-        // ignore
+        // ignore if handle closed concurrently during namespace switch
       }
     }
     emitRendererEvent('indexer:progress', {
@@ -929,11 +1285,97 @@ export const remoteServerProvider = {
   },
 
   /**
+   * Verifies the remote rTunes-Server session via `GET /api/auth/me`.
+   * On HTTP 401, triggers SPEC-004 cleanup (purges `remoteServerToken`, preserves `dockerServerUrl`,
+   * sets `clientSource: 'local'`, switches namespace to `'standalone'`, and emits `auth:sessionExpired`).
+   * @param serverUrl Optional remote server URL override.
+   * @param authToken Optional auth token override.
+   * @returns Verification outcome without exposing any raw bearer token.
+   * @calledBy electron/main.ts
+   * @calls resolveEffectiveRemoteServerUrl, resolveEffectiveRemoteServerToken, handleRemoteSessionExpired
+   */
+  async verifyRemoteSession(
+    serverUrl?: string,
+    authToken?: string
+  ): Promise<RemoteSessionVerifyResult> {
+    const base = resolveEffectiveRemoteServerUrl(serverUrl);
+    if (!base) {
+      return {
+        ok: false,
+        authenticated: false,
+        status: 0,
+        serverUrl: '',
+        error: 'No remote rTunes-Server URL configured.',
+      };
+    }
+    const token = resolveEffectiveRemoteServerToken(authToken);
+    const res = await fetch(`${base}/api/auth/me`, {
+      method: 'GET',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        handleRemoteSessionExpired(base, '/api/auth/me', 401, authToken);
+        return {
+          ok: false,
+          authenticated: false,
+          status: 401,
+          serverUrl: base,
+          error: 'Remote session expired or revoked (HTTP 401).',
+        };
+      }
+      logger.warn(
+        'SYSTEM',
+        `Remote session verification returned HTTP ${res.status}.`,
+        {
+          serverUrl: base,
+          endpoint: '/api/auth/me',
+          status: res.status,
+          activeNamespaceKind: getActiveLibraryNamespace().kind,
+        },
+        undefined,
+        'sync'
+      );
+      return {
+        ok: false,
+        authenticated: false,
+        status: res.status,
+        serverUrl: base,
+        error: `Session verification failed (HTTP ${res.status})`,
+      };
+    }
+    const data = (await res.json().catch(() => ({}))) as Omit<
+      RemoteSessionVerifyResult,
+      'ok' | 'authenticated' | 'status' | 'serverUrl'
+    >;
+    return {
+      ok: true,
+      authenticated: true,
+      status: res.status,
+      serverUrl: base,
+      user: data.user ?? null,
+      username: data.username,
+      displayName: data.displayName,
+      roles: data.roles,
+      isGuest: data.isGuest,
+      isSuperAdmin: data.isSuperAdmin,
+      authSource: data.authSource,
+      permissions: data.permissions,
+    };
+  },
+
+  /**
    * Pulls incremental track/playlist/video deltas from the configured remote rTunes-Server.
-   * Warns if called while on the `standalone` namespace unless `options.allowStandaloneNamespace`
-   * is true, and aborts without writing on HTTP 401/403 auth rejection.
-   * @calledBy electron/main.ts, electron/rpc/library.ts, electron/rpc/settingsFields.ts, electron/cli/client.ts
-   * @calls getActiveLibraryNamespace, getCoreDb, getVideoDb, bumpLibraryRevision, resolveEffectiveRemoteServerUrl, resolveEffectiveRemoteServerToken
+   * Strictly requires the active SQLite namespace to be an isolated `remote` mirror matching
+   * `serverUrl` (aborts with a warning log if on `'standalone'` or a mismatched server/user),
+   * and triggers SPEC-004 session-expiry cleanup on HTTP 401.
+   * @param serverUrl Optional remote server URL override.
+   * @param authToken Optional bearer token override.
+   * @param options Optional sync controls (`forceFull`; `allowStandaloneNamespace` is ignored).
+   * @returns Summary of applied delta counts and server revisions.
+   * @calledBy electron/main.ts, electron/rpc/library.ts, electron/rpc/settingsFields.ts, electron/rpc/playback.ts, electron/cli/client.ts
+   * @calls runSyncDeltaInternal, checkRemoteMirrorNamespace, handleRemoteSessionExpired, getCoreDb, getVideoDb, bumpLibraryRevision, resolveEffectiveRemoteServerUrl, resolveEffectiveRemoteServerToken
    */
   async syncDeltaFromRemoteServer(
     serverUrl?: string,
@@ -973,12 +1415,25 @@ export const remoteServerProvider = {
     return activeSyncPromise;
   },
 
+  /**
+   * Pushes local playback delta updates to the remote rTunes-Server.
+   * Triggers SPEC-004 session-expiry cleanup on HTTP 401 without logging tokens or headers.
+   * @param serverUrl Remote server URL target.
+   * @param updates Playback delta update records to push.
+   * @param authToken Optional bearer token override.
+   * @returns Server acknowledgement with `current_rev` and `applied` count.
+   * @calledBy electron/rpc/playback.ts
+   * @calls resolveEffectiveRemoteServerUrl, resolveEffectiveRemoteServerToken, handleRemoteSessionExpired
+   */
   async pushPlaybackToRemoteServer(
     serverUrl: string,
     updates: PlaybackDeltaUpdate[],
     authToken?: string
   ): Promise<{ ok: boolean; current_rev: number; applied: number }> {
     const base = resolveEffectiveRemoteServerUrl(serverUrl);
+    if (!base) {
+      throw new Error('No remote rTunes-Server URL configured.');
+    }
     const token = resolveEffectiveRemoteServerToken(authToken);
     const res = await fetch(`${base}/api/sync/playback`, {
       method: 'POST',
@@ -987,17 +1442,12 @@ export const remoteServerProvider = {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ updates }),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
-        logger.warn(
-          'SYSTEM',
-          `Remote playback sync rejected with HTTP ${res.status}.`,
-          { serverUrl: base, status: res.status, updateCount: updates.length },
-          undefined,
-          'sync'
-        );
         if (res.status === 401) {
+          handleRemoteSessionExpired(base, '/api/sync/playback', 401, authToken);
           const err = new Error(
             'Playback sync failed (HTTP 401: remote server authentication required — run "cli client login" or sign in).'
           ) as Error & { status?: number; code?: string };
@@ -1005,6 +1455,13 @@ export const remoteServerProvider = {
           err.code = 'AUTH_REQUIRED';
           throw err;
         }
+        logger.warn(
+          'SYSTEM',
+          `Remote playback sync rejected with HTTP ${res.status}.`,
+          { serverUrl: base, status: res.status, updateCount: updates.length },
+          undefined,
+          'sync'
+        );
       }
       throw new Error(`Playback sync failed (HTTP ${res.status})`);
     }

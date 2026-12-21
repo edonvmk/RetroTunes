@@ -17,6 +17,9 @@ export {
 export {
   isRemoteClientSettings,
   triggerBackgroundRemoteSync,
+  parseVerifiedRemoteUserId,
+  activateRemoteSession,
+  clearRemoteSessionToStandalone,
   type RemoteAuthRpcAction,
   handleRemoteAuthRpcAction,
 } from './settingsFields';

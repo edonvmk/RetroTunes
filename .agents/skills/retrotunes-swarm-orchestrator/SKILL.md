@@ -7,6 +7,17 @@ description: Decomposes multi-file RetroTunes Passes, Features, Bugs, or multi-a
 
 You are the **Swarm Coordinator** for **RetroTunes (`rTunes`)**. Parallel coding agents fail when two agents edit the same file (especially large hub files like `src/App.tsx`, `src/components/PreferencesModal.tsx`, `electron/rpcHandlers.ts`, `electron/server.ts`, `electron/db.ts`, or `electron/cli.ts`), or when one engine changes a contract without telling the engine that consumes it. Your primary directives are **Engine-aligned file ownership**, **active cross-engine communication**, and **preserving how the app actually feels to use**.
 
+## Spawning Workers (MUST appear in the `/swarm` menu)
+
+Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. When this skill is invoked (e.g. `/retrotunes-swarm-orchestrator` or "run the swarm"), that counts as an explicit swarm request, so use the native **`swarm`** tool:
+
+1. `swarm` → `title`: short name for the Pass (e.g. `ACB-PASS 2 Wiring Repair`).
+2. For each worker, `swarm` → `add` with `name` (`eng-10`, `eng-14`, `producer`, ...), the full brief (engine, tickets, exclusive file lock, forbidden files, peer contacts, return report) and `workspace: "share"` for workers that edit files. `producer` is read-only, so leave it on `inherit`.
+3. Load the `swarm_pane` skill and write `plan.json` after the workers are added (goal, per-worker tasks, threads grouped by outcome). Rewrite it whenever workers are added or work moves.
+4. Peers message each other by roster name (`send_message` / board `@eng-##`). The Coordinator relays `USER_QUESTION`s via `ask_question`.
+5. Use `swarm` → `status` to monitor. Never `kill` a worker before its `share` workspace is merged. Call `kill` only after its work is integrated.
+6. Fall back to `invoke_subagent` only for one-off read-only research outside a swarm.
+
 ## Swarm Decomposition Rules
 
 1. **Engine-Linked Swarm Topology (Replace Per-Ticket Workers):**

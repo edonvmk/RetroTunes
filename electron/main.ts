@@ -46,6 +46,9 @@ import {
   registerCoreRpcHandlers,
   handleRemoteAuthRpcAction,
   triggerBackgroundRemoteSync,
+  parseVerifiedRemoteUserId,
+  activateRemoteSession,
+  clearRemoteSessionToStandalone,
   RpcHandlerFn,
 } from './rpcHandlers';
 import { startUnifiedHttpServer, bootHeadlessServer } from './server';
@@ -196,9 +199,21 @@ function registerAllHandlers() {
 
   // --- Settings save triggers live LAN host server start/stop + watcher reconciliation ---
   registerChannel('settings:save', (partial) => {
-    const prevMode = getSettings().appMode;
+    const prevSettings = getSettings();
+    const prevMode = prevSettings.appMode;
+    const prevSource = prevSettings.clientSource;
     const sanitizedPartial = { ...(partial || {}) };
     delete sanitizedPartial.remoteServerToken;
+    if (prevSource === 'remote' && sanitizedPartial.clientSource === 'local') {
+      clearRemoteSessionToStandalone({
+        serverUrl:
+          typeof sanitizedPartial.dockerServerUrl === 'string'
+            ? sanitizedPartial.dockerServerUrl
+            : prevSettings.dockerServerUrl,
+        reason: 'settings-switch-local',
+        source: 'main:settings-save',
+      });
+    }
     const saved = saveSettings(sanitizedPartial);
     const zoomFactor = Math.min(1.75, Math.max(0.75, Number(saved.uiScale) || 1));
     for (const w of BrowserWindow.getAllWindows()) {
@@ -221,7 +236,7 @@ function registerAllHandlers() {
         }
       }
     }
-    return redactSettingsForCaller(saved, getCallerContext());
+    return redactSettingsForCaller(getSettings(), getCallerContext());
   });
 
   // --- Desktop Remote Auth (SPEC-004: NEVER return raw remoteServerToken to renderer) ---
@@ -548,15 +563,71 @@ app.whenReady().then(async () => {
     reconcileBackgroundWatchers(initialSettings.appMode);
     await autoMountSharesOnStartup().catch(() => {});
     const activeSettings = getSettings();
-    const isRemoteClient =
+    let isRemoteClient =
       activeSettings.appMode === 'client' && activeSettings.clientSource === 'remote';
     const remoteUrl = isRemoteClient
       ? resolveEffectiveRemoteServerUrl(activeSettings.dockerServerUrl)
       : resolveEffectiveRemoteServerUrl(process.env.RTUNES_SERVER_URL);
-    if (remoteUrl && BrowserWindow.getAllWindows().length === 0) {
-      void remoteServerProvider.syncDeltaFromRemoteServer(remoteUrl).catch((err) => {
-        logger.warn('SYSTEM', 'Initial remote delta sync skipped', { error: String(err) });
-      });
+    if (isRemoteClient) {
+      const token = resolveEffectiveRemoteServerToken();
+      if (!remoteUrl || !token) {
+        clearRemoteSessionToStandalone({
+          serverUrl: remoteUrl,
+          reason: 'boot-missing-token',
+          source: 'main:boot',
+        });
+        isRemoteClient = false;
+      } else {
+        try {
+          const verified = await remoteServerProvider.verifyRemoteSession(remoteUrl, token);
+          const verifiedUserId = verified.authenticated
+            ? parseVerifiedRemoteUserId(verified.user)
+            : null;
+          if (verified.authenticated && verifiedUserId !== null) {
+            activateRemoteSession({
+              serverUrl: remoteUrl,
+              token,
+              userId: verifiedUserId,
+              source: 'main:boot',
+              triggerSync: BrowserWindow.getAllWindows().length === 0,
+            });
+          } else {
+            clearRemoteSessionToStandalone({
+              serverUrl: remoteUrl,
+              reason: verified.status === 401 ? 'boot-http-401' : 'boot-unverified',
+              source: 'main:boot',
+            });
+            emitRendererEvent('auth:sessionExpired', {
+              serverUrl: remoteUrl,
+              status: verified.status || 401,
+              endpoint: '/api/auth/me',
+            });
+            isRemoteClient = false;
+          }
+        } catch (err) {
+          logger.warn(
+            'AUTH_OIDC',
+            'Remote session verification unavailable at boot; isolating into Standalone Mode.',
+            { serverUrl: remoteUrl, error: String(err) },
+            undefined,
+            'remote_auth'
+          );
+          clearRemoteSessionToStandalone({
+            serverUrl: remoteUrl,
+            reason: 'boot-verify-error',
+            source: 'main:boot',
+          });
+          isRemoteClient = false;
+        }
+      }
+    } else if (remoteUrl && BrowserWindow.getAllWindows().length === 0) {
+      logger.debug(
+        'SYSTEM',
+        'Skipped unauthenticated remote delta sync at boot (not signed into remote namespace).',
+        { serverUrl: remoteUrl },
+        undefined,
+        'sync'
+      );
     }
     if (hasPendingIndexCheckpoint() && !isRemoteClient) {
       logger.info('LIBRARY', 'Detected interrupted library scan/rebuild checkpoint; resuming automatically...', undefined, undefined, 'scanner');

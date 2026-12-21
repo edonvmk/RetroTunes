@@ -1,10 +1,14 @@
 import { initDatabase } from '../db';
 import {
-  saveSettings,
   normalizeConfiguredServerUrl,
   resolveEffectiveRemoteServerUrl,
   resolveEffectiveRemoteServerToken,
 } from '../settings';
+import {
+  activateRemoteSession,
+  clearRemoteSessionToStandalone,
+  parseVerifiedRemoteUserId,
+} from '../rpc/settingsFields';
 import { remoteServerProvider } from '../providers/remoteServer';
 import { out } from './shared';
 
@@ -37,11 +41,16 @@ export async function cmdClient(
     if (!res.ok || !json.ok || !json.token) {
       throw new Error(json.error || `Login failed (HTTP ${res.status})`);
     }
-    saveSettings({
-      clientSource: 'remote',
-      dockerServerUrl: serverUrl,
-      remoteServerToken: json.token,
-      hasCompletedOnboarding: true,
+    const verifiedUserId = parseVerifiedRemoteUserId(json.user);
+    if (verifiedUserId === null) {
+      throw new Error('Server login response did not include a verified numeric user ID.');
+    }
+    activateRemoteSession({
+      serverUrl,
+      token: json.token,
+      userId: verifiedUserId,
+      source: 'cli:login',
+      triggerSync: false,
     });
     out(
       {
@@ -73,7 +82,11 @@ export async function cmdClient(
         // ignore network errors on logout
       }
     }
-    saveSettings({ remoteServerToken: '' });
+    clearRemoteSessionToStandalone({
+      serverUrl: serverUrl || undefined,
+      reason: 'cli-logout',
+      source: 'cli:logout',
+    });
     out({ ok: true, serverUrl: serverUrl || null, tokenCleared: true }, asJson);
     return 0;
   }
@@ -88,6 +101,20 @@ export async function cmdClient(
     const token = resolveEffectiveRemoteServerToken(
       typeof flags.token === 'string' ? flags.token : undefined
     );
+    const verified = await remoteServerProvider.verifyRemoteSession(serverUrl, token);
+    const verifiedUserId = verified.authenticated
+      ? parseVerifiedRemoteUserId(verified.user)
+      : null;
+    if (!verified.authenticated || verifiedUserId === null) {
+      throw new Error(verified.error || 'Remote session could not be verified before sync.');
+    }
+    activateRemoteSession({
+      serverUrl,
+      token,
+      userId: verifiedUserId,
+      source: 'cli:sync',
+      triggerSync: false,
+    });
     const syncRes = await remoteServerProvider.syncDeltaFromRemoteServer(serverUrl, token);
     out({ ...syncRes, serverUrl }, asJson);
     return 0;

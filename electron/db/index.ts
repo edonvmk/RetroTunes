@@ -23,6 +23,7 @@ export interface TrackRow {
   format: string;
   cover_art_path: string | null;
   lrc_path: string | null;
+  lyrics_last_checked_at?: number | null;
   mbid_recording: string | null;
   mbid_artist: string | null;
   mbid_release?: string | null;
@@ -39,6 +40,7 @@ export interface TrackRow {
   audiodb_listeners?: number;
   combined_global_plays?: number;
   popularity_updated_at?: number;
+  popularity_last_checked_at?: number | null;
   artist_top_track_plays?: number;
   artist_total_plays?: number;
   artist_median_listen_count: number;

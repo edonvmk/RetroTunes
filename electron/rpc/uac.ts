@@ -2,11 +2,14 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { emitRendererEvent } from '../runtimeBus';
-import { getStoreDb } from '../db';
+import { getActiveLibraryNamespace, getStoreDb } from '../db';
 import {
   getSettings,
   saveSettings,
   normalizeConfiguredServerUrl,
+  resolveEffectiveRemoteServerUrl,
+  resolveEffectiveRemoteServerToken,
+  isServerProfile,
   verifyLocalPin,
   getStoredLocalPinHash,
 } from '../settings';
@@ -70,8 +73,14 @@ import {
   StoreRoleKey,
   StoreConfiguratorState,
 } from '../servarrEngine';
+import { logger } from '../logger';
 import { RpcRegisterFn } from './permissions';
-import { handleRemoteAuthRpcAction, triggerBackgroundRemoteSync } from './settingsFields';
+import {
+  activateRemoteSession,
+  clearRemoteSessionToStandalone,
+  handleRemoteAuthRpcAction,
+  parseVerifiedRemoteUserId,
+} from './settingsFields';
 
 /**
  * Item shape returned by `store:listMyRequests` for `DownloadsQueue.tsx`.
@@ -119,17 +128,82 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
     }
     return serverAuth();
   });
-  registerChannel('auth:setRemoteToken', (token: string | null, serverUrl?: string) => {
+  registerChannel('auth:setRemoteToken', async (token: string | null, serverUrl?: string) => {
+    if (isServerProfile(getSettings().appMode)) {
+      throw new ForbiddenError('Remote client token management is disabled in server mode.');
+    }
     const cleanedToken = (token || '').trim();
     const cleanedUrl = normalizeConfiguredServerUrl(serverUrl);
-    const saved = saveSettings({
-      remoteServerToken: cleanedToken,
-      ...(cleanedUrl ? { dockerServerUrl: cleanedUrl, clientSource: 'remote' } : {}),
-    });
-    if (cleanedToken) {
-      triggerBackgroundRemoteSync(saved);
+    if (!cleanedToken) {
+      clearRemoteSessionToStandalone({
+        serverUrl: cleanedUrl || undefined,
+        reason: 'token_cleared',
+        source: 'auth:setRemoteToken',
+      });
+      return { ok: true };
     }
-    return { ok: true };
+
+    const targetUrl = cleanedUrl || resolveEffectiveRemoteServerUrl();
+    if (!targetUrl) {
+      return { ok: false, error: 'Missing remote server URL.' };
+    }
+
+    // Avoid redundant /api/auth/me round-trips and duplicate syncs when bridge.ts mirrors
+    // the exact session token immediately after auth:login / auth:pinLogin.
+    const existingToken = resolveEffectiveRemoteServerToken();
+    const activeNs = getActiveLibraryNamespace();
+    if (
+      existingToken === cleanedToken &&
+      activeNs.kind === 'remote' &&
+      normalizeConfiguredServerUrl(activeNs.serverUrl) === targetUrl
+    ) {
+      return { ok: true, skipped: true };
+    }
+
+    try {
+      const res = await fetch(`${targetUrl}/api/auth/me`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${cleanedToken}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearRemoteSessionToStandalone({
+          serverUrl: targetUrl,
+          reason: `auth_me_http_${res.status}`,
+          source: 'auth:setRemoteToken',
+        });
+        return { ok: false, error: `Remote token rejected (HTTP ${res.status}).` };
+      }
+      if (!res.ok) {
+        logger.warn(
+          'AUTH_OIDC',
+          'Failed to verify remote token via /api/auth/me; leaving active namespace unchanged.',
+          { serverUrl: targetUrl, status: res.status },
+          undefined,
+          'remote_auth'
+        );
+        return { ok: false, error: `Failed to verify remote token (HTTP ${res.status}).` };
+      }
+      const meJson = (await res.json().catch(() => ({}))) as { user?: unknown };
+      const userId = parseVerifiedRemoteUserId(meJson?.user);
+      activateRemoteSession({
+        serverUrl: targetUrl,
+        token: cleanedToken,
+        userId,
+        source: 'auth:setRemoteToken',
+        triggerSync: true,
+      });
+      return { ok: true };
+    } catch (err: any) {
+      logger.warn(
+        'AUTH_OIDC',
+        'Could not verify remote token due to network error; leaving active namespace unchanged.',
+        { serverUrl: targetUrl, error: err?.message || String(err) },
+        undefined,
+        'remote_auth'
+      );
+      return { ok: false, error: err?.message || String(err) };
+    }
   });
   registerChannel('auth:probeRemoteServer', async (serverUrl: string) => {
     const base = normalizeConfiguredServerUrl(serverUrl);
@@ -150,30 +224,11 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
   registerChannel('auth:pinLogin', async (pin: string, serverUrl?: string) => {
     const base = normalizeConfiguredServerUrl(serverUrl);
     if (base) {
-      try {
-        const res = await fetch(`${base}/api/auth/pin-login`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const json = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          token?: string;
-          error?: string;
-        };
-        if (res.ok && json.ok && json.token) {
-          const saved = saveSettings({
-            remoteServerToken: String(json.token).trim(),
-            dockerServerUrl: base,
-            clientSource: 'remote',
-          });
-          triggerBackgroundRemoteSync(saved);
-        }
-        return res.ok ? json : { ok: false, error: json.error || `HTTP ${res.status}` };
-      } catch (err: any) {
-        return { ok: false, error: err?.message || String(err) };
-      }
+      return handleRemoteAuthRpcAction({
+        kind: 'pin',
+        serverUrl: base,
+        pin,
+      });
     }
     const storedHash = getStoredLocalPinHash();
     const ok = Boolean(storedHash && verifyLocalPin(String(pin || ''), storedHash));

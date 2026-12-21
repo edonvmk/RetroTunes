@@ -82,6 +82,7 @@ export const indexerState = {
   backgroundHydrationRunning: false,
   backgroundLyricImportRunning: false,
   videoPosterHydrationRunning: false,
+  popularitySyncRunning: false,
   hydrationProgress: {
     status: 'idle',
     paused: false,
@@ -168,7 +169,8 @@ function resolveHydrationStatus(explicitStatus?: HydrationProgress['status']): H
   if (
     indexerState.backgroundHydrationRunning ||
     indexerState.backgroundLyricImportRunning ||
-    indexerState.videoPosterHydrationRunning
+    indexerState.videoPosterHydrationRunning ||
+    indexerState.popularitySyncRunning
   ) {
     return 'running';
   }
@@ -182,7 +184,7 @@ function resolveHydrationStatus(explicitStatus?: HydrationProgress['status']): H
  * @param patch - Partial `HydrationProgress` fields to update.
  * @param force - Bypass emit throttle (used on state transitions, pause, cancel, and errors).
  * @returns Shallow snapshot of the current `HydrationProgress`.
- * @calledBy electron/indexer/hydration.ts, electron/indexer/lyrics.ts, electron/indexer/videoPosters.ts, electron/rpc/library.ts, cancelLibraryScan, setHydrationPaused
+ * @calledBy electron/indexer/hydration.ts, electron/indexer/lyrics.ts, electron/indexer/popularity.ts, electron/indexer/videoPosters.ts, electron/rpc/library.ts, cancelLibraryScan, setHydrationPaused
  * @calls refreshHydrationCounts, resolveHydrationStatus, emitRendererEvent
  */
 export function emitHydrationProgress(
@@ -297,6 +299,7 @@ export function cancelLibraryScan(): void {
   indexerState.backgroundHydrationRunning = false;
   indexerState.backgroundLyricImportRunning = false;
   indexerState.videoPosterHydrationRunning = false;
+  indexerState.popularitySyncRunning = false;
   if (indexerState.sonicScheduleTimer) {
     clearTimeout(indexerState.sonicScheduleTimer);
     indexerState.sonicScheduleTimer = null;

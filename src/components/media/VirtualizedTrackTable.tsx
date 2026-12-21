@@ -210,24 +210,21 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
                         type="button"
                         className="playlist-remove-hover-btn"
                         title="Remove from Playlist"
+                        aria-label="Remove from Playlist"
                         onClick={(e) => {
                           e.stopPropagation();
                           onRemoveFromPlaylist(track);
                         }}
-                        style={{
-                          border: 'none',
-                          background: 'rgba(239,68,68,0.12)',
-                          color: highlight ? '#fff' : '#dc2626',
-                          borderRadius: 4,
-                          padding: '0 5px',
-                          fontSize: 12,
-                          fontWeight: 700,
-                          cursor: 'pointer',
-                          lineHeight: 1.3,
-                          flexShrink: 0,
-                        }}
                       >
-                        Ã—
+                        <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true">
+                          <path
+                            d="M1.5 1.5 L8.5 8.5 M8.5 1.5 L1.5 8.5"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            fill="none"
+                          />
+                        </svg>
                       </button>
                     )}
                   </div>
@@ -248,7 +245,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
             case 'year':
               return (
                 <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                  {track.year || 'â€”'}
+                  {track.year || '—'}
                 </td>
               );
             case 'rating':
@@ -356,7 +353,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
             case 'rarity_mult':
               return (
                 <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                  {(track.artist_rarity_multiplier ?? 1.0).toFixed(2)}Ã—
+                  {(track.artist_rarity_multiplier ?? 1.0).toFixed(2)}×
                 </td>
               );
             case 'final_score':
@@ -799,7 +796,7 @@ export const VirtualizedTrackTable = React.memo(
                                 ? `S${String(v.season).padStart(2, '0')}E${String(v.episode || 1).padStart(2, '0')}`
                                 : ''
                             }`
-                          : v.year || 'â€”'}
+                          : v.year || '—'}
                       </td>
                       <td style={{ fontFamily: 'var(--font-mono)' }}>{formatDuration(v.duration)}</td>
                       <td>
@@ -808,7 +805,7 @@ export const VirtualizedTrackTable = React.memo(
                           style={{ padding: '1px 6px', color: '#b91c1c' }}
                           onClick={() => void onRemoveVideoFromPlaylist(activePlaylist.id, v.id)}
                         >
-                          âœ•
+                          ×
                         </button>
                       </td>
                     </tr>

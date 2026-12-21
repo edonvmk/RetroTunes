@@ -23,6 +23,7 @@ export function initCoreSchema(coreDb: Database.Database): void {
       format TEXT DEFAULT '',
       cover_art_path TEXT,
       lrc_path TEXT,
+      lyrics_last_checked_at INTEGER,
       mbid_recording TEXT,
       mbid_artist TEXT,
       global_listen_count INTEGER DEFAULT 0,
@@ -32,6 +33,7 @@ export function initCoreSchema(coreDb: Database.Database): void {
       artist_total_plays INTEGER DEFAULT 0,
       artist_median_listen_count REAL DEFAULT 0,
       artist_relative_popularity_score REAL DEFAULT 0,
+      popularity_last_checked_at INTEGER,
       sonic_dna TEXT DEFAULT '',
       sonic_zorder INTEGER,
       sonic_features_json TEXT DEFAULT '',
@@ -251,6 +253,8 @@ export function initCoreSchema(coreDb: Database.Database): void {
       ['artist_total_plays', 'INTEGER DEFAULT 0'],
       ['combined_global_plays', 'INTEGER DEFAULT 0'],
       ['popularity_updated_at', 'INTEGER DEFAULT 0'],
+      ['popularity_last_checked_at', 'INTEGER'],
+      ['lyrics_last_checked_at', 'INTEGER'],
       ['artist_rarity_multiplier', 'REAL DEFAULT 1.0'],
       ['discovery_score', 'REAL DEFAULT 0'],
       ['sonic_dna', "TEXT DEFAULT ''"],
@@ -278,6 +282,8 @@ export function initCoreSchema(coreDb: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_tracks_lastfm ON tracks(lastfm_id) WHERE lastfm_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_deezer ON tracks(deezer_id) WHERE deezer_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_tracks_date_added ON tracks(date_added DESC);
+      CREATE INDEX IF NOT EXISTS idx_tracks_lyrics_checked ON tracks(lyrics_last_checked_at);
+      CREATE INDEX IF NOT EXISTS idx_tracks_popularity_checked ON tracks(popularity_last_checked_at);
     `);
     // Ensure all existing tracks have a reliable date_added timestamp
     coreDb.exec(

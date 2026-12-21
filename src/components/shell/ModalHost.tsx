@@ -75,6 +75,7 @@ export interface ModalHostProps {
   onboardingServerUrl: string | undefined;
   setOnboardingServerUrl: (url: string | undefined) => void;
   openServerAuthModal: (explicitUrl?: string, explicitInfo?: RemoteAuthInfo | null) => Promise<void>;
+  onRemoteSignedOut: () => void;
   detailItem: any;
   setDetailItem: (item: any) => void;
   showIgnoredModal: boolean;
@@ -148,6 +149,7 @@ export const ModalHost: React.FC<ModalHostProps> = ({
   onboardingServerUrl,
   setOnboardingServerUrl,
   openServerAuthModal,
+  onRemoteSignedOut,
   detailItem,
   setDetailItem,
   showIgnoredModal,
@@ -212,8 +214,7 @@ export const ModalHost: React.FC<ModalHostProps> = ({
             void refreshUacState();
           }}
           onSignedOut={() => {
-            void openServerAuthModal();
-            void refreshUacState();
+            onRemoteSignedOut();
           }}
           onRequestSignIn={(url, info) => {
             setShowPreferences(false);

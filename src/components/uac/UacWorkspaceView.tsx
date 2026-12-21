@@ -54,8 +54,15 @@ interface UacWorkspaceViewProps {
     roleId?: number
   ) => void;
   externalTrigger?: UacExternalModalTrigger | null;
+  onConsumeTrigger?: () => void;
 }
 
+/**
+ * Multi-user UAC workspace (role policy cards/browser, effective access inspector, approvals queue).
+ * Consumes `externalTrigger` via `onConsumeTrigger` so remounting All Users never replays stale modals.
+ * @calledBy src/components/shell/MainStage.tsx
+ * @calls invokeRpc, PolicyCardFlow, CategoryBrowser, UsersTable, ApprovalsQueue
+ */
 export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
   selection,
   roles,
@@ -68,6 +75,7 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
   onRefreshData,
   onOpenContextMenu,
   externalTrigger,
+  onConsumeTrigger,
 }) => {
   const canManageUac =
     callerMe.isSuperAdmin ||
@@ -170,6 +178,7 @@ export const UacWorkspaceView: React.FC<UacWorkspaceViewProps> = ({
         void handleGenerateResetCode(targetUser);
       }
     }
+    onConsumeTrigger?.();
   }, [externalTrigger]);
 
   const queryLower = searchQuery.trim().toLowerCase();

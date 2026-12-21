@@ -1,5 +1,5 @@
 import { emitRendererEvent } from '../runtimeBus';
-import { getDb } from '../db';
+import { getDb, getVideoDb } from '../db';
 import { logger } from '../logger';
 import {
   CanonicalMetadataPatch,
@@ -48,6 +48,22 @@ export interface IndexProgress {
   metadataHydrated: number;
 }
 
+export interface HydrationProgress {
+  status: 'running' | 'paused' | 'idle';
+  paused: boolean;
+  activeStep: 'idle' | 'id3' | 'cover_art' | 'lyrics' | 'popularity' | 'video_posters';
+  currentItem: string;
+  musicHydrated: number;
+  musicTotal: number;
+  lyricsImported: number;
+  lyricsMissing: number;
+  videosHydrated: number;
+  videosTotal: number;
+  failedCount: number;
+  lastError: string | null;
+  updatedAt: number;
+}
+
 export const indexerState = {
   currentProgress: {
     running: false,
@@ -62,13 +78,195 @@ export const indexerState = {
     metadataHydrated: 0,
   } as IndexProgress,
   cancelRequested: false,
+  hydrationPaused: false,
   backgroundHydrationRunning: false,
   backgroundLyricImportRunning: false,
+  videoPosterHydrationRunning: false,
+  hydrationProgress: {
+    status: 'idle',
+    paused: false,
+    activeStep: 'idle',
+    currentItem: '',
+    musicHydrated: 0,
+    musicTotal: 0,
+    lyricsImported: 0,
+    lyricsMissing: 0,
+    videosHydrated: 0,
+    videosTotal: 0,
+    failedCount: 0,
+    lastError: null,
+    updatedAt: 0,
+  } as HydrationProgress,
   sonicScheduleTimer: null as ReturnType<typeof setTimeout> | null,
   lyricImportScheduleTimer: null as ReturnType<typeof setTimeout> | null,
   lastBroadcastTime: 0,
+  lastHydrationBroadcastTime: 0,
+  lastHydrationCountRefreshTime: 0,
 };
 export const attemptedLyricTrackIds = new Set<number>();
+
+const HYDRATION_EMIT_THROTTLE_MS = 250;
+const HYDRATION_COUNT_REFRESH_MS = 2500;
+
+function refreshHydrationCounts(force = false): void {
+  const now = Date.now();
+  if (
+    !force &&
+    indexerState.lastHydrationCountRefreshTime > 0 &&
+    now - indexerState.lastHydrationCountRefreshTime < HYDRATION_COUNT_REFRESH_MS
+  ) {
+    return;
+  }
+  indexerState.lastHydrationCountRefreshTime = now;
+
+  try {
+    const trackCounts = getDb()
+      .prepare(
+        `SELECT
+           COUNT(*) AS musicTotal,
+           COALESCE(SUM(CASE WHEN metadata_loaded = 1 THEN 1 ELSE 0 END), 0) AS musicHydrated,
+           COALESCE(SUM(CASE WHEN lrc_path IS NOT NULL AND lrc_path != '' THEN 1 ELSE 0 END), 0) AS lyricsImported
+         FROM tracks`
+      )
+      .get() as { musicTotal: number; musicHydrated: number; lyricsImported: number } | undefined;
+
+    if (trackCounts) {
+      const musicTotal = Number(trackCounts.musicTotal) || 0;
+      const musicHydrated = Number(trackCounts.musicHydrated) || 0;
+      const lyricsImported = Number(trackCounts.lyricsImported) || 0;
+      indexerState.hydrationProgress.musicTotal = musicTotal;
+      indexerState.hydrationProgress.musicHydrated = musicHydrated;
+      indexerState.hydrationProgress.lyricsImported = lyricsImported;
+      indexerState.hydrationProgress.lyricsMissing = Math.max(0, musicTotal - lyricsImported);
+    }
+  } catch {
+    // Core DB may not be initialized yet during early startup
+  }
+
+  try {
+    const videoCounts = getVideoDb()
+      .prepare(
+        `SELECT
+           COUNT(*) AS videosTotal,
+           COALESCE(SUM(CASE WHEN poster_path IS NOT NULL AND poster_path != '' THEN 1 ELSE 0 END), 0) AS videosHydrated
+         FROM videos`
+      )
+      .get() as { videosTotal: number; videosHydrated: number } | undefined;
+
+    if (videoCounts) {
+      indexerState.hydrationProgress.videosTotal = Number(videoCounts.videosTotal) || 0;
+      indexerState.hydrationProgress.videosHydrated = Number(videoCounts.videosHydrated) || 0;
+    }
+  } catch {
+    // Video DB may not be initialized yet during early startup
+  }
+}
+
+function resolveHydrationStatus(explicitStatus?: HydrationProgress['status']): HydrationProgress['status'] {
+  if (explicitStatus) return explicitStatus;
+  if (indexerState.hydrationPaused) return 'paused';
+  if (
+    indexerState.backgroundHydrationRunning ||
+    indexerState.backgroundLyricImportRunning ||
+    indexerState.videoPosterHydrationRunning
+  ) {
+    return 'running';
+  }
+  return 'idle';
+}
+
+/**
+ * Merges a partial update into live hydration progress, refreshes SQLite aggregate
+ * counts on a polite interval, and broadcasts a throttled `hydration:progress` event.
+ *
+ * @param patch - Partial `HydrationProgress` fields to update.
+ * @param force - Bypass emit throttle (used on state transitions, pause, cancel, and errors).
+ * @returns Shallow snapshot of the current `HydrationProgress`.
+ * @calledBy electron/indexer/hydration.ts, electron/indexer/lyrics.ts, electron/indexer/videoPosters.ts, electron/rpc/library.ts, cancelLibraryScan, setHydrationPaused
+ * @calls refreshHydrationCounts, resolveHydrationStatus, emitRendererEvent
+ */
+export function emitHydrationProgress(
+  patch?: Partial<HydrationProgress>,
+  force = false
+): HydrationProgress {
+  const now = Date.now();
+  const nextStatus = resolveHydrationStatus(patch?.status);
+  const nextActiveStep =
+    patch?.activeStep ?? (nextStatus === 'idle' ? 'idle' : indexerState.hydrationProgress.activeStep);
+
+  indexerState.hydrationProgress = {
+    ...indexerState.hydrationProgress,
+    ...(patch || {}),
+    paused: indexerState.hydrationPaused,
+    status: nextStatus,
+    activeStep: nextActiveStep,
+    updatedAt: now,
+  };
+
+  refreshHydrationCounts(false);
+
+  if (!force && now - indexerState.lastHydrationBroadcastTime < HYDRATION_EMIT_THROTTLE_MS) {
+    return { ...indexerState.hydrationProgress };
+  }
+  indexerState.lastHydrationBroadcastTime = now;
+
+  const snapshot = { ...indexerState.hydrationProgress };
+  emitRendererEvent('hydration:progress', snapshot);
+  return snapshot;
+}
+
+/**
+ * Returns a fresh `HydrationProgress` snapshot backed by live SQLite counts.
+ *
+ * @calledBy electron/rpc/library.ts (`hydration:getStatus`)
+ * @calls refreshHydrationCounts, resolveHydrationStatus
+ */
+export function getHydrationProgressSnapshot(): HydrationProgress {
+  refreshHydrationCounts(true);
+  const status = resolveHydrationStatus();
+  indexerState.hydrationProgress = {
+    ...indexerState.hydrationProgress,
+    paused: indexerState.hydrationPaused,
+    status,
+    activeStep: status === 'idle' ? 'idle' : indexerState.hydrationProgress.activeStep,
+    updatedAt: Date.now(),
+  };
+  return { ...indexerState.hydrationProgress };
+}
+
+/**
+ * Updates `indexerState.hydrationPaused`, clears pending lyric scheduling when pausing,
+ * logs the transition, and broadcasts an immediate `hydration:progress` update.
+ *
+ * @param paused - Whether background hydration workers should pause.
+ * @returns Updated `HydrationProgress` snapshot.
+ * @calledBy electron/rpc/library.ts (`hydration:setPaused`, `hydration:runNow`)
+ * @calls emitHydrationProgress, logger.info
+ */
+export function setHydrationPaused(paused: boolean): HydrationProgress {
+  indexerState.hydrationPaused = paused;
+  if (paused && indexerState.lyricImportScheduleTimer) {
+    clearTimeout(indexerState.lyricImportScheduleTimer);
+    indexerState.lyricImportScheduleTimer = null;
+  }
+  logger.info(
+    'LIBRARY',
+    paused
+      ? 'Background metadata hydration paused by user.'
+      : 'Background metadata hydration resumed by user.',
+    { paused },
+    undefined,
+    'hydration'
+  );
+  return emitHydrationProgress(
+    {
+      paused,
+      status: paused ? 'paused' : resolveHydrationStatus(),
+      currentItem: paused ? 'Paused by user' : '',
+    },
+    true
+  );
+}
 
 export function broadcastProgress(update: Partial<IndexProgress>, force = false) {
   indexerState.currentProgress = { ...indexerState.currentProgress, ...update };
@@ -92,12 +290,13 @@ export function getIndexProgress(): IndexProgress {
  * and pending debounced sonic/lyric background timers.
  *
  * @calledBy electron/rpcHandlers.ts (`indexer:cancel`)
- * @calls clearIndexCheckpoint, logger.info
+ * @calls clearIndexCheckpoint, emitHydrationProgress, logger.info
  */
 export function cancelLibraryScan(): void {
   indexerState.cancelRequested = true;
   indexerState.backgroundHydrationRunning = false;
   indexerState.backgroundLyricImportRunning = false;
+  indexerState.videoPosterHydrationRunning = false;
   if (indexerState.sonicScheduleTimer) {
     clearTimeout(indexerState.sonicScheduleTimer);
     indexerState.sonicScheduleTimer = null;
@@ -107,6 +306,7 @@ export function cancelLibraryScan(): void {
     indexerState.lyricImportScheduleTimer = null;
   }
   clearIndexCheckpoint();
+  emitHydrationProgress({ activeStep: 'idle', currentItem: '' }, true);
   logger.info('LIBRARY', 'User requested cancellation of active scan / background hydration.', undefined, undefined, 'hydration');
 }
 

@@ -133,21 +133,81 @@ function recordAuthFailure(ip: string): boolean {
   return recent.length >= AUTH_RATE_LIMIT_MAX;
 }
 
+const SESSION_COOKIE_NAME = 'rtunes_session';
+const DEFAULT_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isSecureRequest(req: http.IncomingMessage): boolean {
+  const sock = req.socket as { encrypted?: boolean };
+  const xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return Boolean(sock?.encrypted) || xfp === 'https';
+}
+
+function buildSessionCookie(
+  req: http.IncomingMessage,
+  token: string,
+  maxAgeSeconds = DEFAULT_SESSION_MAX_AGE_SECONDS
+): string {
+  const secure = isSecureRequest(req) ? '; Secure' : '';
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}${secure}`;
+}
+
+function clearSessionCookie(req: http.IncomingMessage): string {
+  return buildSessionCookie(req, '', 0);
+}
+
 function extractBearerToken(req: http.IncomingMessage, reqUrl: URL): string {
   const authHeader = String(req.headers.authorization || '').trim();
   if (authHeader.toLowerCase().startsWith('bearer ')) {
     return authHeader.slice(7).trim();
   }
+  const cookies = parseCookies(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined);
+  const cookieToken = (cookies[SESSION_COOKIE_NAME] || '').trim();
+  if (cookieToken) {
+    return cookieToken;
+  }
   return (reqUrl.searchParams.get('token') || '').trim();
 }
 
+/**
+ * Resolves the authenticated caller context for an HTTP request.
+ * Enforces SPEC-004: server hosts (`isServerRole === true`) MUST NEVER fall back to
+ * `createLocalOwnerCallerContext()` on HTTP requests, even if `authMode` is stale.
+ *
+ * @param req Incoming HTTP request.
+ * @param reqUrl Parsed request URL.
+ * @param settings Active AppSettings snapshot.
+ * @param enforceGate Whether the auth gate is enabled on this listener.
+ * @param isServerRole Whether this server runs a multi-user server profile.
+ * @returns Authenticated/guest `CallerContext`, or `null` to return HTTP 401.
+ * @calledBy startUnifiedHttpServer (`handleRequest`)
+ * @calls extractBearerToken, resolveSessionToken, provisionExternalUser, resolveGuestRoleContext
+ */
 async function resolveRequestCaller(
   req: http.IncomingMessage,
   reqUrl: URL,
   settings: AppSettings,
-  enforceGate: boolean
+  enforceGate: boolean,
+  isServerRole: boolean
 ): Promise<CallerContext | null> {
-  if (!enforceGate) {
+  if (!enforceGate && !isServerRole) {
     return createLocalOwnerCallerContext();
   }
 
@@ -185,7 +245,8 @@ async function resolveRequestCaller(
     }
   }
 
-  if (settings.allowGuestRoadie && getUserCount() > 0) {
+  const userCount = getUserCount();
+  if (settings.allowGuestRoadie && userCount > 0) {
     if (settings.allowWanGuestRoadie || isPrivateOrLanIp(req)) {
       const g = resolveGuestRoleContext(settings.guestRoleId, settings.guestRoleName);
       return createGuestCallerContext(g.permissions, g.roleName);
@@ -193,20 +254,13 @@ async function resolveRequestCaller(
     return null;
   }
 
-  if (!settings.authGateEnabled && (settings.authMode === 'standalone' || getUserCount() === 0)) {
-    return createLocalOwnerCallerContext();
-  }
-
-  if (settings.authGateEnabled && settings.authMode === 'standalone') {
-    return createLocalOwnerCallerContext();
-  }
-
-  if (settings.authGateEnabled && settings.allowGuestRoadie) {
-    if (settings.allowWanGuestRoadie || isPrivateOrLanIp(req)) {
-      const g = resolveGuestRoleContext(settings.guestRoleId, settings.guestRoleName);
-      return createGuestCallerContext(g.permissions, g.roleName);
-    }
+  // SPEC-004: Server hosts (Docker headless-server, desktop-server HTTP) NEVER fall back to Local Owner.
+  if (isServerRole || userCount > 0) {
     return null;
+  }
+
+  if (!settings.authGateEnabled && settings.authMode === 'standalone') {
+    return createLocalOwnerCallerContext();
   }
 
   return null;
@@ -391,31 +445,56 @@ export function startUnifiedHttpServer(
         return;
       }
 
-      if (
-        effectiveAppMode === 'headless-client' &&
-        (reqPath === '/rpc' || reqPath.startsWith('/api/auth/') || reqPath === '/events')
-      ) {
+      const isHeadlessClientProxyRoute =
+        reqPath === '/rpc' ||
+        reqPath.startsWith('/api/auth/') ||
+        reqPath === '/events' ||
+        reqPath === '/track' ||
+        reqPath === '/video' ||
+        reqPath === '/artwork' ||
+        reqPath === '/api/upload-files' ||
+        reqPath.startsWith('/api/sync/');
+
+      if (effectiveAppMode === 'headless-client' && isHeadlessClientProxyRoute) {
         const remoteUrl = resolveEffectiveRemoteServerUrl();
         if (remoteUrl) {
           const targetUrl = `${remoteUrl.replace(/\/+$/, '')}${req.url || reqPath}`;
           const fwdHeaders: Record<string, string> = {};
-          if (typeof req.headers.authorization === 'string') {
-            fwdHeaders.authorization = req.headers.authorization;
+          for (const h of ['authorization', 'cookie', 'content-type', 'range', 'accept']) {
+            const val = req.headers[h];
+            if (typeof val === 'string' && val.trim()) {
+              fwdHeaders[h] = val;
+            }
           }
-          if (typeof req.headers['content-type'] === 'string') {
-            fwdHeaders['content-type'] = req.headers['content-type'];
-          }
-          if (reqPath === '/events' && req.method === 'GET') {
+          const isStreamingProxy =
+            reqPath === '/events' ||
+            reqPath === '/track' ||
+            reqPath === '/video' ||
+            reqPath === '/artwork';
+          if (isStreamingProxy && (req.method === 'GET' || req.method === 'HEAD')) {
             const ctrl = new AbortController();
             req.on('close', () => ctrl.abort());
             try {
-              const upstreamRes = await fetch(targetUrl, { headers: fwdHeaders, signal: ctrl.signal });
-              res.writeHead(upstreamRes.status, {
-                'Content-Type': upstreamRes.headers.get('content-type') || 'text/event-stream',
-                'Cache-Control': 'no-cache',
-                Connection: 'keep-alive',
+              const upstreamRes = await fetch(targetUrl, {
+                method: req.method || 'GET',
+                headers: fwdHeaders,
+                signal: ctrl.signal,
               });
-              if (upstreamRes.body) {
+              const outHeaders: Record<string, string> = {
+                'Content-Type':
+                  upstreamRes.headers.get('content-type') ||
+                  (reqPath === '/events' ? 'text/event-stream' : 'application/octet-stream'),
+              };
+              for (const rh of ['cache-control', 'accept-ranges', 'content-range', 'content-length']) {
+                const v = upstreamRes.headers.get(rh);
+                if (v) outHeaders[rh] = v;
+              }
+              if (reqPath === '/events') {
+                outHeaders['Cache-Control'] = 'no-cache';
+                outHeaders.Connection = 'keep-alive';
+              }
+              res.writeHead(upstreamRes.status, outHeaders);
+              if (upstreamRes.body && req.method !== 'HEAD') {
                 Readable.fromWeb(upstreamRes.body as unknown as import('stream/web').ReadableStream).pipe(res);
               } else {
                 res.end();
@@ -423,7 +502,12 @@ export function startUnifiedHttpServer(
             } catch {
               if (!res.headersSent) {
                 res.writeHead(502, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ ok: false, error: 'Upstream SSE connection failed' }));
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    error: reqPath === '/events' ? 'Upstream SSE connection failed' : 'Upstream proxy failed',
+                  })
+                );
               }
             }
             return;
@@ -436,10 +520,18 @@ export function startUnifiedHttpServer(
               headers: fwdHeaders,
               body: rawBody,
             });
-            const buf = Buffer.from(await upstreamRes.arrayBuffer());
-            res.writeHead(upstreamRes.status, {
+            const respHeaders: Record<string, string> = {
               'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
-            });
+            };
+            const setCookies =
+              typeof (upstreamRes.headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+                ? (upstreamRes.headers as { getSetCookie: () => string[] }).getSetCookie()
+                : [];
+            if (setCookies.length > 0) {
+              res.setHeader('Set-Cookie', setCookies);
+            }
+            const buf = Buffer.from(await upstreamRes.arrayBuffer());
+            res.writeHead(upstreamRes.status, respHeaders);
             res.end(buf);
           } catch (err) {
             res.writeHead(502, { 'Content-Type': 'application/json' });
@@ -513,7 +605,10 @@ export function startUnifiedHttpServer(
             hasCompletedOnboarding: true,
           });
           const { token, expiresAt } = createSession(user.id, 'local');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Set-Cookie': buildSessionCookie(req, token),
+          });
           res.end(
             JSON.stringify({
               ok: true,
@@ -556,7 +651,10 @@ export function startUnifiedHttpServer(
             res.end(JSON.stringify({ ok: false, error: 'Invalid credentials or suspended account.' }));
             return;
           }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Set-Cookie': buildSessionCookie(req, result.token),
+          });
           res.end(
             JSON.stringify({
               ok: true,
@@ -579,7 +677,10 @@ export function startUnifiedHttpServer(
           revokeSessionToken(token);
           activePinTokens.delete(token);
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': clearSessionCookie(req),
+        });
         res.end(JSON.stringify({ ok: true }));
         return;
       }
@@ -618,7 +719,10 @@ export function startUnifiedHttpServer(
           }
           const token = crypto.randomBytes(32).toString('hex');
           activePinTokens.set(token, Date.now() + 30 * 86_400_000);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Set-Cookie': buildSessionCookie(req, token),
+          });
           res.end(JSON.stringify({ ok: true, token }));
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -644,7 +748,7 @@ export function startUnifiedHttpServer(
 
       let caller: CallerContext | null = null;
       if (isProtectedEndpoint) {
-        caller = await resolveRequestCaller(req, reqUrl, settings, enforceAuthGate);
+        caller = await resolveRequestCaller(req, reqUrl, settings, enforceAuthGate, isServerRole);
         if (!caller) {
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(
@@ -898,7 +1002,16 @@ export async function bootHeadlessServer(): Promise<void> {
   ensureRbacSeeded();
   const bootstrappedEnvAdmin = await bootstrapEnvAdminIfNeeded();
   let initialSettings = getSettings();
-  if (bootstrappedEnvAdmin && !initialSettings.authGateEnabled && initialSettings.authMode === 'standalone') {
+  const existingUsersCount = getUserCount();
+  if (
+    (bootstrappedEnvAdmin || existingUsersCount > 0) &&
+    (!initialSettings.authGateEnabled || initialSettings.authMode === 'standalone')
+  ) {
+    logger.info(
+      'AUTH_OIDC',
+      'Auto-healing stale standalone auth settings on server with configured RBAC accounts (SPEC-004).',
+      { userCount: existingUsersCount, previousAuthMode: initialSettings.authMode }
+    );
     initialSettings = saveSettings({
       authGateEnabled: true,
       authMode: 'local-accounts',

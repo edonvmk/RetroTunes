@@ -25,12 +25,12 @@ import type {
   AuthState,
   CallerMeResponse,
   DeviceInfo,
+  EGeniusProfileRecord,
   PlaylistRow,
   RemoteAuthInfo,
   RolePermissions,
   RuntimeModeInfo,
   TrackRow,
-  VideoRow,
 } from '../../types';
 
 export interface ModalHostProps {
@@ -77,42 +77,35 @@ export interface ModalHostProps {
   openServerAuthModal: (explicitUrl?: string, explicitInfo?: RemoteAuthInfo | null) => Promise<void>;
   detailItem: any;
   setDetailItem: (item: any) => void;
-  showLyricsModal: boolean;
-  setShowLyricsModal: (show: boolean) => void;
-  activeLyrics: string | null;
-  currentTrack: TrackRow | null;
-  showNewPlaylistModal: boolean;
-  setShowNewPlaylistModal: (show: boolean) => void;
-  newPlaylistName: string;
-  setNewPlaylistName: (name: string) => void;
-  newPlaylistMediaType: 'music' | 'video' | 'mixed';
-  setNewPlaylistMediaType: (t: 'music' | 'video' | 'mixed') => void;
-  handleConfirmCreatePlaylist: () => Promise<void>;
   showIgnoredModal: boolean;
   setShowIgnoredModal: (show: boolean) => void;
   smartExclusions: any[];
   setSmartExclusions: React.Dispatch<React.SetStateAction<any[]>>;
-  activeVideo: VideoRow | null;
-  setActiveVideo: (v: VideoRow | null) => void;
   mediaPort: number;
   getArtworkUrl: (coverArtPath?: string | null) => string | null;
   formatDuration: (secs: number) => string;
   formatBytes: (bytes: number) => string;
   toastBanner: string | null;
-  runtimeInfo?: RuntimeModeInfo | null;
-  callerMe?: CallerMeResponse | null;
-  isServerContext?: boolean;
-  setPrefsInitialTab?: (tab: 'general' | 'genreMap') => void;
-  applyLoadedTableColumns?: (s: AppSettings) => void;
-  isDesktopRemoteClient?: boolean;
-  setDevices?: React.Dispatch<React.SetStateAction<DeviceInfo[]>>;
-  nav?: NavSelection;
-  setPlaylistTracks?: React.Dispatch<React.SetStateAction<TrackRow[]>>;
-  egeniusProfiles?: any[];
-  setActiveAuthInfo?: (info: RemoteAuthInfo | null) => void;
-  initialLoading?: boolean;
+  runtimeInfo: RuntimeModeInfo | null;
+  callerMe: CallerMeResponse | null;
+  isServerContext: boolean;
+  setPrefsInitialTab: (tab: 'general' | 'genreMap') => void;
+  applyLoadedTableColumns: (s: AppSettings) => void;
+  isDesktopRemoteClient: boolean;
+  setDevices: React.Dispatch<React.SetStateAction<DeviceInfo[]>>;
+  nav: NavSelection;
+  setPlaylistTracks: React.Dispatch<React.SetStateAction<TrackRow[]>>;
+  egeniusProfiles: EGeniusProfileRecord[];
+  setActiveAuthInfo: (info: RemoteAuthInfo | null) => void;
+  initialLoading: boolean;
 }
 
+/**
+ * Centralized host for secondary application modals, wizards, onboarding/auth dialogs,
+ * Track Details, Ignored Smart Playlist tracks, and the initial library loading overlay.
+ * @calledBy src/App.tsx
+ * @calls PreferencesModal, SmartPlaylistModal, EGeniusStudioModal, OnboardingAuthModals
+ */
 export const ModalHost: React.FC<ModalHostProps> = ({
   showAbout,
   setShowAbout,
@@ -157,40 +150,27 @@ export const ModalHost: React.FC<ModalHostProps> = ({
   openServerAuthModal,
   detailItem,
   setDetailItem,
-  showLyricsModal,
-  setShowLyricsModal,
-  activeLyrics,
-  currentTrack,
-  showNewPlaylistModal,
-  setShowNewPlaylistModal,
-  newPlaylistName,
-  setNewPlaylistName,
-  newPlaylistMediaType,
-  setNewPlaylistMediaType,
-  handleConfirmCreatePlaylist,
   showIgnoredModal,
   setShowIgnoredModal,
   smartExclusions,
   setSmartExclusions,
-  activeVideo,
-  setActiveVideo,
   mediaPort,
   getArtworkUrl,
   formatDuration,
   formatBytes,
   toastBanner,
-  runtimeInfo = null,
-  callerMe = null,
-  isServerContext = false,
-  setPrefsInitialTab = () => {},
-  applyLoadedTableColumns = () => {},
-  isDesktopRemoteClient = false,
-  setDevices = () => {},
-  nav = { kind: 'music' },
-  setPlaylistTracks = () => {},
-  egeniusProfiles = [],
-  setActiveAuthInfo = () => {},
-  initialLoading = false,
+  runtimeInfo,
+  callerMe,
+  isServerContext,
+  setPrefsInitialTab,
+  applyLoadedTableColumns,
+  isDesktopRemoteClient,
+  setDevices,
+  nav,
+  setPlaylistTracks,
+  egeniusProfiles,
+  setActiveAuthInfo,
+  initialLoading,
 }) => {
   return (
     <>

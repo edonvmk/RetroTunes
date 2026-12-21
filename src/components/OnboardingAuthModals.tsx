@@ -206,7 +206,11 @@ interface UnifiedAuthModalProps {
   onAuthInfoChanged?: (info: RemoteAuthInfo, serverUrl?: string) => void;
   onSwitchToSetup?: (serverUrl?: string) => void;
   onUnlocked: () => void;
-  onClose: () => void;
+  onClose?: () => void;
+  onContinueAsGuest?: () => void;
+  dismissable?: boolean;
+  embedded?: boolean;
+  showUrlBar?: boolean;
 }
 
 type AuthModalMode = 'local-accounts' | 'local-pin';
@@ -217,6 +221,29 @@ function resolvePreferredAuthMode(info: RemoteAuthInfo | null): AuthModalMode {
   return 'local-accounts';
 }
 
+function formatServerHostPort(raw?: string): string {
+  const cleaned = normalizeServerUrl(raw);
+  if (cleaned) {
+    try {
+      return new URL(cleaned).host;
+    } catch {
+      return cleaned;
+    }
+  }
+  if (typeof window !== 'undefined' && window.location?.host && window.location.port !== '5173') {
+    return window.location.host;
+  }
+  return '';
+}
+
+/**
+ * Reusable Aqua authentication dialog supporting username/password login, reset-code recovery,
+ * optional PIN unlock (when `authMode === 'local-pin'`), and optional guest continuation.
+ * When `dismissable={false}` (or `onClose` is omitted), close/cancel controls and backdrop
+ * dismissal are completely disabled so callers cannot escape to `Local Owner`.
+ * @calledBy ModalHost.tsx, ServerSignInGate
+ * @calls probeRemoteServerAuth, loginWithPassword, loginWithPin, resetPasswordWithCode
+ */
 export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
   serverUrl,
   authInfo,
@@ -224,6 +251,10 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
   onSwitchToSetup,
   onUnlocked,
   onClose,
+  onContinueAsGuest,
+  dismissable = true,
+  embedded = false,
+  showUrlBar: showUrlBarOverride,
 }) => {
   const initialTargetUrl = normalizeServerUrl(serverUrl) || getConfiguredRemoteServerUrl();
   const [targetUrl, setTargetUrl] = useState(initialTargetUrl);
@@ -348,23 +379,35 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
     }
   };
 
-  const cancelLabel = localAuthInfo?.allowGuestRoadie ? 'Continue as Guest' : 'Cancel';
-  const showUrlBar = Boolean(serverUrl !== undefined || initialTargetUrl || window.rtunesElectron?.invoke);
+  const canDismiss = Boolean(onClose) && dismissable;
+  const allowGuest = localAuthInfo?.allowGuestRoadie === true;
+  const guestHandler = allowGuest ? onContinueAsGuest || (canDismiss ? onClose : undefined) : undefined;
+  const showGuestButton = Boolean(guestHandler);
+  const showCancelButton = !showGuestButton && canDismiss && Boolean(onClose);
+  const showPinTab = localAuthInfo?.authMode === 'local-pin';
+  const effectiveMode: AuthModalMode = showPinTab ? mode : 'local-accounts';
+  const displayServerAddress = formatServerHostPort(effectiveTargetUrl || serverUrl);
+  const isElectron = typeof window !== 'undefined' && Boolean(window.rtunesElectron?.invoke);
+  const showUrlBar =
+    showUrlBarOverride !== undefined
+      ? showUrlBarOverride
+      : isElectron;
 
-  return (
-    <div className="aqua-modal-backdrop" style={{ zIndex: 10015 }} onClick={onClose}>
+  const windowCard = (
       <div className="aqua-window" style={{ width: 450, maxWidth: '94vw' }} onClick={(e) => e.stopPropagation()}>
         <div className="aqua-window-titlebar">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Lock size={13} />{' '}
             {localAuthInfo?.serverName ? `Sign In — ${localAuthInfo.serverName}` : 'Sign In to RetroTunes Server'}
           </span>
-          <button className="aqua-btn" onClick={onClose} style={{ padding: '1px 6px' }}>
-            <X size={13} />
-          </button>
+          {canDismiss && onClose && (
+            <button type="button" className="aqua-btn" onClick={onClose} style={{ padding: '1px 6px' }}>
+              <X size={13} />
+            </button>
+          )}
         </div>
 
-        {showUrlBar && (
+        {showUrlBar ? (
           <div
             style={{
               padding: '10px 18px 8px',
@@ -406,20 +449,7 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
               </div>
             )}
             {localAuthInfo?.needsSetup && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  padding: '6px 8px',
-                  borderRadius: 6,
-                  background: '#fefce8',
-                  border: '1px solid #fde047',
-                  fontSize: 11.5,
-                  color: '#854d0e',
-                }}
-              >
+              <div className="aqua-banner warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
                 <span>Server has no master account yet.</span>
                 {onSwitchToSetup && (
                   <button
@@ -434,41 +464,75 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
               </div>
             )}
           </div>
+        ) : (
+          (displayServerAddress || localAuthInfo?.needsSetup) && (
+            <div
+              style={{
+                padding: '9px 18px',
+                borderBottom: '1px solid #d4dae3',
+                background: '#f3f6fa',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              {displayServerAddress && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: '#334155' }}>
+                  <Server size={12} color="#475569" />
+                  <span style={{ fontWeight: 600 }}>Server:</span>
+                  <code style={{ fontWeight: 600, color: '#1e293b' }}>{displayServerAddress}</code>
+                </div>
+              )}
+              {localAuthInfo?.needsSetup && (
+                <div className="aqua-banner warn" style={{ padding: '6px 9px', fontSize: 11.5 }}>
+                  <span>Server has no master account yet.</span>
+                  {onSwitchToSetup && (
+                    <button
+                      type="button"
+                      className="aqua-btn primary"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      onClick={() => onSwitchToSetup(effectiveTargetUrl || undefined)}
+                    >
+                      Create Master Account...
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )
         )}
 
-        <div
-          style={{
-            display: 'flex',
-            gap: 4,
-            padding: '10px 18px 0',
-          }}
-        >
-          <button
-            type="button"
-            className={`aqua-btn ${mode === 'local-accounts' ? 'primary' : ''}`}
-            style={{ flex: 1, fontSize: 11 }}
-            onClick={() => {
-              setMode('local-accounts');
-              setError(null);
-            }}
-          >
-            Account Sign-In
-          </button>
-          <button
-            type="button"
-            className={`aqua-btn ${mode === 'local-pin' ? 'primary' : ''}`}
-            style={{ flex: 1, fontSize: 11 }}
-            onClick={() => {
-              setMode('local-pin');
-              setResetMode(false);
-              setError(null);
-            }}
-          >
-            Access PIN
-          </button>
-        </div>
+        {showPinTab && (
+          <div style={{ display: 'flex', padding: '12px 18px 0' }}>
+            <div className="segmented-group" style={{ display: 'flex', width: '100%' }}>
+              <button
+                type="button"
+                className={`segmented-btn ${effectiveMode === 'local-accounts' ? 'active' : ''}`}
+                style={{ flex: 1, fontSize: 11 }}
+                onClick={() => {
+                  setMode('local-accounts');
+                  setError(null);
+                }}
+              >
+                Account Sign-In
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn ${effectiveMode === 'local-pin' ? 'active' : ''}`}
+                style={{ flex: 1, fontSize: 11 }}
+                onClick={() => {
+                  setMode('local-pin');
+                  setResetMode(false);
+                  setError(null);
+                }}
+              >
+                Access PIN
+              </button>
+            </div>
+          </div>
+        )}
 
-        {mode === 'local-accounts' && !resetMode && (
+        {effectiveMode === 'local-accounts' && !resetMode && (
           <form onSubmit={handlePasswordLogin} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}>
             <div style={{ fontSize: 12, color: '#334155' }}>
               Sign in with your RetroTunes account credentials.
@@ -489,7 +553,7 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
             />
             {notice && <div style={{ fontSize: 11.5, color: '#15803d', fontWeight: 600 }}>{notice}</div>}
             {error && <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>{error}</div>}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <button
                 type="button"
                 className="aqua-btn"
@@ -502,9 +566,16 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
                 <KeyRound size={12} /> Have a Reset Code?
               </button>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="aqua-btn" onClick={onClose}>
-                  {cancelLabel}
-                </button>
+                {showGuestButton && guestHandler && (
+                  <button type="button" className="aqua-btn" onClick={guestHandler}>
+                    Continue as Guest
+                  </button>
+                )}
+                {showCancelButton && onClose && (
+                  <button type="button" className="aqua-btn" onClick={onClose}>
+                    Cancel
+                  </button>
+                )}
                 <button type="submit" className="aqua-btn primary" disabled={busy || !username.trim() || !password}>
                   {busy ? 'Signing In...' : 'Sign In'}
                 </button>
@@ -513,7 +584,7 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
           </form>
         )}
 
-        {mode === 'local-accounts' && resetMode && (
+        {effectiveMode === 'local-accounts' && resetMode && (
           <form onSubmit={handleResetSubmit} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}>
             <div style={{ fontSize: 12, color: '#334155' }}>
               Enter your username, admin-issued reset code, and a new password.
@@ -553,7 +624,7 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
           </form>
         )}
 
-        {mode === 'local-pin' && (
+        {effectiveMode === 'local-pin' && (
           <form onSubmit={handlePinSubmit} style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}>
             <div style={{ fontSize: 12, color: '#334155' }}>
               Enter the rTunes server access PIN to unlock API and media streaming access.
@@ -568,9 +639,16 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
             />
             {error && <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>{error}</div>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="aqua-btn" onClick={onClose}>
-                {cancelLabel}
-              </button>
+              {showGuestButton && guestHandler && (
+                <button type="button" className="aqua-btn" onClick={guestHandler}>
+                  Continue as Guest
+                </button>
+              )}
+              {showCancelButton && onClose && (
+                <button type="button" className="aqua-btn" onClick={onClose}>
+                  Cancel
+                </button>
+              )}
               <button type="submit" className="aqua-btn primary" disabled={busy || !pin.trim()}>
                 {busy ? 'Unlocking...' : 'Unlock'}
               </button>
@@ -578,6 +656,136 @@ export const UnifiedAuthModal: React.FC<UnifiedAuthModalProps> = ({
           </form>
         )}
       </div>
+  );
+
+  if (embedded) {
+    return windowCard;
+  }
+
+  return (
+    <div
+      className="aqua-modal-backdrop"
+      style={{ zIndex: 10015 }}
+      onClick={canDismiss ? onClose : undefined}
+    >
+      {windowCard}
+    </div>
+  );
+};
+
+export interface ServerSignInGateProps {
+  serverUrl?: string;
+  authInfo: RemoteAuthInfo | null;
+  onAuthInfoChanged?: (info: RemoteAuthInfo, serverUrl?: string) => void;
+  onSwitchToSetup?: (serverUrl?: string) => void;
+  onUnlocked: () => void;
+  onContinueAsGuest?: () => void;
+  allowChangeServerUrl?: boolean;
+}
+
+/**
+ * Full-screen Snow Leopard Aqua brushed-metal sign-in gate for RBAC-protected RetroTunes servers.
+ * Strictly non-dismissable (no close/cancel escape to `Local Owner`). Renders `Continue as Guest`
+ * only when `authInfo?.allowGuestRoadie === true` and `onContinueAsGuest` is supplied, and reveals
+ * the Access PIN tab only when `authInfo?.authMode === 'local-pin'`.
+ * @calledBy App.tsx, ModalHost.tsx
+ * @calls UnifiedAuthModal, formatServerHostPort
+ */
+export const ServerSignInGate: React.FC<ServerSignInGateProps> = ({
+  serverUrl,
+  authInfo,
+  onAuthInfoChanged,
+  onSwitchToSetup,
+  onUnlocked,
+  onContinueAsGuest,
+  allowChangeServerUrl = false,
+}) => {
+  const displayAddress = formatServerHostPort(serverUrl || getConfiguredRemoteServerUrl());
+  const allowGuest = authInfo?.allowGuestRoadie === true;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="RetroTunes Server Sign-In Required"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 10030,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 16,
+        padding: 20,
+        background:
+          'radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0) 62%), linear-gradient(180deg, #dde2ea 0%, #c5ccd7 50%, #aeb7c4 100%)',
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: 6,
+          textAlign: 'center',
+        }}
+      >
+        <div
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '5px 14px',
+            borderRadius: 999,
+            background: 'linear-gradient(180deg, #f7f9fc 0%, #dfe5ef 100%)',
+            border: '1px solid #8a94a3',
+            boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(15, 23, 42, 0.16)',
+            fontSize: 11.5,
+            fontWeight: 700,
+            color: '#253142',
+          }}
+        >
+          <ShieldCheck size={14} color="#26549a" />
+          <span>{authInfo?.serverName || 'RetroTunes Server'}</span>
+          {displayAddress && (
+            <code
+              style={{
+                fontWeight: 600,
+                fontSize: 11,
+                color: '#475569',
+                borderLeft: '1px solid #b8c1ce',
+                paddingLeft: 8,
+              }}
+            >
+              {displayAddress}
+            </code>
+          )}
+        </div>
+        <div
+          style={{
+            fontSize: 11.5,
+            color: '#334155',
+            textShadow: '0 1px 0 rgba(255, 255, 255, 0.65)',
+          }}
+        >
+          {allowGuest
+            ? 'Sign in with your account or continue as a read-only Guest.'
+            : 'Authentication is required to access this RetroTunes server.'}
+        </div>
+      </div>
+
+      <UnifiedAuthModal
+        serverUrl={serverUrl}
+        authInfo={authInfo}
+        onAuthInfoChanged={onAuthInfoChanged}
+        onSwitchToSetup={onSwitchToSetup}
+        onUnlocked={onUnlocked}
+        onContinueAsGuest={allowGuest ? onContinueAsGuest : undefined}
+        dismissable={false}
+        embedded
+        showUrlBar={allowChangeServerUrl}
+      />
     </div>
   );
 };
@@ -594,7 +802,7 @@ export const ClientOnboardingModal: React.FC<ClientOnboardingModalProps> = ({
   onDismiss,
 }) => {
   const [step, setStep] = useState<'choice' | 'remote'>('choice');
-  const [serverUrl, setServerUrl] = useState('http://192.168.1.10:3000');
+  const [serverUrl, setServerUrl] = useState(() => getConfiguredRemoteServerUrl());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

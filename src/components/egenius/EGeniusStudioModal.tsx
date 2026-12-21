@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { invokeRpc } from '../../bridge';
+import { AquaButton, AquaGroupBox, AquaSelect } from '../AquaPrimitives';
 import {
   DEFAULT_ADVANCED,
   DEFAULT_BASIC,
@@ -18,6 +19,9 @@ import {
   advancedToScript,
   basicToAdvanced,
   clampLimit,
+  findMatchingMixPreset,
+  type CustomDspMode,
+  type EGeniusStudioTab,
 } from './constants';
 import { EngineOptionsBanner, EngineSelector } from './EngineSelector';
 import { LivePreviewSidebar } from './LivePreviewSidebar';
@@ -60,6 +64,26 @@ interface EGeniusStudioModalProps {
   onClose: () => void;
 }
 
+function resolveTabForProfile(prof: EGeniusProfileRecord | null): EGeniusStudioTab {
+  if (!prof) return 'genius_mix';
+  const tier = prof.config?.tier || prof.tier || 'basic';
+  if (tier === 'advanced') return 'studio_console';
+  if (tier === 'formula' || tier === 'script') return 'custom_dsp';
+  const basic = prof.config?.basic ? { ...DEFAULT_BASIC, ...prof.config.basic } : DEFAULT_BASIC;
+  return findMatchingMixPreset(basic) === 'custom' ? 'tone_board' : 'genius_mix';
+}
+
+function resolveDspModeForProfile(prof: EGeniusProfileRecord | null): CustomDspMode {
+  const tier = prof?.config?.tier || prof?.tier;
+  return tier === 'formula' ? 'formula' : 'script';
+}
+
+function tabToBackendTier(tab: EGeniusStudioTab, dspMode: CustomDspMode): EGeniusProfileTier {
+  if (tab === 'studio_console') return 'advanced';
+  if (tab === 'custom_dsp') return dspMode === 'formula' ? 'formula' : 'script';
+  return 'basic';
+}
+
 export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
   mode,
   seedTrack,
@@ -79,6 +103,9 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     return profiles.find((p) => p.isDefault) || profiles[0] || null;
   }, [playlist?.egenius_profile_id, profiles]);
 
+  const initialTab = useMemo(() => resolveTabForProfile(initialProfile), [initialProfile]);
+  const initialDspMode = useMemo(() => resolveDspModeForProfile(initialProfile), [initialProfile]);
+
   const [selectedProfileId, setSelectedProfileId] = useState<number>(initialProfile?.id ?? -1);
   const [sonicEnabled, setSonicEnabled] = useState<boolean>(true);
   useEffect(() => {
@@ -88,7 +115,11 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       })
       .catch(() => {});
   }, []);
-  const [tier, setTier] = useState<EGeniusProfileTier>(initialProfile?.config?.tier || 'basic');
+
+  const [activeTab, setActiveTab] = useState<EGeniusStudioTab>(initialTab);
+  const [dspMode, setDspMode] = useState<CustomDspMode>(initialDspMode);
+  const tier = tabToBackendTier(activeTab, dspMode);
+
   const [engine, setEngine] = useState<EGeniusEngine>(initialProfile?.config?.engine || 'rtunes_hybrid');
   const [blissMode, setBlissMode] = useState<BlissPathMode>(
     initialProfile?.config?.blissMode || 'seed_anchored'
@@ -129,11 +160,14 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
   );
 
   const [showRefBar, setShowRefBar] = useState<boolean>(true);
-  const [activeField, setActiveField] = useState<'filter' | 'score' | 'script'>('score');
+  const [activeField, setActiveField] = useState<'filter' | 'score' | 'script'>(
+    initialDspMode === 'formula' ? 'score' : 'script'
+  );
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const scoreTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scriptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const customLimitInputRef = useRef<HTMLInputElement | null>(null);
+  const limitSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const [validationState, setValidationState] = useState<{
     checking: boolean;
@@ -180,12 +214,16 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
   useEffect(() => {
     if (focusField === 'limit') {
       const t = setTimeout(() => {
-        customLimitInputRef.current?.focus();
-        customLimitInputRef.current?.select();
+        if (activeTab === 'genius_mix') {
+          limitSelectRef.current?.focus();
+        } else {
+          customLimitInputRef.current?.focus();
+          customLimitInputRef.current?.select();
+        }
       }, 60);
       return () => clearTimeout(t);
     }
-  }, [focusField]);
+  }, [focusField, activeTab]);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || null,
@@ -197,8 +235,13 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
 
   const loadProfileIntoDraft = (prof: EGeniusProfileRecord) => {
     setSelectedProfileId(prof.id);
-    const nextTier = prof.config?.tier || prof.tier || 'basic';
-    setTier(nextTier);
+    const nextTab = resolveTabForProfile(prof);
+    const nextDspMode = resolveDspModeForProfile(prof);
+    setActiveTab(nextTab);
+    if (nextTab === 'custom_dsp') {
+      setDspMode(nextDspMode);
+      setActiveField(nextDspMode === 'formula' ? 'score' : 'script');
+    }
     setEngine(prof.config?.engine || 'rtunes_hybrid');
     setBlissMode(prof.config?.blissMode || 'seed_anchored');
     setBlissMetric(prof.config?.blissMetric || 'cosine');
@@ -218,7 +261,13 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     setScriptCfg(
       prof.config?.script ? { ...DEFAULT_SCRIPT, ...prof.config.script } : { ...DEFAULT_SCRIPT }
     );
-    setStatusMsg(`Loaded "${prof.name}" (${nextTier})`);
+    const tabLabels: Record<EGeniusStudioTab, string> = {
+      genius_mix: 'Genius Mix',
+      tone_board: 'Tone Board',
+      studio_console: 'Studio Console',
+      custom_dsp: nextDspMode === 'formula' ? 'Custom DSP · Formula' : 'Custom DSP · Script',
+    };
+    setStatusMsg(`Loaded "${prof.name}" (${tabLabels[nextTab]})`);
   };
 
   const buildCurrentConfig = useCallback((): EGeniusProfileConfig => {
@@ -236,39 +285,34 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     };
   }, [tier, engine, blissMode, blissMetric, lbRadioMode, limit, basicCfg, advCfg, formulaCfg, scriptCfg]);
 
-  const handleTierSwitch = (nextTier: EGeniusProfileTier) => {
-    if (tier === 'basic' && nextTier === 'advanced') {
+  const handleTabSwitch = (nextTab: EGeniusStudioTab) => {
+    if (nextTab === activeTab) return;
+    if ((activeTab === 'genius_mix' || activeTab === 'tone_board') && nextTab === 'studio_console') {
       setAdvCfg(basicToAdvanced(basicCfg));
-    } else if (tier === 'basic' && nextTier === 'formula') {
-      setFormulaCfg(advancedToFormula(basicToAdvanced(basicCfg), engine));
-    } else if (tier === 'basic' && nextTier === 'script') {
-      setScriptCfg(advancedToScript(basicToAdvanced(basicCfg), engine));
-    } else if (tier === 'advanced' && nextTier === 'formula') {
+    } else if ((activeTab === 'genius_mix' || activeTab === 'tone_board') && nextTab === 'custom_dsp') {
+      const derivedAdv = basicToAdvanced(basicCfg);
+      setFormulaCfg(advancedToFormula(derivedAdv, engine));
+      setScriptCfg(advancedToScript(derivedAdv, engine));
+    } else if (activeTab === 'studio_console' && nextTab === 'custom_dsp') {
       setFormulaCfg(advancedToFormula(advCfg, engine));
-    } else if (tier === 'advanced' && nextTier === 'script') {
       setScriptCfg(advancedToScript(advCfg, engine));
-    } else if (tier === 'formula' && nextTier === 'script') {
-      setScriptCfg({
-        code: [
-          formulaCfg.filter ? `if (!(${formulaCfg.filter})) { return 0; }` : 'if (user.loved == -1) { return 0; }',
-          `return clamp(${formulaCfg.score || 'rtunes.composite'}, 0, 2);`,
-        ].join('\n'),
-        includeDisliked: false,
-        minArtistGap: formulaCfg.minArtistGap ?? 8,
-        maxPerAlbum: formulaCfg.maxPerAlbum ?? 1,
-      });
     }
-    setTier(nextTier);
+    setActiveTab(nextTab);
+  };
+
+  const handleDspModeChange = (nextMode: CustomDspMode) => {
+    setDspMode(nextMode);
+    setActiveField(nextMode === 'formula' ? 'score' : 'script');
   };
 
   const runValidation = useCallback(async (): Promise<boolean> => {
-    if (tier === 'basic' || tier === 'advanced') {
+    if (activeTab !== 'custom_dsp') {
       setValidationState({ checking: false, valid: true });
       return true;
     }
     setValidationState((prev) => ({ ...prev, checking: true }));
     try {
-      if (tier === 'script') {
+      if (dspMode === 'script') {
         const res = await invokeRpc<{
           valid: boolean;
           nodeCount?: number;
@@ -325,10 +369,10 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       });
       return false;
     }
-  }, [tier, formulaCfg.filter, formulaCfg.score, scriptCfg.code]);
+  }, [activeTab, dspMode, formulaCfg.filter, formulaCfg.score, scriptCfg.code]);
 
   useEffect(() => {
-    if (tier !== 'formula' && tier !== 'script') {
+    if (activeTab !== 'custom_dsp') {
       setValidationState({ checking: false, valid: true });
       return;
     }
@@ -336,7 +380,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       void runValidation();
     }, 260);
     return () => clearTimeout(timer);
-  }, [tier, runValidation]);
+  }, [activeTab, runValidation]);
 
   const runLivePreview = useCallback(async () => {
     const activeSeedId = previewSeedTrack?.id || seedTrack?.id;
@@ -379,16 +423,16 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     }
   }, [previewSeedTrack?.id, seedTrack?.id, buildCurrentConfig, mixMode]);
 
-  // Auto-debounce preview on Tabs 1Ã¢â‚¬â€œ3; explicit refresh on Tab 4 (Custom DSP)
+  // Auto-debounce preview on Tabs 1–3; explicit refresh on Tab 4 (Custom DSP)
   useEffect(() => {
-    if (tier === 'script') return;
+    if (activeTab === 'custom_dsp') return;
     if (!previewSeedTrack?.id && !seedTrack?.id) return;
     const timer = setTimeout(() => {
       void runLivePreview();
     }, 200);
     return () => clearTimeout(timer);
   }, [
-    tier,
+    activeTab,
     previewSeedTrack?.id,
     seedTrack?.id,
     engine,
@@ -398,21 +442,24 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     mixMode,
     basicCfg,
     advCfg,
-    formulaCfg,
     runLivePreview,
   ]);
 
   // Run initial preview once if opened directly onto a Tab 4 profile
-  const didInitialScriptPreview = useRef(false);
+  const didInitialCustomDspPreview = useRef(false);
   useEffect(() => {
-    if (tier === 'script' && !didInitialScriptPreview.current && (previewSeedTrack?.id || seedTrack?.id)) {
-      didInitialScriptPreview.current = true;
+    if (
+      activeTab === 'custom_dsp' &&
+      !didInitialCustomDspPreview.current &&
+      (previewSeedTrack?.id || seedTrack?.id)
+    ) {
+      didInitialCustomDspPreview.current = true;
       void runLivePreview();
     }
-  }, [tier, previewSeedTrack?.id, seedTrack?.id, runLivePreview]);
+  }, [activeTab, previewSeedTrack?.id, seedTrack?.id, runLivePreview]);
 
   const insertTokenAtCursor = (token: string) => {
-    if (tier === 'formula' && activeField === 'filter') {
+    if (dspMode === 'formula' && activeField === 'filter') {
       const el = filterInputRef.current;
       const cur = formulaCfg.filter || '';
       const start = el?.selectionStart ?? cur.length;
@@ -420,7 +467,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       setFormulaCfg((p) => ({ ...p, filter: cur.slice(0, start) + token + cur.slice(end) }));
       return;
     }
-    if (tier === 'formula') {
+    if (dspMode === 'formula') {
       const el = scoreTextareaRef.current;
       const cur = formulaCfg.score || '';
       const start = el?.selectionStart ?? cur.length;
@@ -428,13 +475,11 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
       setFormulaCfg((p) => ({ ...p, score: cur.slice(0, start) + token + cur.slice(end) }));
       return;
     }
-    if (tier === 'script') {
-      const el = scriptTextareaRef.current;
-      const cur = scriptCfg.code || '';
-      const start = el?.selectionStart ?? cur.length;
-      const end = el?.selectionEnd ?? cur.length;
-      setScriptCfg((p) => ({ ...p, code: cur.slice(0, start) + token + cur.slice(end) }));
-    }
+    const el = scriptTextareaRef.current;
+    const cur = scriptCfg.code || '';
+    const start = el?.selectionStart ?? cur.length;
+    const end = el?.selectionEnd ?? cur.length;
+    setScriptCfg((p) => ({ ...p, code: cur.slice(0, start) + token + cur.slice(end) }));
   };
 
   const handleSaveProfile = async (asNew: boolean, makeDefault = false) => {
@@ -531,14 +576,14 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
     }
   };
 
-  const isFormulaOrScript = tier === 'formula' || tier === 'script';
-  const canApply = !busy && (!isFormulaOrScript || validationState.valid);
+  const isCustomDsp = activeTab === 'custom_dsp';
+  const canApply = !busy && (!isCustomDsp || validationState.valid);
 
-  const stageTabs: { id: EGeniusProfileTier; num: string; label: string }[] = [
-    { id: 'basic', num: '1', label: 'Genius Mix' },
-    { id: 'advanced', num: '2', label: 'Tone Board' },
-    { id: 'formula', num: '3', label: 'Studio Console' },
-    { id: 'script', num: '4', label: 'Custom DSP' },
+  const stageTabs: { id: EGeniusStudioTab; num: string; label: string }[] = [
+    { id: 'genius_mix', num: '1', label: 'Genius Mix' },
+    { id: 'tone_board', num: '2', label: 'Tone Board' },
+    { id: 'studio_console', num: '3', label: 'Studio Console' },
+    { id: 'custom_dsp', num: '4', label: 'Custom DSP' },
   ];
 
   const previewScoreMap = useMemo(() => {
@@ -549,7 +594,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
 
   const previewReasonMap = useMemo(() => {
     const map = new Map<number, string>();
-    previewData?.scored.forEach((s) => map.set(s.track.id, s.breakdown.reasons.join(' Ã‚Â· ')));
+    previewData?.scored.forEach((s) => map.set(s.track.id, s.breakdown.reasons.join(' · ')));
     return map;
   }, [previewData]);
 
@@ -567,15 +612,15 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
             <span>
               eGenius Engine Studio{' '}
               {mode === 'create' && seedTrack
-                ? `Ã¢â‚¬â€ Seed: "${seedTrack.title}" (${seedTrack.artist})`
+                ? `— Seed: "${seedTrack.title}" (${seedTrack.artist})`
                 : playlist
-                ? `Ã¢â‚¬â€ ${playlist.name}`
+                ? `— ${playlist.name}`
                 : ''}
             </span>
           </div>
-          <button className="aqua-btn" style={{ padding: '1px 6px' }} onClick={onClose}>
+          <AquaButton type="button" style={{ padding: '1px 6px' }} onClick={onClose}>
             <X size={13} />
-          </button>
+          </AquaButton>
         </div>
 
         {/* 3-Column Body */}
@@ -604,7 +649,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
             onDeleteProfile={() => void handleDeleteProfile()}
           />
 
-          {/* Column 2: 4-Stage Apple-Esque Workbench */}
+          {/* Column 2: 4-Stage Aqua Workbench */}
           <div
             style={{
               flex: 1,
@@ -616,7 +661,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
               overflow: 'hidden',
             }}
           >
-            {/* Segmented Stage Bar + Mix Count */}
+            {/* Segmented Stage Bar (+ Engine / Mix Count controls on Tabs 2–4) */}
             <div
               style={{
                 padding: '10px 14px',
@@ -633,8 +678,8 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                     <button
                       key={tab.id}
                       type="button"
-                      className={`segmented-btn ${tier === tab.id ? 'active' : ''}`}
-                      onClick={() => handleTierSwitch(tab.id)}
+                      className={`segmented-btn ${activeTab === tab.id ? 'active' : ''}`}
+                      onClick={() => handleTabSwitch(tab.id)}
                       style={{ fontSize: 11.5 }}
                     >
                       {tab.num}. {tab.label}
@@ -642,59 +687,60 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                   ))}
                 </div>
 
-                {/* Engine Picker Pill */}
-                <EngineSelector
-                  engine={engine}
-                  sonicEnabled={sonicEnabled}
-                  onEngineChange={setEngine}
-                />
+                {activeTab !== 'genius_mix' && (
+                  <EngineSelector
+                    engine={engine}
+                    sonicEnabled={sonicEnabled}
+                    onEngineChange={setEngine}
+                  />
+                )}
               </div>
 
-              {/* Mix Count Presets + Custom Numeric (5..500) + Depth */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Tracks:</span>
-                  <div className="segmented-group">
-                    {TRACK_COUNT_PRESETS.map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        className={`segmented-btn ${limit === n ? 'active' : ''}`}
-                        onClick={() => setLimit(n)}
-                      >
-                        {n}
-                      </button>
-                    ))}
+              {activeTab !== 'genius_mix' && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Tracks:</span>
+                    <div className="segmented-group">
+                      {TRACK_COUNT_PRESETS.map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          className={`segmented-btn ${limit === n ? 'active' : ''}`}
+                          onClick={() => setLimit(n)}
+                        >
+                          {n}
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
+                      <span style={{ fontSize: 10.5, color: '#475569' }}>Custom:</span>
+                      <input
+                        ref={customLimitInputRef}
+                        type="number"
+                        min={5}
+                        max={500}
+                        className="aqua-input"
+                        style={{ width: 62, fontSize: 11.5, padding: '2px 6px', fontFamily: 'var(--font-mono)' }}
+                        value={limit}
+                        onChange={(e) => setLimit(clampLimit(Number(e.target.value)))}
+                      />
+                    </div>
                   </div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
-                    <span style={{ fontSize: 10.5, color: '#475569' }}>Custom:</span>
-                    <input
-                      ref={customLimitInputRef}
-                      type="number"
-                      min={5}
-                      max={500}
-                      className="aqua-input"
-                      style={{ width: 62, fontSize: 11.5, padding: '2px 6px', fontFamily: 'var(--font-mono)' }}
-                      value={limit}
-                      onChange={(e) => setLimit(clampLimit(Number(e.target.value)))}
-                    />
-                  </div>
-                </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Mix Depth:</span>
-                  <select
-                    className="aqua-input"
-                    style={{ fontSize: 11, padding: '2px 7px' }}
-                    value={mixMode}
-                    onChange={(e) => setMixMode(e.target.value as 'hits' | 'balanced' | 'deep')}
-                  >
-                    <option value="hits">Hits</option>
-                    <option value="balanced">Balanced</option>
-                    <option value="deep">Deep Cuts</option>
-                  </select>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>Mix Depth:</span>
+                    <AquaSelect
+                      style={{ fontSize: 11, padding: '2px 7px' }}
+                      value={mixMode}
+                      onChange={(e) => setMixMode(e.target.value as 'hits' | 'balanced' | 'deep')}
+                    >
+                      <option value="hits">Hits</option>
+                      <option value="balanced">Balanced</option>
+                      <option value="deep">Deep Cuts</option>
+                    </AquaSelect>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             {showSaveAsBox && (
@@ -727,83 +773,102 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                   onChange={(e) => setSaveAsDesc(e.target.value)}
                   style={{ flex: '2 1 220px' }}
                 />
-                <button
+                <AquaButton
                   type="button"
-                  className="aqua-btn primary"
+                  variant="primary"
                   disabled={busy}
                   onClick={() => void handleSaveProfile(true, false)}
                 >
                   Create Profile
-                </button>
-                <button type="button" className="aqua-btn" onClick={() => setShowSaveAsBox(false)}>
+                </AquaButton>
+                <AquaButton type="button" onClick={() => setShowSaveAsBox(false)}>
                   Cancel
-                </button>
+                </AquaButton>
               </div>
             )}
 
             {/* Main Workbench Scroll Area */}
             <div style={{ flex: 1, overflowY: 'auto', padding: '12px 14px' }}>
-              {/* Dynamic Engine Options Banner */}
-              <EngineOptionsBanner
-                engine={engine}
-                blissMode={blissMode}
-                blissMetric={blissMetric}
-                lbRadioMode={lbRadioMode}
-                onBlissModeChange={setBlissMode}
-                onBlissMetricChange={setBlissMetric}
-                onLbRadioModeChange={setLbRadioMode}
-              />
+              {activeTab !== 'genius_mix' && (
+                <EngineOptionsBanner
+                  engine={engine}
+                  blissMode={blissMode}
+                  blissMetric={blissMetric}
+                  lbRadioMode={lbRadioMode}
+                  onBlissModeChange={setBlissMode}
+                  onBlissMetricChange={setBlissMetric}
+                  onLbRadioModeChange={setLbRadioMode}
+                />
+              )}
 
-              {/* Stage 1: Genius Mix */}
-              {tier === 'basic' && (
+              {/* Tab 1: Genius Mix (Dropdown-Only Preset Mode) */}
+              {activeTab === 'genius_mix' && (
                 <GeniusMix
+                  engine={engine}
+                  sonicEnabled={sonicEnabled}
+                  blissMode={blissMode}
+                  blissMetric={blissMetric}
+                  lbRadioMode={lbRadioMode}
+                  basicCfg={basicCfg}
+                  limit={limit}
+                  mixMode={mixMode}
+                  limitSelectRef={limitSelectRef}
+                  onEngineChange={setEngine}
+                  onBlissModeChange={setBlissMode}
+                  onBlissMetricChange={setBlissMetric}
+                  onLbRadioModeChange={setLbRadioMode}
+                  onSelectPreset={(cfg) => setBasicCfg(cfg)}
+                  onLimitChange={(n) => setLimit(clampLimit(n))}
+                  onMixModeChange={setMixMode}
+                  onPromoteToToneBoard={() => handleTabSwitch('tone_board')}
+                />
+              )}
+
+              {/* Tab 2: Tone Board (6 High-Level Percentage Sliders) */}
+              {activeTab === 'tone_board' && (
+                <ToneBoard
                   engine={engine}
                   basicCfg={basicCfg}
                   onChange={setBasicCfg}
-                  onPromoteToToneBoard={() => handleTierSwitch('advanced')}
+                  onPromoteToStudioConsole={() => handleTabSwitch('studio_console')}
                 />
               )}
 
-              {/* Stage 2: Tone Board */}
-              {tier === 'advanced' && (
-                <ToneBoard
+              {/* Tab 3: Studio Console (Multi-Signal Weights & Distance Math) */}
+              {activeTab === 'studio_console' && (
+                <StudioConsole
                   advCfg={advCfg}
                   onChange={setAdvCfg}
-                  onExportToFormula={() => handleTierSwitch('formula')}
-                  onExportToScript={() => handleTierSwitch('script')}
+                  onExportToScript={() => handleTabSwitch('custom_dsp')}
                 />
               )}
 
-              {/* Stages 3 & 4: Studio Console & Custom DSP */}
-              {(tier === 'formula' || tier === 'script') && (
+              {/* Tab 4: Custom DSP (Formula Expression & Custom DSP Script) */}
+              {activeTab === 'custom_dsp' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="aqua-group-box" style={{ padding: 10 }}>
-                    {tier === 'formula' ? (
-                      <StudioConsole
-                        formulaCfg={formulaCfg}
-                        filterInputRef={filterInputRef}
-                        scoreTextareaRef={scoreTextareaRef}
-                        onFocusField={(field) => setActiveField(field)}
-                        onChange={setFormulaCfg}
-                      />
-                    ) : (
-                      <CustomDsp
-                        scriptCfg={scriptCfg}
-                        scriptTextareaRef={scriptTextareaRef}
-                        previewLoading={previewLoading}
-                        onFocusField={() => setActiveField('script')}
-                        onRunPreview={() => void runLivePreview()}
-                        onChange={setScriptCfg}
-                      />
-                    )}
+                  <AquaGroupBox style={{ padding: 10 }}>
+                    <CustomDsp
+                      dspMode={dspMode}
+                      formulaCfg={formulaCfg}
+                      scriptCfg={scriptCfg}
+                      filterInputRef={filterInputRef}
+                      scoreTextareaRef={scoreTextareaRef}
+                      scriptTextareaRef={scriptTextareaRef}
+                      previewLoading={previewLoading}
+                      onModeChange={handleDspModeChange}
+                      onFocusField={(field) => setActiveField(field)}
+                      onRunPreview={() => void runLivePreview()}
+                      onFormulaChange={setFormulaCfg}
+                      onScriptChange={setScriptCfg}
+                    />
 
                     {/* Validation Badge */}
                     <div style={{ marginTop: 8, fontSize: 11 }}>
                       {validationState.valid ? (
                         <span style={{ color: '#15803d', fontWeight: 600 }}>
-                          Ã¢Å“â€œ AST Valid ({validationState.nodeCount ?? 0} nodes
+                          ✓ AST Valid ({validationState.nodeCount ?? 0} nodes
                           {typeof validationState.sampleOutput === 'number'
-                            ? ` Ã‚Â· sample = ${validationState.sampleOutput.toFixed(3)}`
+                            ? ` · sample = ${validationState.sampleOutput.toFixed(3)}`
                             : ''}
                           )
                         </span>
@@ -823,7 +888,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                       )}
                     </div>
 
-                    {/* Variable & Function Pills */}
+                    {/* Variable & Function Chips */}
                     <div style={{ marginTop: 8, borderTop: '1px solid #cbd5e1', paddingTop: 7 }}>
                       <button
                         type="button"
@@ -852,10 +917,9 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                                 {grp.label}
                               </span>
                               {grp.tokens.map((tok) => (
-                                <button
+                                <AquaButton
                                   key={tok}
                                   type="button"
-                                  className="aqua-btn"
                                   style={{
                                     padding: '1px 5px',
                                     fontSize: 9.5,
@@ -865,14 +929,14 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                                   onClick={() => insertTokenAtCursor(tok)}
                                 >
                                   {tok}
-                                </button>
+                                </AquaButton>
                               ))}
                             </div>
                           ))}
                         </div>
                       )}
                     </div>
-                  </div>
+                  </AquaGroupBox>
                 </div>
               )}
             </div>
@@ -919,12 +983,12 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
             )}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="aqua-btn" onClick={onClose}>
+            <AquaButton type="button" onClick={onClose}>
               Cancel
-            </button>
-            <button
+            </AquaButton>
+            <AquaButton
               type="button"
-              className="aqua-btn primary"
+              variant="primary"
               disabled={!canApply}
               onClick={() => void handleApplyClick()}
             >
@@ -933,7 +997,7 @@ export const EGeniusStudioModal: React.FC<EGeniusStudioModalProps> = ({
                 : mode === 'create'
                 ? 'Start eGenius Radio'
                 : 'Apply & Refresh Mix'}
-            </button>
+            </AquaButton>
           </div>
         </div>
       </div>

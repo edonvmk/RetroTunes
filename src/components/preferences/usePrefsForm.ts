@@ -97,6 +97,12 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'hardwareAccelMode',
   'metadataHydrationMode',
   'lyricImportMode',
+  'lrclibAuthMode',
+  'lrclibRateLimitPreset',
+  'lrclibRequestsPerMin',
+  'lrclibUserAgent',
+  'lrclibAppId',
+  'lrclibApiKey',
   'transcoderUpdateSchedule',
   'lastTranscoderUpdateCheckAt',
   'authGateEnabled',
@@ -166,11 +172,11 @@ export function usePrefsForm({
     auto_connect: boolean;
     folder_map: Record<string, string>;
   }>({
-    name: 'Homelab Media NAS',
+    name: '',
     protocol: 'smb',
-    host: '192.168.1.9',
-    base_path: '/PVE-Media',
-    username: 'shares',
+    host: '',
+    base_path: '',
+    username: '',
     password: '',
     auto_connect: true,
     folder_map: {

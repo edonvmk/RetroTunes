@@ -1,8 +1,8 @@
 import React from 'react';
-import { RefreshCw } from 'lucide-react';
 import { invokeRpc } from '../../bridge';
 import { PrefsFormContext } from './usePrefsForm';
 import { useSharedSections } from './SharedSections';
+import { MetadataHydrationPanel } from './MetadataHydrationPanel';
 
 interface LibraryCacheTabProps {
   prefs: PrefsFormContext;
@@ -39,6 +39,13 @@ export const LibraryCacheTab: React.FC<LibraryCacheTabProps> = ({ prefs, onResca
                   </button>
                   <button
                     type="button"
+                    className={`segmented-btn ${librarySubTab === 'metadata' ? 'active' : ''}`}
+                    onClick={() => setLibrarySubTab('metadata')}
+                  >
+                    Metadata
+                  </button>
+                  <button
+                    type="button"
                     className={`segmented-btn ${librarySubTab === 'ssdBinaries' ? 'active' : ''}`}
                     onClick={() => setLibrarySubTab('ssdBinaries')}
                   >
@@ -53,9 +60,9 @@ export const LibraryCacheTab: React.FC<LibraryCacheTabProps> = ({ prefs, onResca
                   {renderSharesSection(false)}
                   <div className="aqua-group-box">
                     <strong style={{ display: 'block', marginBottom: 8 }}>
-                      Library Scanning &amp; Metadata Strategy
+                      Library Scanning
                     </strong>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer', marginBottom: 10 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, fontWeight: 600, cursor: 'pointer' }}>
                       <input
                         type="checkbox"
                         checked={form.backgroundWatchers !== false}
@@ -63,51 +70,13 @@ export const LibraryCacheTab: React.FC<LibraryCacheTabProps> = ({ prefs, onResca
                       />
                       <span>Enable background filesystem watchers &amp; periodic scans</span>
                     </label>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      Media Metadata Hydration:
-                    </label>
-                    <select
-                      className="aqua-input"
-                      style={{ width: '100%', marginBottom: 10 }}
-                      value={form.metadataHydrationMode || 'hybrid'}
-                      onChange={(e) => updateField('metadataHydrationMode', e.target.value as any)}
-                    >
-                      <option value="hybrid">Hybrid (Recommended): Phased Scan + Gentle Background Tagging</option>
-                      <option value="on_demand">On-Demand Only: Load Tags/Covers When Viewing or Playing</option>
-                    </select>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                      Lyric Import:
-                    </label>
-                    <select
-                      className="aqua-input"
-                      style={{ width: '100%', marginBottom: 10 }}
-                      value={(form as any).lyricImportMode || 'auto'}
-                      onChange={(e) => updateField('lyricImportMode' as any, e.target.value as any)}
-                    >
-                      <option value="auto">Automatic (Recommended): Background Sweep + Auto-Fetch on Play</option>
-                      <option value="on_demand">On-Demand Only: Import During Manual Hydration (No Background Sweep)</option>
-                      <option value="off">Off: Disable Local &amp; Provider Lyric Import</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="aqua-btn primary"
-                      onClick={async () => {
-                        setStatusBanner('Cleaning library filenames & queuing tag hydration...');
-                        const res = await invokeRpc<{
-                          tracksCleaned: number;
-                          videosCleaned: number;
-                          tvReclassified: number;
-                        }>('indexer:cleanAllTitles', true);
-                        setStatusBanner(
-                          `Cleaned ${res.tracksCleaned} song titles, ${res.videosCleaned} video titles (${res.tvReclassified} TV specials reclassified).`
-                        );
-                      }}
-                    >
-                      <RefreshCw size={12} /> Clean All Library Titles &amp; Hydrate Metadata Now
-                    </button>
                   </div>
                   {renderSonicCard(false)}
                 </>
+              )}
+
+              {librarySubTab === 'metadata' && (
+                <MetadataHydrationPanel prefs={prefs} scope="local" />
               )}
 
               {librarySubTab === 'ssdBinaries' && (

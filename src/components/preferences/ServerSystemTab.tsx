@@ -9,6 +9,7 @@ import {
 } from '../../bridge';
 import { PrefsFormContext } from './usePrefsForm';
 import { useSharedSections } from './SharedSections';
+import { MetadataHydrationPanel } from './MetadataHydrationPanel';
 
 interface ServerSystemTabProps {
   prefs: PrefsFormContext;
@@ -76,6 +77,13 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
                     onClick={() => setServerSubTab('hostMedia')}
                   >
                     Host &amp; Media
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${serverSubTab === 'metadata' ? 'active' : ''}`}
+                    onClick={() => setServerSubTab('metadata')}
+                  >
+                    Metadata
                   </button>
                   <button
                     type="button"
@@ -275,23 +283,6 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
                         ))}
                       </div>
                     </div>
-
-                    <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid #d5dce6' }}>
-                      <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-                        Server Metadata Hydration Strategy:
-                      </label>
-                      <select
-                        className="aqua-input"
-                        style={{ width: '100%' }}
-                        value={serverHostForm.metadataHydrationMode || 'hybrid'}
-                        onChange={(e) =>
-                          updateServerHostField('metadataHydrationMode', e.target.value as any)
-                        }
-                      >
-                        <option value="hybrid">Hybrid (Recommended): Phased Scan + Gentle Background Tagging</option>
-                        <option value="on_demand">On-Demand Only: Load Tags/Covers When Viewing or Playing</option>
-                      </select>
-                    </div>
                   </div>
 
                   {renderMediaRootsSection(
@@ -302,6 +293,14 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
                   )}
                   {renderSharesSection(isRemoteDesktopServerMode)}
                 </>
+              )}
+
+              {serverSubTab === 'metadata' && (
+                <MetadataHydrationPanel
+                  prefs={prefs}
+                  scope="serverHost"
+                  useRemoteRpc={isRemoteDesktopServerMode}
+                />
               )}
 
               {serverSubTab === 'securityRbac' && (
@@ -518,23 +517,6 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
                     Administrative tasks running on the host database and media scanner.
                   </p>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 10 }}>
-                    <button
-                      type="button"
-                      className="aqua-btn primary"
-                      onClick={async () => {
-                        setStatusBanner('Cleaning library titles & queuing tag hydration...');
-                        const res = await invokeForServerScope<{
-                          tracksCleaned: number;
-                          videosCleaned: number;
-                          tvReclassified: number;
-                        }>(isRemoteDesktopServerMode, 'indexer:cleanAllTitles', true);
-                        setStatusBanner(
-                          `Cleaned ${res.tracksCleaned} song titles, ${res.videosCleaned} video titles (${res.tvReclassified} TV specials).`
-                        );
-                      }}
-                    >
-                      <RefreshCw size={12} /> Clean All Library Titles &amp; Hydrate
-                    </button>
                     <button
                       type="button"
                       className="aqua-btn"

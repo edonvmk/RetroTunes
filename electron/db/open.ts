@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -11,17 +12,114 @@ import { initStoreSchema } from './schema/store';
 import { initUsersSchema } from './schema/users';
 import { backfillTrackUids } from './index';
 
+export type LibraryNamespace =
+  | { kind: 'standalone' }
+  | { kind: 'remote'; serverUrl: string; userId: number | null };
+
 let coreDbInstance: Database.Database | null = null;
+let rootCoreDbInstance: Database.Database | null = null;
 let cacheDbInstance: Database.Database | null = null;
 let videoDbInstance: Database.Database | null = null;
 let storeDbInstance: Database.Database | null = null;
 let usersDbInstance: Database.Database | null = null;
+let rootDataDir = '';
+let rootCorePath = '';
+let activeNamespace: LibraryNamespace = { kind: 'standalone' };
 let dbFilePath = '';
 let cacheDbFilePath = '';
 let videoDbFilePath = '';
 let storeDbFilePath = '';
 let usersDbFilePath = '';
 let shutdownHooksRegistered = false;
+
+function parseRemoteNamespaceTarget(rawServerUrl: string): {
+  serverUrl: string;
+  normalizedHostPort: string;
+  serverHash: string;
+} {
+  const trimmed = (rawServerUrl || '').trim();
+  if (!trimmed) {
+    throw new Error('Remote library namespace requires a non-empty serverUrl.');
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error(`Invalid remote serverUrl for library namespace: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported remote serverUrl protocol for library namespace: ${parsed.protocol}`);
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) {
+    throw new Error(`Invalid remote serverUrl hostname for library namespace: ${trimmed}`);
+  }
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const normalizedHostPort = `${hostname}:${port}`;
+  const serverHash = crypto.createHash('sha256').update(normalizedHostPort).digest('hex').slice(0, 16);
+  const isDefaultPort =
+    (parsed.protocol === 'http:' && port === '80') ||
+    (parsed.protocol === 'https:' && port === '443');
+  const cleanHost = isDefaultPort ? hostname : `${hostname}:${port}`;
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const serverUrl = `${parsed.protocol}//${cleanHost}${cleanPath}`;
+  return { serverUrl, normalizedHostPort, serverHash };
+}
+
+function normalizeNamespace(next: LibraryNamespace): LibraryNamespace {
+  if (next.kind === 'standalone') {
+    return { kind: 'standalone' };
+  }
+  const { serverUrl } = parseRemoteNamespaceTarget(next.serverUrl);
+  const userId =
+    next.userId !== null && Number.isFinite(next.userId) && next.userId >= 0
+      ? Math.trunc(next.userId)
+      : null;
+  return { kind: 'remote', serverUrl, userId };
+}
+
+function getNamespaceKey(ns: LibraryNamespace): string {
+  if (ns.kind === 'standalone') return 'standalone';
+  const { serverHash } = parseRemoteNamespaceTarget(ns.serverUrl);
+  const userSegment =
+    ns.userId !== null && Number.isFinite(ns.userId) && ns.userId >= 0
+      ? String(Math.trunc(ns.userId))
+      : '0';
+  return `remote:${serverHash}_u${userSegment}`;
+}
+
+function resolveNamespacePaths(
+  dataDir: string,
+  baseCorePath: string,
+  ns: LibraryNamespace
+): {
+  namespaceDir: string;
+  corePath: string;
+  videoPath: string;
+  fallbackSubdir?: string;
+} {
+  if (ns.kind === 'standalone') {
+    return {
+      namespaceDir: dataDir,
+      corePath: baseCorePath || path.join(dataDir, 'core.sqlite'),
+      videoPath: path.join(dataDir, 'video.sqlite'),
+    };
+  }
+  const { serverHash } = parseRemoteNamespaceTarget(ns.serverUrl);
+  const userSegment =
+    ns.userId !== null && Number.isFinite(ns.userId) && ns.userId >= 0
+      ? String(Math.trunc(ns.userId))
+      : '0';
+  const folderName = `${serverHash}_u${userSegment}`;
+  const namespaceDir = path.join(dataDir, 'remote_mirrors', folderName);
+  return {
+    namespaceDir,
+    corePath: path.join(namespaceDir, 'core.sqlite'),
+    videoPath: path.join(namespaceDir, 'video.sqlite'),
+    fallbackSubdir: path.join('remote_mirrors', folderName),
+  };
+}
 
 function resolveWritableDataDir(customPath?: string): { dataDir: string; corePath: string } {
   const explicit = customPath || process.env.RTUNES_DB_PATH?.trim();
@@ -52,7 +150,11 @@ function resolveWritableDataDir(customPath?: string): { dataDir: string; corePat
   return { dataDir: fallbackDir, corePath: path.join(fallbackDir, 'core.sqlite') };
 }
 
-function openConfiguredDb(targetPath: string, fallbackName: string): { db: Database.Database; actualPath: string } {
+function openConfiguredDb(
+  targetPath: string,
+  fallbackName: string,
+  fallbackSubdir?: string
+): { db: Database.Database; actualPath: string } {
   let db: Database.Database;
   let actualPath = targetPath;
   try {
@@ -79,7 +181,9 @@ function openConfiguredDb(targetPath: string, fallbackName: string): { db: Datab
     if (!isPermissionError) {
       throw err;
     }
-    const fallbackDir = path.join(os.tmpdir(), 'retrotunes-data');
+    const fallbackDir = fallbackSubdir
+      ? path.join(os.tmpdir(), 'retrotunes-data', fallbackSubdir)
+      : path.join(os.tmpdir(), 'retrotunes-data');
     fs.mkdirSync(fallbackDir, { recursive: true });
     actualPath = path.join(fallbackDir, fallbackName);
     logger.warn(
@@ -101,26 +205,179 @@ function openConfiguredDb(targetPath: string, fallbackName: string): { db: Datab
   return { db, actualPath };
 }
 
+function closeDbSafe(label: string, conn: Database.Database | null): void {
+  if (!conn) return;
+  try {
+    conn.close();
+  } catch (err) {
+    logger.debug('DB', `Error closing ${label} database`, { error: String(err) });
+  }
+}
+
+function ensureNamespaceDir(dirPath: string): void {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+  } catch (err) {
+    logger.warn(
+      'DB',
+      `Could not create namespace directory ${dirPath}; openConfiguredDb will attempt fallback.`,
+      { error: String(err) },
+      undefined,
+      'namespace'
+    );
+  }
+}
+
 export function closeAllDatabases(): void {
   for (const [label, conn] of [
     ['core', coreDbInstance],
+    ['root_core', rootCoreDbInstance !== coreDbInstance ? rootCoreDbInstance : null],
     ['affinity_cache', cacheDbInstance],
     ['video', videoDbInstance],
     ['store', storeDbInstance],
     ['users', usersDbInstance],
   ] as const) {
-    if (!conn) continue;
-    try {
-      conn.close();
-    } catch (err) {
-      logger.debug('DB', `Error closing ${label} database`, { error: String(err) });
-    }
+    closeDbSafe(label, conn);
   }
   coreDbInstance = null;
+  rootCoreDbInstance = null;
   cacheDbInstance = null;
   videoDbInstance = null;
   storeDbInstance = null;
   usersDbInstance = null;
+  rootDataDir = '';
+  rootCorePath = '';
+  dbFilePath = '';
+  cacheDbFilePath = '';
+  videoDbFilePath = '';
+  storeDbFilePath = '';
+  usersDbFilePath = '';
+  activeNamespace = { kind: 'standalone' };
+}
+
+/**
+ * Returns a copy of the currently active library namespace (`standalone` or isolated `remote` mirror).
+ * @calledBy electron/providers/remoteServer.ts, electron/main.ts
+ * @calls (none)
+ */
+export function getActiveLibraryNamespace(): LibraryNamespace {
+  return activeNamespace.kind === 'standalone'
+    ? { kind: 'standalone' }
+    : {
+        kind: 'remote',
+        serverUrl: activeNamespace.serverUrl,
+        userId: activeNamespace.userId,
+      };
+}
+
+/**
+ * Switches the active `core.sqlite` and `video.sqlite` connections to either the root Standalone
+ * namespace or an isolated per-server/per-user mirror under `<dataDir>/remote_mirrors/<serverHash>_u<userId>/`,
+ * leaving `affinity_cache.sqlite`, `store.sqlite`, and `users.sqlite` anchored at root `<dataDir>`.
+ * @calledBy electron/main.ts, electron/rpc/settingsFields.ts, electron/cli/client.ts
+ * @calls resolveWritableDataDir, resolveNamespacePaths, ensureNamespaceDir, closeDbSafe, openConfiguredDb, initCoreSchema, initVideoSchema, backfillTrackUids, registerDbShutdownHooks
+ */
+export function switchActiveLibraryNamespace(next: LibraryNamespace): {
+  switched: boolean;
+  namespace: LibraryNamespace;
+  corePath: string;
+  videoPath: string;
+} {
+  const normalizedNext = normalizeNamespace(next);
+  if (!rootDataDir || !rootCorePath) {
+    const resolved = resolveWritableDataDir();
+    rootDataDir = resolved.dataDir;
+    rootCorePath = resolved.corePath;
+  }
+
+  const prevNamespace = getActiveLibraryNamespace();
+  const prevKey = getNamespaceKey(prevNamespace);
+  const nextKey = getNamespaceKey(normalizedNext);
+  const target = resolveNamespacePaths(rootDataDir, rootCorePath, normalizedNext);
+
+  if (prevKey === nextKey) {
+    return {
+      switched: false,
+      namespace: prevNamespace,
+      corePath: dbFilePath || target.corePath,
+      videoPath: videoDbFilePath || target.videoPath,
+    };
+  }
+
+  const start = Date.now();
+  ensureNamespaceDir(target.namespaceDir);
+
+  closeDbSafe('core', coreDbInstance !== rootCoreDbInstance ? coreDbInstance : null);
+  closeDbSafe('video', videoDbInstance);
+  if (normalizedNext.kind === 'standalone' && rootCoreDbInstance) {
+    coreDbInstance = rootCoreDbInstance;
+    videoDbInstance = null;
+  } else {
+    coreDbInstance = null;
+    videoDbInstance = null;
+  }
+  dbFilePath = '';
+  videoDbFilePath = '';
+
+  let openedCore: { db: Database.Database; actualPath: string } | null = null;
+  let openedVideo: { db: Database.Database; actualPath: string } | null = null;
+  try {
+    openedCore = openConfiguredDb(target.corePath, 'core.sqlite', target.fallbackSubdir);
+    openedVideo = openConfiguredDb(target.videoPath, 'video.sqlite', target.fallbackSubdir);
+    initCoreSchema(openedCore.db);
+    initVideoSchema(openedVideo.db);
+
+    activeNamespace = normalizedNext;
+    coreDbInstance = openedCore.db;
+    videoDbInstance = openedVideo.db;
+    dbFilePath = openedCore.actualPath;
+    videoDbFilePath = openedVideo.actualPath;
+  } catch (err) {
+    closeDbSafe('core', openedCore?.db ?? null);
+    closeDbSafe('video', openedVideo?.db ?? null);
+    coreDbInstance = null;
+    videoDbInstance = null;
+    dbFilePath = '';
+    videoDbFilePath = '';
+    activeNamespace = prevNamespace;
+    throw err;
+  }
+
+  const backfilledUids = backfillTrackUids();
+  registerDbShutdownHooks();
+
+  const remoteMeta =
+    normalizedNext.kind === 'remote'
+      ? parseRemoteNamespaceTarget(normalizedNext.serverUrl)
+      : null;
+  logger.info(
+    'DB',
+    `Switched active library namespace from ${prevNamespace.kind} to ${normalizedNext.kind}`,
+    {
+      previousKind: prevNamespace.kind,
+      nextKind: normalizedNext.kind,
+      ...(remoteMeta && normalizedNext.kind === 'remote'
+        ? {
+            serverHostPort: remoteMeta.normalizedHostPort,
+            serverHash: remoteMeta.serverHash,
+            userId: normalizedNext.userId,
+          }
+        : {}),
+      namespaceDir: path.dirname(dbFilePath),
+      corePath: dbFilePath,
+      videoPath: videoDbFilePath,
+      backfilledUids,
+    },
+    Date.now() - start,
+    'namespace'
+  );
+
+  return {
+    switched: true,
+    namespace: getActiveLibraryNamespace(),
+    corePath: dbFilePath,
+    videoPath: videoDbFilePath,
+  };
 }
 
 function registerDbShutdownHooks(): void {
@@ -136,56 +393,103 @@ function registerDbShutdownHooks(): void {
 
 /**
  * Initializes all 5 WAL-configured SQLite domain databases, idempotent column migrations,
- * triggers (including `tracks_date_added_ai`), and FTS5 indexes.
+ * triggers (including `tracks_date_added_ai`), and FTS5 indexes. Preserves `RTUNES_DB_PATH`
+ * / `customPath` for Standalone and authoritative server modes, and respects any active
+ * remote mirror namespace for `core.sqlite` and `video.sqlite`.
  * @calledBy electron/main.ts, electron/server.ts, electron/cli.ts, getCoreDb, getUsersDb
- * @calls openConfiguredDb, backfillTrackUids, registerDbShutdownHooks
+ * @calls resolveWritableDataDir, resolveNamespacePaths, ensureNamespaceDir, openConfiguredDb, backfillTrackUids, registerDbShutdownHooks
  */
 export function initDatabase(customPath?: string): Database.Database {
   if (coreDbInstance && cacheDbInstance && videoDbInstance && storeDbInstance && usersDbInstance) {
     return coreDbInstance;
   }
   const start = Date.now();
-  const { dataDir, corePath } = resolveWritableDataDir(customPath);
+  const resolved = resolveWritableDataDir(customPath);
+  const dataDir = rootDataDir || resolved.dataDir;
+  const baseCorePath = rootCorePath || resolved.corePath;
+  rootDataDir = dataDir;
+  rootCorePath = baseCorePath;
 
-  logger.info('DB', `Initializing domain-split SQLite + FTS5 databases under ${dataDir}`);
-  const coreOpened = openConfiguredDb(corePath, 'core.sqlite');
-  const coreDb = coreOpened.db;
-  dbFilePath = coreOpened.actualPath;
+  const nsTarget = resolveNamespacePaths(dataDir, baseCorePath, activeNamespace);
+  let ensuredRemoteDir = false;
 
-  const cacheOpened = openConfiguredDb(path.join(dataDir, 'affinity_cache.sqlite'), 'affinity_cache.sqlite');
-  const cacheDb = cacheOpened.db;
-  cacheDbFilePath = cacheOpened.actualPath;
+  logger.info('DB', `Initializing domain-split SQLite + FTS5 databases under ${dataDir}`, {
+    namespaceKind: activeNamespace.kind,
+    namespaceDir: nsTarget.namespaceDir,
+  });
 
-  const videoOpened = openConfiguredDb(path.join(dataDir, 'video.sqlite'), 'video.sqlite');
-  const videoDb = videoOpened.db;
-  videoDbFilePath = videoOpened.actualPath;
-
-  const storeOpened = openConfiguredDb(path.join(dataDir, 'store.sqlite'), 'store.sqlite');
-  const storeDb = storeOpened.db;
-  storeDbFilePath = storeOpened.actualPath;
-
-  const usersOpened = openConfiguredDb(path.join(dataDir, 'users.sqlite'), 'users.sqlite');
-  const usersDb = usersOpened.db;
-  usersDbFilePath = usersOpened.actualPath;
-
-  // 1. Initialize core.sqlite schema (Music, Playlists, Smart Playlists, Genre Matrix, Settings, Sync)
-  initCoreSchema(coreDb);
-  initCacheSchema(cacheDb);
-  initVideoSchema(videoDb);
-  initStoreSchema(storeDb);
-  initUsersSchema(usersDb);
-
-  // Idempotent migration guard for per-user Feedback & Rating Rules storage
-  const userCols = usersDb.prepare("PRAGMA table_info('users')").all() as { name: string }[];
-  if (!userCols.some((c) => c.name === 'feedback_rules_json')) {
-    usersDb.exec("ALTER TABLE users ADD COLUMN feedback_rules_json TEXT DEFAULT ''");
+  if (!coreDbInstance) {
+    if (activeNamespace.kind === 'remote' && !ensuredRemoteDir) {
+      ensureNamespaceDir(nsTarget.namespaceDir);
+      ensuredRemoteDir = true;
+    }
+    const coreOpened = openConfiguredDb(nsTarget.corePath, 'core.sqlite', nsTarget.fallbackSubdir);
+    try {
+      initCoreSchema(coreOpened.db);
+    } catch (err) {
+      closeDbSafe('core', coreOpened.db);
+      throw err;
+    }
+    coreDbInstance = coreOpened.db;
+    dbFilePath = coreOpened.actualPath;
   }
 
-  coreDbInstance = coreDb;
-  cacheDbInstance = cacheDb;
-  videoDbInstance = videoDb;
-  storeDbInstance = storeDb;
-  usersDbInstance = usersDb;
+  if (!cacheDbInstance) {
+    const cacheOpened = openConfiguredDb(path.join(dataDir, 'affinity_cache.sqlite'), 'affinity_cache.sqlite');
+    try {
+      initCacheSchema(cacheOpened.db);
+    } catch (err) {
+      closeDbSafe('affinity_cache', cacheOpened.db);
+      throw err;
+    }
+    cacheDbInstance = cacheOpened.db;
+    cacheDbFilePath = cacheOpened.actualPath;
+  }
+
+  if (!videoDbInstance) {
+    if (activeNamespace.kind === 'remote' && !ensuredRemoteDir) {
+      ensureNamespaceDir(nsTarget.namespaceDir);
+      ensuredRemoteDir = true;
+    }
+    const videoOpened = openConfiguredDb(nsTarget.videoPath, 'video.sqlite', nsTarget.fallbackSubdir);
+    try {
+      initVideoSchema(videoOpened.db);
+    } catch (err) {
+      closeDbSafe('video', videoOpened.db);
+      throw err;
+    }
+    videoDbInstance = videoOpened.db;
+    videoDbFilePath = videoOpened.actualPath;
+  }
+
+  if (!storeDbInstance) {
+    const storeOpened = openConfiguredDb(path.join(dataDir, 'store.sqlite'), 'store.sqlite');
+    try {
+      initStoreSchema(storeOpened.db);
+    } catch (err) {
+      closeDbSafe('store', storeOpened.db);
+      throw err;
+    }
+    storeDbInstance = storeOpened.db;
+    storeDbFilePath = storeOpened.actualPath;
+  }
+
+  if (!usersDbInstance) {
+    const usersOpened = openConfiguredDb(path.join(dataDir, 'users.sqlite'), 'users.sqlite');
+    try {
+      initUsersSchema(usersOpened.db);
+      // Idempotent migration guard for per-user Feedback & Rating Rules storage
+      const userCols = usersOpened.db.prepare("PRAGMA table_info('users')").all() as { name: string }[];
+      if (!userCols.some((c) => c.name === 'feedback_rules_json')) {
+        usersOpened.db.exec("ALTER TABLE users ADD COLUMN feedback_rules_json TEXT DEFAULT ''");
+      }
+    } catch (err) {
+      closeDbSafe('users', usersOpened.db);
+      throw err;
+    }
+    usersDbInstance = usersOpened.db;
+    usersDbFilePath = usersOpened.actualPath;
+  }
 
   backfillTrackUids();
   registerDbShutdownHooks();
@@ -193,6 +497,7 @@ export function initDatabase(customPath?: string): Database.Database {
     'DB',
     'Domain-split SQLite + FTS5 schemas verified and ready.',
     {
+      namespaceKind: activeNamespace.kind,
       corePath: dbFilePath,
       cachePath: cacheDbFilePath,
       videoPath: videoDbFilePath,
@@ -201,7 +506,7 @@ export function initDatabase(customPath?: string): Database.Database {
     },
     Date.now() - start
   );
-  return coreDb;
+  return coreDbInstance;
 }
 
 export function getCoreDb(): Database.Database {
@@ -209,6 +514,31 @@ export function getCoreDb(): Database.Database {
     initDatabase();
   }
   return coreDbInstance!;
+}
+
+/**
+ * Returns the root Standalone `core.sqlite` connection so global `AppSettings`
+ * (`appMode`, `clientSource`, `dockerServerUrl`, `remoteServerToken`, secrets)
+ * never drift into an isolated per-server remote mirror database.
+ * @calledBy electron/settings.ts
+ * @calls initDatabase, openConfiguredDb, initCoreSchema
+ */
+export function getRootCoreDb(): Database.Database {
+  if (rootCoreDbInstance) {
+    return rootCoreDbInstance;
+  }
+  if (!coreDbInstance) {
+    initDatabase();
+  }
+  if (activeNamespace.kind === 'standalone' && coreDbInstance) {
+    rootCoreDbInstance = coreDbInstance;
+    return rootCoreDbInstance;
+  }
+  const targetPath = rootCorePath || path.join(rootDataDir || resolveWritableDataDir().dataDir, 'core.sqlite');
+  const opened = openConfiguredDb(targetPath, 'core.sqlite');
+  initCoreSchema(opened.db);
+  rootCoreDbInstance = opened.db;
+  return rootCoreDbInstance;
 }
 
 export function getCacheDb(): Database.Database {

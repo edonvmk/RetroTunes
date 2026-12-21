@@ -42,12 +42,14 @@ import {
   invokeRpc,
   normalizeServerUrl,
   postPlaybackSync,
+  probeAuthMe,
   probeRemoteServerAuth,
   resetSharedEventSource,
   setConfiguredRemoteServerUrl,
   setStoredAuthToken,
   subscribeEvent,
 } from './bridge';
+import { ServerSetupModal, ServerSignInGate } from './components/OnboardingAuthModals';
 import { UacExternalModalTrigger } from './components/UacWorkspaceView';
 import { LcdPlaybackHeader } from './components/LcdPlaybackHeader';
 import { Sidebar, type NavSelection } from './components/shell/Sidebar';
@@ -80,7 +82,7 @@ export const App: React.FC = () => {
   // Core backend state
   const [mediaPort, setMediaPort] = useState<number>(0);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [, setRuntimeInfo] = useState<RuntimeModeInfo | null>(null);
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeModeInfo | null>(null);
   const [authState, setAuthState] = useState<AuthState>({
     authenticated: false,
     mode: 'standalone',
@@ -281,6 +283,13 @@ export const App: React.FC = () => {
   const [showColumnPopover, setShowColumnPopover] = useState<boolean>(false);
   const [selectedTvShow, setSelectedTvShow] = useState<string | null>(null);
   const [selectedTvSeason, setSelectedTvSeason] = useState<number | 'All'>('All');
+  const [dragOverView, setDragOverView] = useState<'tv' | 'movies' | null>(null);
+  const [syncingPopularity, setSyncingPopularity] = useState<boolean>(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
+  const [webAuthGate, setWebAuthGate] = useState<'none' | 'checking' | 'setup' | 'signin'>(
+    () => (typeof window !== 'undefined' && !window.rtunesElectron ? 'checking' : 'none')
+  );
+  const selectedTrackIdSet = useMemo(() => new Set(selectedTrackIds), [selectedTrackIds]);
 
   const activeColumnProfileKind: 'library' | 'playlist' | 'egenius' = useMemo(() => {
     if (nav.kind === 'playlist') {
@@ -483,11 +492,21 @@ export const App: React.FC = () => {
           const info = await probeRemoteServerAuth();
           setActiveAuthInfo(info);
           if (info.needsSetup) {
-            setShowServerSetupModal(true);
+            setWebAuthGate('setup');
+            setBootStatus(null);
             return;
           }
+          const meCheck = await probeAuthMe();
+          if (!meCheck.ok) {
+            setWebAuthGate('signin');
+            setBootStatus(null);
+            return;
+          }
+          setWebAuthGate('none');
         } catch {
-          // continue
+          setWebAuthGate('signin');
+          setBootStatus(null);
+          return;
         }
       }
 
@@ -941,9 +960,17 @@ export const App: React.FC = () => {
       }
     );
 
-    const handleAuthRequired = () => {
-      void openServerAuthModal();
-    };
+      const handleAuthRequired = () => {
+        if (!window.rtunesElectron) {
+          setTracks([]);
+          setVideos([]);
+          setPlaylists([]);
+          setPlaylistTracks([]);
+          setWebAuthGate('signin');
+          return;
+        }
+        void openServerAuthModal();
+      };
     window.addEventListener('rtunes:auth-required', handleAuthRequired);
 
     return () => {
@@ -2063,6 +2090,207 @@ export const App: React.FC = () => {
 
   const handleOpenLyricsModal = useCallback(() => setShowLyricsModal(true), []);
   const handleOpenPreferencesModal = useCallback(() => setShowPreferences(true), []);
+  const handleConsumeUacTrigger = useCallback(() => setUacModalTrigger(null), []);
+
+  const checkLocalCacheQuotaBeforePin = useCallback(
+    (nextKeep: boolean): boolean => {
+      if (!nextKeep || effectivePerms.localCacheTier === 2) return true;
+      if (effectivePerms.localCacheTier === 0) {
+        showToast('Local pre-cache is disabled for your role.');
+        return false;
+      }
+      const limitMb = effectivePerms.localCacheLimitMb || 0;
+      const usedMb = (cacheStats?.usedBytes || 0) / (1024 * 1024);
+      if (limitMb > 0 && usedMb >= limitMb) {
+        showToast(`Local cache quota reached (${usedMb.toFixed(1)} / ${limitMb} MB).`);
+        return false;
+      }
+      return true;
+    },
+    [effectivePerms.localCacheTier, effectivePerms.localCacheLimitMb, cacheStats?.usedBytes]
+  );
+
+  const reorderPlaylistTrack = useCallback(
+    async (fromIdx: number, toIdx: number) => {
+      if (nav.kind !== 'playlist' || fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+      if (fromIdx >= playlistTracks.length || toIdx >= playlistTracks.length) return;
+      const next = [...playlistTracks];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      setPlaylistTracks(next);
+      await invokeRpc(
+        'playlists:reorderTracks',
+        nav.id,
+        next.map((t) => t.id)
+      );
+    },
+    [nav, playlistTracks]
+  );
+
+  const handleToggleTrackCache = useCallback(
+    async (track: TrackRow) => {
+      const nextKeep = !track.keep_cached;
+      if (!checkLocalCacheQuotaBeforePin(nextKeep)) return;
+      const nextKeepNum = nextKeep ? 1 : 0;
+      setTracks((prev) =>
+        prev.map((t) => (t.id === track.id ? { ...t, keep_cached: nextKeepNum } : t))
+      );
+      setPlaylistTracks((prev) =>
+        prev.map((t) => (t.id === track.id ? { ...t, keep_cached: nextKeepNum } : t))
+      );
+      const stats = await invokeRpc<CacheStats>('cache:toggleTrack', track.id, nextKeep);
+      if (stats) {
+        setCacheStats(stats);
+      }
+    },
+    [checkLocalCacheQuotaBeforePin]
+  );
+
+  const handleRemoveTrackFromPlaylist = useCallback(
+    async (playlist: PlaylistRow, track: TrackRow) => {
+      await invokeRpc('playlists:removeTrack', playlist.id, track.id);
+      const [trks, updatedPls] = await Promise.all([
+        invokeRpc<TrackRow[]>('playlists:getTracks', playlist.id),
+        invokeRpc<PlaylistRow[]>('playlists:list'),
+      ]);
+      setPlaylistTracks(trks);
+      setPlaylists(updatedPls);
+      showToast(`Removed "${track.title}" from "${playlist.name}".`);
+    },
+    []
+  );
+
+  const handleRemoveVideoFromPlaylist = useCallback(
+    async (playlistId: number, videoId: number) => {
+      await invokeRpc('playlists:removeVideo', playlistId, videoId);
+      const [updatedVids, updatedPls] = await Promise.all([
+        invokeRpc<VideoRow[]>('playlists:getVideos', playlistId),
+        invokeRpc<PlaylistRow[]>('playlists:list'),
+      ]);
+      setPlaylistVideos(updatedVids);
+      setPlaylists(updatedPls);
+    },
+    []
+  );
+
+  const handleDropOnLibraryView = useCallback(
+    (target: 'tv' | 'movies', e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setDragOverView(null);
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        showToast(
+          `Dropped ${e.dataTransfer.files.length} file(s) onto ${target === 'tv' ? 'TV Shows' : 'Movies'}. Opening Upload Wizard...`
+        );
+        setShowUploadWizard(true);
+      }
+    },
+    []
+  );
+
+  const handleScanDirectoryQuick = useCallback(async () => {
+    const folder = await invokeRpc<string | null>(
+      'dialog:selectDirectory',
+      'Select Music or Video Library Folder to Index into SQLite'
+    );
+    if (folder) {
+      await invokeRpc('indexer:scan', [folder]);
+    }
+  }, []);
+
+  const handleSyncListenBrainzPopularity = useCallback(async () => {
+    setSyncingPopularity(true);
+    try {
+      await invokeRpc('indexer:syncPopularity');
+      await refreshAllData();
+    } finally {
+      setSyncingPopularity(false);
+    }
+  }, []);
+
+  const saveColumnConfig = useCallback(
+    async (nextCols: TableColumnConfig[]) => {
+      const serialized = JSON.stringify(nextCols);
+      if (activeColumnProfileKind === 'egenius') {
+        setEgeniusColumns(nextCols);
+        await invokeRpc('settings:save', { egeniusPlaylistColumnsJson: serialized });
+      } else if (activeColumnProfileKind === 'playlist') {
+        setPlaylistColumns(nextCols);
+        await invokeRpc('settings:save', { playlistColumnsJson: serialized });
+      } else {
+        setLibraryColumns(nextCols);
+        await invokeRpc('settings:save', { tableColumnsJson: serialized });
+      }
+    },
+    [activeColumnProfileKind]
+  );
+
+  const handleRateTrackStable = useCallback(
+    async (trackId: number, stars: number | null, loved?: -1 | 0 | 1) => {
+      await handleRateTrack(trackId, stars, loved ?? null);
+    },
+    []
+  );
+
+  const handleCreatePlaylistOpen = useCallback(() => setShowNewPlaylistModal(true), []);
+
+  // SPEC-004 / BUG-013: Blocking Web UI gate — NEVER mount library shell or expose counts before auth!
+  if (!window.rtunesElectron && webAuthGate !== 'none') {
+    if (webAuthGate === 'checking') {
+      return (
+        <div
+          className="rtunes-app"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'linear-gradient(180deg, #dde3eb 0%, #c1cad6 100%)',
+            color: '#334155',
+            fontSize: 13,
+            fontWeight: 600,
+          }}
+        >
+          Connecting to RetroTunes Server...
+        </div>
+      );
+    }
+    if (webAuthGate === 'setup') {
+      return (
+        <ServerSetupModal
+          serverUrl={onboardingServerUrl || window.location.origin}
+          onCompleted={() => {
+            setWebAuthGate('none');
+            resetSharedEventSource();
+            void runOrderedStartup();
+          }}
+        />
+      );
+    }
+    return (
+      <ServerSignInGate
+        serverUrl={onboardingServerUrl || window.location.origin}
+        authInfo={activeAuthInfo}
+        onAuthInfoChanged={(info, url) => {
+          setActiveAuthInfo(info);
+          if (url) setOnboardingServerUrl(url);
+        }}
+        onSwitchToSetup={() => setWebAuthGate('setup')}
+        onContinueAsGuest={
+          activeAuthInfo?.allowGuestRoadie
+            ? () => {
+                setWebAuthGate('none');
+                void runOrderedStartup();
+              }
+            : undefined
+        }
+        onUnlocked={() => {
+          setWebAuthGate('none');
+          resetSharedEventSource();
+          void runOrderedStartup();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="rtunes-app">
@@ -2220,7 +2448,6 @@ export const App: React.FC = () => {
           arrQueue={arrQueue}
           expandedDevices={expandedDevices}
           setExpandedDevices={setExpandedDevices}
-          toggleDeviceExpand={() => {}}
           deviceCatalogs={deviceCatalogs}
           setDeviceCatalogs={setDeviceCatalogs}
           refreshAllData={refreshAllData}
@@ -2251,7 +2478,7 @@ export const App: React.FC = () => {
           dragOverPlaylistId={dragOverPlaylistId}
           setDragOverPlaylistId={setDragOverPlaylistId}
           handleDropOnPlaylist={handleDropOnPlaylist}
-          handleCreatePlaylist={() => setShowNewPlaylistModal(true)}
+          handleCreatePlaylist={handleCreatePlaylistOpen}
           setShowSmartModal={setShowSmartModal}
           setShowAiPlaylistModal={setShowAiPlaylistModal}
           setEgeniusStudioModal={setEgeniusStudioModal}
@@ -2296,27 +2523,14 @@ export const App: React.FC = () => {
           activeColumnProfileKind={activeColumnProfileKind}
           visibleTrackColumns={visibleTrackColumns}
           tableColumns={tableColumns}
-          handleRateTrack={(id, stars, loved) =>
-            handleRateTrack(id, stars, loved as -1 | 0 | 1 | boolean | null)
-          }
-          saveColumnConfig={async (cols) => {
-            if (nav.kind === 'playlist') {
-              setPlaylistColumns(cols);
-              await invokeRpc('settings:save', { playlistTableColumnsJson: JSON.stringify(cols) });
-            } else {
-              setLibraryColumns(cols);
-              await invokeRpc('settings:save', { tableColumnsJson: JSON.stringify(cols) });
-            }
-          }}
-          toggleColumnVisibility={() => {}}
+          handleRateTrack={handleRateTrackStable}
+          saveColumnConfig={saveColumnConfig}
           showColumnPopover={showColumnPopover}
           setShowColumnPopover={setShowColumnPopover}
           showEgeniusOverflowMenu={showEgeniusOverflowMenu}
           setShowEgeniusOverflowMenu={setShowEgeniusOverflowMenu}
           egeniusProfiles={egeniusProfiles}
           setEgeniusStudioModal={setEgeniusStudioModal}
-          handleCreateEGeniusFromTrack={() => {}}
-          handleRefreshEGeniusPlaylist={() => {}}
           openExplainPopoverForTrack={handleExplainTrack}
           currentTrack={currentTrack}
           isPlaying={isPlaying}
@@ -2346,8 +2560,6 @@ export const App: React.FC = () => {
           devices={devices}
           deviceCatalogs={deviceCatalogs}
           setDeviceCatalogs={setDeviceCatalogs}
-          handleSyncDevice={() => {}}
-          handleEjectDevice={() => {}}
           setContextMenu={setContextMenu}
           setDetailItem={setDetailItem}
           refreshAllData={refreshAllData}
@@ -2361,12 +2573,51 @@ export const App: React.FC = () => {
           refreshUacState={refreshUacState}
           uacModalTrigger={uacModalTrigger}
           setUacModalTrigger={setUacModalTrigger}
+          onConsumeUacTrigger={handleConsumeUacTrigger}
           setEditingPlaylist={setEditingPlaylist}
           setShowSmartModal={setShowSmartModal}
           setShowIgnoredModal={setShowIgnoredModal}
           formatDuration={formatDuration}
           formatBytes={formatBytes}
           initialLoading={initialLoading}
+          audioRef={audioRef}
+          searchQuery={searchQuery}
+          dragOverView={dragOverView}
+          setDragOverView={setDragOverView}
+          setPlaylistTracks={setPlaylistTracks}
+          setVideos={setVideos}
+          isDesktopRemoteClient={isDesktopRemoteClient}
+          setShowUploadWizard={setShowUploadWizard}
+          toastBanner={toastBanner}
+          handleScanDirectoryQuick={handleScanDirectoryQuick}
+          handleDropOnLibraryView={handleDropOnLibraryView}
+          smartExclusions={smartExclusions}
+          checkLocalCacheQuotaBeforePin={checkLocalCacheQuotaBeforePin}
+          syncingPopularity={syncingPopularity}
+          indexProgress={indexProgress}
+          setAudiobooks={setAudiobooks}
+          isServerContext={isServerContext}
+          isRemoteSession={isRemoteSession}
+          setPlaybackSpeed={setPlaybackSpeed}
+          playbackSpeed={playbackSpeed}
+          setArrQueue={setArrQueue}
+          setDevices={setDevices}
+          syncProgress={syncProgress}
+          setSettings={setSettings}
+          setPendingApprovalCount={setPendingApprovalCount}
+          trackTableRef={trackTableRef}
+          playlistPositionMap={playlistPositionMap}
+          selectedTrackIdSet={selectedTrackIdSet}
+          handleSyncListenBrainzPopularity={handleSyncListenBrainzPopularity}
+          setTracks={setTracks}
+          reorderPlaylistTrack={reorderPlaylistTrack}
+          setCacheStats={setCacheStats}
+          setShowPreferences={setShowPreferences}
+          setPrefsInitialTab={setPrefsInitialTab}
+          handleRemoveVideoFromPlaylist={handleRemoveVideoFromPlaylist}
+          handleToggleTrackCache={handleToggleTrackCache}
+          handleRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+          handleExplainTrack={handleExplainTrack}
         />
       </div>
 
@@ -2492,14 +2743,20 @@ export const App: React.FC = () => {
           >
             <ShieldCheck size={13} color={authState.authenticated ? '#15803d' : '#475569'} />
             <span>
-              Profile: {settings?.appMode || 'client'}
-              {settings?.appMode === 'client' && settings?.clientSource === 'remote' ? ' (Remote)' : ''}
-              {' • '}
-              {authState.authenticated && authState.user
-                ? `SSO: @${authState.user.username}`
-                : settings?.authGateEnabled
-                ? `Gate: ${settings.authMode}`
-                : 'Auth: Open'}
+              {isServerContext ? (
+                <>
+                  Profile: {settings?.appMode || 'client'}
+                  {settings?.appMode === 'client' && settings?.clientSource === 'remote' ? ' (Remote)' : ''}
+                  {' • '}
+                  {callerMe && !callerMe.isGuest && callerMe.authSource !== 'local-owner'
+                    ? `@${callerMe.username}`
+                    : settings?.authGateEnabled
+                    ? `Gate: ${settings.authMode}`
+                    : 'Guest'}
+                </>
+              ) : (
+                'Standalone Local Library'
+              )}
             </span>
           </span>
         </div>
@@ -2761,28 +3018,27 @@ export const App: React.FC = () => {
         openServerAuthModal={openServerAuthModal}
         detailItem={detailItem}
         setDetailItem={setDetailItem}
-        showLyricsModal={showLyricsModal}
-        setShowLyricsModal={setShowLyricsModal}
-        activeLyrics={activeLyrics}
-        currentTrack={currentTrack}
-        showNewPlaylistModal={showNewPlaylistModal}
-        setShowNewPlaylistModal={setShowNewPlaylistModal}
-        newPlaylistName={newPlaylistName}
-        setNewPlaylistName={setNewPlaylistName}
-        newPlaylistMediaType={newPlaylistMediaType}
-        setNewPlaylistMediaType={setNewPlaylistMediaType}
-        handleConfirmCreatePlaylist={async () => {}}
         showIgnoredModal={showIgnoredModal}
         setShowIgnoredModal={setShowIgnoredModal}
         smartExclusions={smartExclusions}
         setSmartExclusions={setSmartExclusions}
-        activeVideo={activeVideo}
-        setActiveVideo={setActiveVideo}
         mediaPort={mediaPort}
         getArtworkUrl={getArtworkUrl}
         formatDuration={formatDuration}
         formatBytes={formatBytes}
         toastBanner={toastBanner}
+        runtimeInfo={runtimeInfo}
+        callerMe={callerMe}
+        isServerContext={isServerContext}
+        setPrefsInitialTab={setPrefsInitialTab}
+        applyLoadedTableColumns={applyLoadedTableColumns}
+        isDesktopRemoteClient={isDesktopRemoteClient}
+        setDevices={setDevices}
+        nav={nav}
+        setPlaylistTracks={setPlaylistTracks}
+        egeniusProfiles={egeniusProfiles}
+        setActiveAuthInfo={setActiveAuthInfo}
+        initialLoading={initialLoading}
       />
       <ContextMenus
         contextMenu={contextMenu}
@@ -2792,8 +3048,6 @@ export const App: React.FC = () => {
         playTrack={playTrack}
         setActiveVideo={setActiveVideo}
         openExplainPopoverForTrack={handleExplainTrack}
-        handleToggleTrackLove={() => {}}
-        handleCreateEGeniusFromTrack={() => {}}
         setEgeniusStudioModal={setEgeniusStudioModal}
         playlists={playlists}
         setPlaylists={setPlaylists}
@@ -2802,23 +3056,18 @@ export const App: React.FC = () => {
         setSmartExclusions={setSmartExclusions}
         setDeviceCatalogs={setDeviceCatalogs}
         handleExplainTrack={handleExplainTrack}
-        handleRateTrack={handleRateTrack}
-        reorderPlaylistTrack={async () => {}}
-        checkLocalCacheQuotaBeforePin={async () => true}
+        handleRateTrack={handleRateTrackStable}
+        reorderPlaylistTrack={reorderPlaylistTrack}
+        checkLocalCacheQuotaBeforePin={async (nextKeep: boolean) => checkLocalCacheQuotaBeforePin(nextKeep)}
         devices={devices}
         nav={nav}
         setNav={setNav}
         refreshAllData={refreshAllData}
-        refreshPlaylistTracks={async () => {}}
         refreshUacState={refreshUacState}
         showToast={showToast}
         setDetailItem={setDetailItem}
         setEditingPlaylist={setEditingPlaylist}
         setShowSmartModal={setShowSmartModal}
-        handleDeletePlaylist={() => {}}
-        handleSyncDevice={() => {}}
-        handleEjectDevice={() => {}}
-        handleDeleteDevice={() => {}}
         callerMe={callerMe}
         canEditRbac={canEditRbac}
         uacRoles={uacRoles}

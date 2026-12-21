@@ -1,4 +1,30 @@
-﻿import type { EGeniusAdvancedConfig, EGeniusBasicConfig, EGeniusEngine, EGeniusFormulaConfig, EGeniusScriptConfig } from '../../types';
+﻿import type {
+  EGeniusAdvancedConfig,
+  EGeniusBasicConfig,
+  EGeniusEngine,
+  EGeniusFormulaConfig,
+  EGeniusScriptConfig,
+} from '../../types';
+
+export type EGeniusStudioTab = 'genius_mix' | 'tone_board' | 'studio_console' | 'custom_dsp';
+export type CustomDspMode = 'formula' | 'script';
+
+export type GeniusMixPresetId =
+  | 'balanced'
+  | 'acoustic_twins'
+  | 'same_scene'
+  | 'crowd_pleasers'
+  | 'deep_cuts'
+  | 'time_capsule'
+  | 'for_you';
+
+export interface GeniusMixPreset {
+  id: GeniusMixPresetId;
+  label: string;
+  desc: string;
+  config: EGeniusBasicConfig;
+}
+
 export const TRACK_COUNT_PRESETS = [10, 25, 50, 75, 100] as const;
 
 export const DEFAULT_BASIC: EGeniusBasicConfig = {
@@ -8,6 +34,116 @@ export const DEFAULT_BASIC: EGeniusBasicConfig = {
   popularityBias: 35,
   eraProximity: 45,
   personalTaste: 60,
+};
+
+export const GENIUS_MIX_PRESETS: GeniusMixPreset[] = [
+  {
+    id: 'balanced',
+    label: 'Balanced Discovery',
+    desc: 'Even blend of sound, genre, related artists, era, and your personal taste.',
+    config: { ...DEFAULT_BASIC },
+  },
+  {
+    id: 'acoustic_twins',
+    label: 'Acoustic Twins',
+    desc: 'Stays closest to the seed track’s tempo, energy, and overall sound.',
+    config: {
+      sonicSimilarity: 90,
+      genreCohesion: 55,
+      sceneDiscovery: 35,
+      popularityBias: 40,
+      eraProximity: 50,
+      personalTaste: 45,
+    },
+  },
+  {
+    id: 'same_scene',
+    label: 'Same Genre & Scene',
+    desc: 'Follows closely related artists, subgenres, and community scenes.',
+    config: {
+      sonicSimilarity: 45,
+      genreCohesion: 85,
+      sceneDiscovery: 90,
+      popularityBias: 35,
+      eraProximity: 55,
+      personalTaste: 50,
+    },
+  },
+  {
+    id: 'crowd_pleasers',
+    label: 'Crowd Pleasers',
+    desc: 'Favors well-known standout tracks and familiar favorites.',
+    config: {
+      sonicSimilarity: 50,
+      genreCohesion: 65,
+      sceneDiscovery: 60,
+      popularityBias: 85,
+      eraProximity: 45,
+      personalTaste: 65,
+    },
+  },
+  {
+    id: 'deep_cuts',
+    label: 'Deep Cuts & Rarities',
+    desc: 'Surfaces lesser-known album tracks and hidden gems from the same vibe.',
+    config: {
+      sonicSimilarity: 60,
+      genreCohesion: 75,
+      sceneDiscovery: 70,
+      popularityBias: 10,
+      eraProximity: 45,
+      personalTaste: 55,
+    },
+  },
+  {
+    id: 'time_capsule',
+    label: 'Era Time Capsule',
+    desc: 'Keeps the mix anchored to songs released around the same years.',
+    config: {
+      sonicSimilarity: 50,
+      genreCohesion: 60,
+      sceneDiscovery: 55,
+      popularityBias: 45,
+      eraProximity: 95,
+      personalTaste: 50,
+    },
+  },
+  {
+    id: 'for_you',
+    label: 'Personal Favorites',
+    desc: 'Leans heavily into your loved songs, ratings, and listening history.',
+    config: {
+      sonicSimilarity: 55,
+      genreCohesion: 55,
+      sceneDiscovery: 55,
+      popularityBias: 40,
+      eraProximity: 35,
+      personalTaste: 95,
+    },
+  },
+];
+
+export function findMatchingMixPreset(basic: EGeniusBasicConfig): GeniusMixPresetId | 'custom' {
+  for (const preset of GENIUS_MIX_PRESETS) {
+    const c = preset.config;
+    if (
+      basic.sonicSimilarity === c.sonicSimilarity &&
+      basic.genreCohesion === c.genreCohesion &&
+      basic.sceneDiscovery === c.sceneDiscovery &&
+      basic.popularityBias === c.popularityBias &&
+      basic.eraProximity === c.eraProximity &&
+      basic.personalTaste === c.personalTaste
+    ) {
+      return preset.id;
+    }
+  }
+  return 'custom';
+}
+
+export const ENGINE_SIMPLE_DESC: Record<EGeniusEngine, string> = {
+  rtunes_hybrid: 'Blends sound similarity, genre, related artists, era, and your taste.',
+  bliss_acoustic: 'Matches songs purely by how they sound, tempo, energy, and mood.',
+  listenbrainz_radio: 'Builds radio from ListenBrainz similar artists in your library.',
 };
 
 export const DEFAULT_ADVANCED: EGeniusAdvancedConfig = {

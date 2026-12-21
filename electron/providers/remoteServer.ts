@@ -1,6 +1,7 @@
 import {
   bumpLibraryRevision,
   DeltaSyncAuxiliaryPayload,
+  getActiveLibraryNamespace,
   getCoreDb,
   getVideoDb,
   PlaybackDeltaUpdate,
@@ -42,8 +43,18 @@ interface RemoteDeltaResponse {
   auxiliary?: DeltaSyncAuxiliaryPayload;
 }
 
+export interface RemoteDeltaSyncOptions {
+  forceFull?: boolean;
+  allowStandaloneNamespace?: boolean;
+}
+
 let activeSyncPromise: Promise<RemoteDeltaSyncResult> | null = null;
-let pendingSyncRequest: { serverUrl?: string; authToken?: string; forceFull?: boolean } | null = null;
+let pendingSyncRequest: {
+  serverUrl?: string;
+  authToken?: string;
+  forceFull?: boolean;
+  allowStandaloneNamespace?: boolean;
+} | null = null;
 
 function readSettingValue(db: ReturnType<typeof getCoreDb>, key: string): string {
   const row = db
@@ -440,18 +451,32 @@ function applyVideoAuxiliarySnapshot(aux: DeltaSyncAuxiliaryPayload): boolean {
 async function runSyncDeltaInternal(
   serverUrl?: string,
   authToken?: string,
-  options?: { forceFull?: boolean }
+  options?: RemoteDeltaSyncOptions
 ): Promise<RemoteDeltaSyncResult> {
   const startMs = Date.now();
   const base = resolveEffectiveRemoteServerUrl(serverUrl);
   if (!base) {
     throw new Error('No remote rTunes-Server URL configured.');
   }
+  const activeNamespace = getActiveLibraryNamespace();
+  if (activeNamespace.kind === 'standalone' && !options?.allowStandaloneNamespace) {
+    logger.warn(
+      'SYSTEM',
+      'Remote delta sync invoked while active library namespace is standalone; switch to an isolated remote mirror namespace to avoid polluting standalone data.',
+      {
+        serverUrl: base,
+        activeNamespaceKind: activeNamespace.kind,
+      },
+      undefined,
+      'sync'
+    );
+  }
   const token = resolveEffectiveRemoteServerToken(authToken);
   const authHeaders: Record<string, string> = token
     ? { Authorization: `Bearer ${token}` }
     : {};
   const db = getCoreDb();
+  let touchedSyncFlag = false;
 
   const previousRev = Number(readSettingValue(db, 'remote_sync_rev')) || 0;
   const savedServerUrl = readSettingValue(db, 'remote_sync_server_url');
@@ -590,10 +615,27 @@ async function runSyncDeltaInternal(
         signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) {
-        if (res.status === 401) {
-          throw new Error(
-            'Delta sync failed (HTTP 401: remote server authentication required — run "cli client login" or sign in).'
+        if (res.status === 401 || res.status === 403) {
+          logger.warn(
+            'SYSTEM',
+            `Remote delta sync rejected with HTTP ${res.status}; aborting without mutating local database.`,
+            {
+              serverUrl: base,
+              status: res.status,
+              activeNamespaceKind: activeNamespace.kind,
+              sinceRev,
+            },
+            undefined,
+            'sync'
           );
+          if (res.status === 401) {
+            const err = new Error(
+              'Delta sync failed (HTTP 401: remote server authentication required — run "cli client login" or sign in).'
+            ) as Error & { status?: number; code?: string };
+            err.status = 401;
+            err.code = 'AUTH_REQUIRED';
+            throw err;
+          }
         }
         throw new Error(`Delta sync failed (HTTP ${res.status})`);
       }
@@ -629,6 +671,7 @@ async function runSyncDeltaInternal(
 
       let batchMaxRev = sinceRev;
       const applyTx = db.transaction(() => {
+        touchedSyncFlag = true;
         setSyncFlagStmt.run('1');
         try {
           for (const t of batch.upserted || []) {
@@ -770,6 +813,7 @@ async function runSyncDeltaInternal(
 
     if (isFullReconcile && (outcome.seenServerUids.size > 0 || outcome.serverTotalTracks === 0)) {
       const pruneTx = db.transaction(() => {
+        touchedSyncFlag = true;
         setSyncFlagStmt.run('1');
         try {
           const localRows = db
@@ -790,6 +834,7 @@ async function runSyncDeltaInternal(
 
     if (outcome.lastAuxiliary) {
       const auxCoreTx = db.transaction(() => {
+        touchedSyncFlag = true;
         setSyncFlagStmt.run('1');
         try {
           if (applyCoreAuxiliarySnapshot(db, outcome.lastAuxiliary!)) {
@@ -840,10 +885,12 @@ async function runSyncDeltaInternal(
       deletedCount,
     };
   } finally {
-    try {
-      setSyncFlagStmt.run('0');
-    } catch {
-      // ignore
+    if (touchedSyncFlag) {
+      try {
+        setSyncFlagStmt.run('0');
+      } catch {
+        // ignore
+      }
     }
     emitRendererEvent('indexer:progress', {
       running: false,
@@ -881,16 +928,26 @@ export const remoteServerProvider = {
     };
   },
 
+  /**
+   * Pulls incremental track/playlist/video deltas from the configured remote rTunes-Server.
+   * Warns if called while on the `standalone` namespace unless `options.allowStandaloneNamespace`
+   * is true, and aborts without writing on HTTP 401/403 auth rejection.
+   * @calledBy electron/main.ts, electron/rpc/library.ts, electron/rpc/settingsFields.ts, electron/cli/client.ts
+   * @calls getActiveLibraryNamespace, getCoreDb, getVideoDb, bumpLibraryRevision, resolveEffectiveRemoteServerUrl, resolveEffectiveRemoteServerToken
+   */
   async syncDeltaFromRemoteServer(
     serverUrl?: string,
     authToken?: string,
-    options?: { forceFull?: boolean }
+    options?: RemoteDeltaSyncOptions
   ): Promise<RemoteDeltaSyncResult> {
     if (activeSyncPromise) {
       pendingSyncRequest = {
         serverUrl: serverUrl ?? pendingSyncRequest?.serverUrl,
         authToken: authToken ?? pendingSyncRequest?.authToken,
         forceFull: Boolean(pendingSyncRequest?.forceFull || options?.forceFull),
+        allowStandaloneNamespace: Boolean(
+          pendingSyncRequest?.allowStandaloneNamespace || options?.allowStandaloneNamespace
+        ),
       };
       return activeSyncPromise;
     }
@@ -903,6 +960,7 @@ export const remoteServerProvider = {
           pendingSyncRequest = null;
           return await runSyncDeltaInternal(next.serverUrl, next.authToken, {
             forceFull: next.forceFull,
+            allowStandaloneNamespace: next.allowStandaloneNamespace,
           });
         }
         return result;
@@ -931,6 +989,23 @@ export const remoteServerProvider = {
       body: JSON.stringify({ updates }),
     });
     if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        logger.warn(
+          'SYSTEM',
+          `Remote playback sync rejected with HTTP ${res.status}.`,
+          { serverUrl: base, status: res.status, updateCount: updates.length },
+          undefined,
+          'sync'
+        );
+        if (res.status === 401) {
+          const err = new Error(
+            'Playback sync failed (HTTP 401: remote server authentication required — run "cli client login" or sign in).'
+          ) as Error & { status?: number; code?: string };
+          err.status = 401;
+          err.code = 'AUTH_REQUIRED';
+          throw err;
+        }
+      }
       throw new Error(`Playback sync failed (HTTP ${res.status})`);
     }
     return (await res.json()) as { ok: boolean; current_rev: number; applied: number };

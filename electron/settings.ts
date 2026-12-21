@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { getDb } from './db';
+import { getRootCoreDb } from './db';
 import { logger } from './logger';
 import { platformDriver } from './platform';
 import type { CallerContext } from './auth/callerContext';
@@ -32,6 +32,8 @@ export type ClientSource = 'local' | 'remote';
 export type AuthMode = 'standalone' | 'local-accounts' | 'proxy-headers' | 'local-pin';
 export type TranscoderUpdateSchedule = 'off' | 'daily' | 'weekly';
 export type LyricImportMode = 'auto' | 'on_demand' | 'off';
+export type LrclibAuthMode = 'generic' | 'user_agent' | 'app_id' | 'api_key';
+export type LrclibRateLimitPreset = '45' | '90' | '180' | '6000' | 'custom';
 
 export interface ServerSidebarVisibility {
   music: boolean;
@@ -247,6 +249,12 @@ export interface AppSettings {
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   lyricImportMode: LyricImportMode;
+  lrclibAuthMode?: LrclibAuthMode;
+  lrclibRateLimitPreset?: LrclibRateLimitPreset;
+  lrclibRequestsPerMin?: number;
+  lrclibUserAgent?: string;
+  lrclibAppId?: string;
+  lrclibApiKey?: string;
   tableColumnsJson: string;
   playlistColumnsJson?: string;
   egeniusPlaylistColumnsJson?: string;
@@ -331,6 +339,8 @@ const SECRET_KEYS: (keyof AppSettings)[] = [
   'personalListenbrainzToken',
   'lastfmApiKey',
   'theAudioDbApiKey',
+  'lrclibAppId',
+  'lrclibApiKey',
   'lidarrApiKey',
   'radarrApiKey',
   'sonarrApiKey',
@@ -343,13 +353,70 @@ const SECRET_KEYS: (keyof AppSettings)[] = [
 
 const KEYCHAIN_SERVICE = 'com.retrotunes.epodsuite';
 
+const VALID_LRCLIB_AUTH_MODES = new Set<LrclibAuthMode>([
+  'generic',
+  'user_agent',
+  'app_id',
+  'api_key',
+]);
+
+const VALID_LRCLIB_RATE_PRESETS = new Set<LrclibRateLimitPreset>([
+  '45',
+  '90',
+  '180',
+  '6000',
+  'custom',
+]);
+
+function normalizeLrclibAuthMode(val: unknown): LrclibAuthMode {
+  return typeof val === 'string' && VALID_LRCLIB_AUTH_MODES.has(val as LrclibAuthMode)
+    ? (val as LrclibAuthMode)
+    : 'generic';
+}
+
+function normalizeLrclibRatePreset(val: unknown): LrclibRateLimitPreset {
+  return typeof val === 'string' && VALID_LRCLIB_RATE_PRESETS.has(val as LrclibRateLimitPreset)
+    ? (val as LrclibRateLimitPreset)
+    : '45';
+}
+
+function clampLrclibRequestsPerMin(val: unknown, fallback = 45): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(1, Math.min(6000, Math.round(num)));
+}
+
+function normalizeLrclibUserAgent(val: unknown): string {
+  return typeof val === 'string' ? val.trim().slice(0, 256) : '';
+}
+
+/**
+ * Normalizes a configured remote server URL down to `<protocol>//<host>` (including non-default `:port`),
+ * stripping any embedded credentials, path, query string, or hash fragment.
+ * Returns `''` for empty, placeholder, non-HTTP(S), or malformed URLs.
+ * @calledBy getSettings, saveSettings, redactSettingsForCaller, resolveEffectiveRemoteServerUrl, electron/rpc/uac.ts, electron/rpc/settingsFields.ts
+ * @calls URL
+ */
 export function normalizeConfiguredServerUrl(raw?: string | null): string {
-  let cleaned = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
-  if (!cleaned || cleaned === 'https://rtunes-server.local:8443') return '';
+  let cleaned = typeof raw === 'string' ? raw.trim() : '';
+  if (!cleaned) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cleaned) && !/^https?:\/\//i.test(cleaned)) {
+    return '';
+  }
   if (!/^https?:\/\//i.test(cleaned)) {
     cleaned = `http://${cleaned}`;
   }
-  return cleaned;
+  try {
+    const parsed = new URL(cleaned);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return '';
+    }
+    const origin = parsed.origin;
+    if (origin === 'https://rtunes-server.local:8443') return '';
+    return origin;
+  } catch {
+    return '';
+  }
 }
 
 export function resolveEffectiveRemoteServerUrl(
@@ -445,6 +512,12 @@ export function getDefaultSettings(): AppSettings {
     hardwareAccelMode: 'auto',
     metadataHydrationMode: 'hybrid',
     lyricImportMode: 'auto',
+    lrclibAuthMode: 'generic',
+    lrclibRateLimitPreset: '45',
+    lrclibRequestsPerMin: 45,
+    lrclibUserAgent: '',
+    lrclibAppId: '',
+    lrclibApiKey: '',
     tableColumnsJson: '',
     playlistColumnsJson: '',
     egeniusPlaylistColumnsJson: '',
@@ -522,7 +595,7 @@ export function getDefaultSettings(): AppSettings {
 let cachedSettings: AppSettings | null = null;
 
 export function migratePlaintextSecrets(): void {
-  const db = getDb();
+  const db = getRootCoreDb();
   const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
   const upd = db.prepare("UPDATE settings SET value = ?, updated_at = datetime('now') WHERE key = ?");
   db.transaction(() => {
@@ -545,7 +618,7 @@ export function getSettings(forceReload = false): AppSettings {
   if (cachedSettings && !forceReload) {
     return cachedSettings;
   }
-  const db = getDb();
+  const db = getRootCoreDb();
   migratePlaintextSecrets();
   const defaults = getDefaultSettings();
   const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
@@ -591,6 +664,13 @@ export function getSettings(forceReload = false): AppSettings {
     dockerServerUrl: normalizeConfiguredServerUrl(
       typeof stored.dockerServerUrl === 'string' ? stored.dockerServerUrl : defaults.dockerServerUrl
     ),
+    lrclibAuthMode: normalizeLrclibAuthMode(stored.lrclibAuthMode),
+    lrclibRateLimitPreset: normalizeLrclibRatePreset(stored.lrclibRateLimitPreset),
+    lrclibRequestsPerMin: clampLrclibRequestsPerMin(
+      stored.lrclibRequestsPerMin,
+      defaults.lrclibRequestsPerMin
+    ),
+    lrclibUserAgent: normalizeLrclibUserAgent(stored.lrclibUserAgent),
     appMode: runtime.appMode,
     clientSource:
       stored.clientSource === 'remote' || (stored.clientSource === undefined && legacyInferredRemote)
@@ -665,12 +745,20 @@ export function getSettings(forceReload = false): AppSettings {
   return merged;
 }
 
+/**
+ * Redacts credentials before returning `AppSettings` to any renderer or RPC caller.
+ * Always clears `remoteServerToken`, `localPinHash`, and `localPinPlaintext` (even for `local-owner`),
+ * normalizes `dockerServerUrl`, and clears `SECRET_KEYS` for callers without `manageApiKeys`.
+ * @calledBy electron/rpc/settingsFields.ts, electron/main.ts
+ * @calls normalizeConfiguredServerUrl
+ */
 export function redactSettingsForCaller(
   settings: AppSettings,
   caller: CallerContext
 ): AppSettings {
   const clone: AppSettings = {
     ...settings,
+    dockerServerUrl: normalizeConfiguredServerUrl(settings.dockerServerUrl),
     localPinHash: '',
     localPinPlaintext: '',
     remoteServerToken: '',
@@ -700,7 +788,7 @@ export function redactSettingsForCaller(
 }
 
 export function getStoredLocalPinHash(): string {
-  const db = getDb();
+  const db = getRootCoreDb();
   const row = db
     .prepare("SELECT value FROM settings WHERE key = 'localPinHash'")
     .get() as { value: string } | undefined;
@@ -719,7 +807,7 @@ export function getStoredLocalPinHash(): string {
  * @calls getDb, resolveAppMode, setKeychainSecret, encryptSecret, getSettings
  */
 export function saveSettings(partial: Partial<AppSettings>): AppSettings {
-  const db = getDb();
+  const db = getRootCoreDb();
   const runtime = resolveAppMode();
   const sanitized: Record<string, unknown> = { ...(partial as Record<string, unknown>) };
 
@@ -747,6 +835,13 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
     }
   }
 
+  if (sanitized.dockerServerUrl !== undefined) {
+    sanitized.dockerServerUrl =
+      typeof sanitized.dockerServerUrl === 'string'
+        ? normalizeConfiguredServerUrl(sanitized.dockerServerUrl)
+        : '';
+  }
+
   if (sanitized.sonicWorkerCount !== undefined) {
     const rawWorkers = Number(sanitized.sonicWorkerCount);
     const maxWorkers = Math.max(1, platformDriver.getAvailableCpuCores() - 1);
@@ -769,6 +864,22 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   if (sanitized.lyricImportMode !== undefined) {
     const lm = sanitized.lyricImportMode;
     sanitized.lyricImportMode = lm === 'on_demand' || lm === 'off' ? lm : 'auto';
+  }
+  if (sanitized.lrclibAuthMode !== undefined) {
+    sanitized.lrclibAuthMode = normalizeLrclibAuthMode(sanitized.lrclibAuthMode);
+  }
+  if (sanitized.lrclibRateLimitPreset !== undefined) {
+    const preset = normalizeLrclibRatePreset(sanitized.lrclibRateLimitPreset);
+    sanitized.lrclibRateLimitPreset = preset;
+    if (sanitized.lrclibRequestsPerMin === undefined && preset !== 'custom') {
+      sanitized.lrclibRequestsPerMin = Number(preset);
+    }
+  }
+  if (sanitized.lrclibRequestsPerMin !== undefined) {
+    sanitized.lrclibRequestsPerMin = clampLrclibRequestsPerMin(sanitized.lrclibRequestsPerMin);
+  }
+  if (sanitized.lrclibUserAgent !== undefined) {
+    sanitized.lrclibUserAgent = normalizeLrclibUserAgent(sanitized.lrclibUserAgent);
   }
   if (sanitized.smartPlaylistVisibleFields !== undefined) {
     if (Array.isArray(sanitized.smartPlaylistVisibleFields)) {

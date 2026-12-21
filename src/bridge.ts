@@ -135,11 +135,51 @@ export async function probeRemoteServerAuth(serverUrl?: string): Promise<RemoteA
     }
     return resp.info;
   }
-  const res = await fetch(`${base}/api/auth/info`);
+  const res = await fetch(`${base}/api/auth/info`, { credentials: 'include' });
   if (!res.ok) {
     throw new Error(`Probe failed (HTTP ${res.status})`);
   }
   return (await res.json()) as RemoteAuthInfo;
+}
+
+/**
+ * Probes the active server session via `GET /api/auth/me` using `HttpOnly`
+ * cookies (`credentials: 'include'`) and an optional Bearer token when present.
+ * @calledBy Web UI bootstrap & auth session verification flows
+ * @calls fetch, resolveRemoteAuthTarget, buildAuthHeaders
+ */
+export async function probeAuthMe(serverUrl?: string): Promise<{
+  ok: boolean;
+  status: number;
+  user?: UserRecord | null;
+  permissions?: RolePermissions;
+  isGuest?: boolean;
+  authSource?: string;
+}> {
+  const { base } = resolveRemoteAuthTarget(serverUrl);
+  const res = await fetch(`${base}/api/auth/me`, {
+    method: 'GET',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  const json = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    user?: UserRecord | null;
+    permissions?: RolePermissions;
+    isGuest?: boolean;
+    authSource?: string;
+  } | null;
+  if (!res.ok) {
+    return { ok: false, status: res.status };
+  }
+  return {
+    ok: Boolean(json?.ok ?? true),
+    status: res.status,
+    user: json?.user,
+    permissions: json?.permissions,
+    isGuest: json?.isGuest,
+    authSource: json?.authSource,
+  };
 }
 
 export async function loginWithPin(
@@ -157,6 +197,7 @@ export async function loginWithPin(
   } else {
     const res = await fetch(`${base}/api/auth/pin-login`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pin }),
     });
@@ -165,9 +206,14 @@ export async function loginWithPin(
       return { ok: false, error: json?.error || `HTTP ${res.status}` };
     }
   }
-  if (json?.ok && json.token) {
+  const isElectron = typeof window !== 'undefined' && Boolean(window.rtunesElectron?.invoke);
+  if (json?.ok) {
     if (explicit) setConfiguredRemoteServerUrl(explicit);
-    await setStoredAuthToken(json.token, explicit || undefined);
+    if (isElectron && json.token) {
+      await setStoredAuthToken(json.token, explicit || undefined);
+    } else if (!isElectron) {
+      await setStoredAuthToken(null, explicit || undefined);
+    }
     resetSharedEventSource();
   }
   return json;
@@ -207,6 +253,7 @@ export async function setupServerMasterAccount(
   } else {
     const res = await fetch(`${base}/api/auth/setup`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
@@ -215,9 +262,14 @@ export async function setupServerMasterAccount(
       return { ok: false, error: json?.error || `HTTP ${res.status}` };
     }
   }
-  if (json?.ok && json.token) {
+  const isElectron = typeof window !== 'undefined' && Boolean(window.rtunesElectron?.invoke);
+  if (json?.ok) {
     if (explicit) setConfiguredRemoteServerUrl(explicit);
-    await setStoredAuthToken(json.token, explicit || undefined);
+    if (isElectron && json.token) {
+      await setStoredAuthToken(json.token, explicit || undefined);
+    } else if (!isElectron) {
+      await setStoredAuthToken(null, explicit || undefined);
+    }
     resetSharedEventSource();
   }
   return json;
@@ -252,6 +304,7 @@ export async function loginWithPassword(
   } else {
     const res = await fetch(`${base}/api/auth/login`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
@@ -260,9 +313,14 @@ export async function loginWithPassword(
       return { ok: false, error: json?.error || `HTTP ${res.status}` };
     }
   }
-  if (json?.ok && json.token) {
+  const isElectron = typeof window !== 'undefined' && Boolean(window.rtunesElectron?.invoke);
+  if (json?.ok) {
     if (explicit) setConfiguredRemoteServerUrl(explicit);
-    await setStoredAuthToken(json.token, explicit || undefined);
+    if (isElectron && json.token) {
+      await setStoredAuthToken(json.token, explicit || undefined);
+    } else if (!isElectron) {
+      await setStoredAuthToken(null, explicit || undefined);
+    }
     resetSharedEventSource();
   }
   return json;
@@ -305,6 +363,7 @@ export async function logoutServerSession(serverUrl?: string): Promise<void> {
     try {
       await fetch(`${base}/api/auth/logout`, {
         method: 'POST',
+        credentials: 'include',
         headers: buildAuthHeaders(),
       });
     } catch {
@@ -335,6 +394,7 @@ export async function postPlaybackSync(
   const base = remoteUrl || getRpcBaseUrl();
   const res = await fetch(`${base}/api/sync/playback`, {
     method: 'POST',
+    credentials: 'include',
     headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ updates }),
   });
@@ -374,6 +434,7 @@ export async function invokeRemoteRpc<T = any>(channel: string, ...args: unknown
   const baseUrl = getConfiguredRemoteServerUrl() || getRpcBaseUrl();
   const res = await fetch(`${baseUrl}/rpc`, {
     method: 'POST',
+    credentials: 'include',
     headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ channel, args }),
   });
@@ -430,7 +491,9 @@ function ensureSharedEventSource(): void {
     return;
   }
   const baseUrl = remoteUrl || getRpcBaseUrl();
-  const es = new EventSource(appendAuthTokenParam(`${baseUrl}/events`));
+  const es = new EventSource(appendAuthTokenParam(`${baseUrl}/events`), {
+    withCredentials: true,
+  });
   es.onmessage = (ev) => {
     try {
       const parsed = JSON.parse(ev.data) as { channel?: string; payload?: unknown };

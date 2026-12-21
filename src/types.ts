@@ -646,6 +646,12 @@ export interface AppSettings {
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   lyricImportMode?: 'auto' | 'on_demand' | 'off';
+  lrclibAuthMode?: 'generic' | 'user_agent' | 'app_id' | 'api_key';
+  lrclibRateLimitPreset?: '45' | '90' | '180' | '6000' | 'custom';
+  lrclibRequestsPerMin?: number;
+  lrclibUserAgent?: string;
+  lrclibAppId?: string;
+  lrclibApiKey?: string;
   tableColumnsJson: string;
   playlistColumnsJson?: string;
   egeniusPlaylistColumnsJson?: string;
@@ -785,6 +791,34 @@ export interface IndexProgress {
   audioAdded: number;
   videoAdded: number;
   metadataHydrated?: number;
+}
+
+export interface HydrationProgress {
+  status: 'running' | 'paused' | 'idle';
+  paused: boolean;
+  activeStep: 'idle' | 'id3' | 'cover_art' | 'lyrics' | 'popularity' | 'video_posters';
+  currentItem: string;
+  musicHydrated: number;
+  musicTotal: number;
+  lyricsImported: number;
+  lyricsMissing: number;
+  videosHydrated: number;
+  videosTotal: number;
+  failedCount: number;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export type MetadataDomain = 'music' | 'lyrics' | 'video' | 'books';
+
+export interface MetadataProviderConfig {
+  id: string;
+  name: string;
+  domain: MetadataDomain;
+  enabled: boolean;
+  priority: number;
+  rateLimitMs: number;
+  description: string;
 }
 
 export interface CallerMeResponse {

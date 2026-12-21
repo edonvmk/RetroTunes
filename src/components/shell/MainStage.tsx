@@ -87,15 +87,12 @@ export interface MainStageProps {
   activeColumnProfileKind: 'library' | 'playlist' | 'egenius';
   visibleTrackColumns: TableColumnConfig[];
   tableColumns: TableColumnConfig[];
-  toggleColumnVisibility: (colId: string) => void;
   showColumnPopover: boolean;
   setShowColumnPopover: React.Dispatch<React.SetStateAction<boolean>>;
   showEgeniusOverflowMenu: boolean;
   setShowEgeniusOverflowMenu: React.Dispatch<React.SetStateAction<boolean>>;
   egeniusProfiles: EGeniusProfileRecord[];
   setEgeniusStudioModal: (modal: any) => void;
-  handleCreateEGeniusFromTrack: (track: TrackRow) => void;
-  handleRefreshEGeniusPlaylist: (playlistId: number) => void;
   openExplainPopoverForTrack: (track: TrackRow, coords: { x: number; y: number }) => void;
   currentTrack: TrackRow | null;
   isPlaying: boolean;
@@ -131,8 +128,6 @@ export interface MainStageProps {
   devices: DeviceInfo[];
   deviceCatalogs: Record<string, DeviceCatalog>;
   setDeviceCatalogs: React.Dispatch<React.SetStateAction<Record<string, DeviceCatalog>>>;
-  handleSyncDevice: (dev: DeviceInfo) => void;
-  handleEjectDevice: (dev: DeviceInfo) => void;
   setContextMenu: (menu: any) => void;
   setDetailItem: (item: any) => void;
   refreshAllData: (q?: string) => Promise<void>;
@@ -146,56 +141,63 @@ export interface MainStageProps {
   refreshUacState: () => Promise<CallerMeResponse | null>;
   uacModalTrigger: any;
   setUacModalTrigger: (t: any) => void;
+  onConsumeUacTrigger: () => void;
   setEditingPlaylist: (pl: PlaylistRow | null) => void;
   setShowSmartModal: (show: boolean) => void;
   setShowIgnoredModal: (show: boolean) => void;
   formatDuration: (secs: number) => string;
   formatBytes: (bytes: number) => string;
   initialLoading: boolean;
-  audioRef?: React.RefObject<HTMLAudioElement | null>;
-  searchQuery?: string;
-  dragOverView?: 'tv' | 'movies' | null;
-  setDragOverView?: (v: 'tv' | 'movies' | null) => void;
-  setPlaylistTracks?: React.Dispatch<React.SetStateAction<TrackRow[]>>;
-  setVideos?: React.Dispatch<React.SetStateAction<VideoRow[]>>;
-  isDesktopRemoteClient?: boolean;
-  setShowUploadWizard?: (show: boolean) => void;
-  saveColumnConfig?: (cols: TableColumnConfig[]) => Promise<void>;
-  toastBanner?: string | null;
-  handleScanDirectoryQuick?: () => Promise<void>;
-  handleDropOnLibraryView?: (target: 'tv' | 'movies', e: React.DragEvent) => void;
-  smartExclusions?: number[];
-  checkLocalCacheQuotaBeforePin?: (nextKeep: boolean) => boolean;
-  syncingPopularity?: boolean;
-  indexProgress?: any;
-  setAudiobooks?: React.Dispatch<React.SetStateAction<AudiobookRow[]>>;
-  isServerContext?: boolean;
-  isRemoteSession?: boolean;
-  setPlaybackSpeed?: (speed: number) => void;
-  playbackSpeed?: number;
-  setArrQueue?: React.Dispatch<React.SetStateAction<ArrQueueItem[]>>;
-  setDevices?: React.Dispatch<React.SetStateAction<DeviceInfo[]>>;
-  syncProgress?: any;
-  setSettings?: (s: AppSettings) => void;
-  setPendingApprovalCount?: (n: number) => void;
-  handleSortHeader?: (col: keyof TrackRow) => void;
-  trackTableRef?: React.RefObject<any>;
-  playlistPositionMap?: Map<number, number>;
-  selectedTrackIdSet?: Set<number>;
-  handleSyncListenBrainzPopularity?: () => Promise<void>;
-  setTracks?: React.Dispatch<React.SetStateAction<TrackRow[]>>;
-  reorderPlaylistTrack?: (fromIdx: number, toIdx: number) => Promise<void>;
-  setCacheStats?: (s: CacheStats | null) => void;
-  setShowPreferences?: (show: boolean) => void;
-  setPrefsInitialTab?: (tab: 'general' | 'genreMap') => void;
-  handleRemoveVideoFromPlaylist?: (playlistId: number, videoId: number) => Promise<void>;
-  handleToggleTrackCache?: (track: TrackRow) => Promise<void>;
-  handleRemoveTrackFromPlaylist?: (playlist: PlaylistRow, track: TrackRow) => Promise<void>;
-  handleExplainTrack?: (track: TrackRow, anchor: { x: number; y: number }, playlist?: PlaylistRow) => void | Promise<void>;
-  handleRateTrack?: (trackId: number, stars: number | null, loved?: number | boolean) => Promise<void>;
+  audioRef: React.RefObject<HTMLAudioElement | null>;
+  searchQuery: string;
+  dragOverView: 'tv' | 'movies' | null;
+  setDragOverView: (v: 'tv' | 'movies' | null) => void;
+  setPlaylistTracks: React.Dispatch<React.SetStateAction<TrackRow[]>>;
+  setVideos: React.Dispatch<React.SetStateAction<VideoRow[]>>;
+  isDesktopRemoteClient: boolean;
+  setShowUploadWizard: (show: boolean) => void;
+  saveColumnConfig: (cols: TableColumnConfig[]) => Promise<void>;
+  toastBanner: string | null;
+  handleScanDirectoryQuick: () => Promise<void>;
+  handleDropOnLibraryView: (target: 'tv' | 'movies', e: React.DragEvent) => void;
+  smartExclusions: { track: TrackRow; scope: 'playlist' | 'global' }[];
+  checkLocalCacheQuotaBeforePin: (nextKeep: boolean) => boolean | Promise<boolean>;
+  syncingPopularity: boolean;
+  indexProgress: any;
+  setAudiobooks: React.Dispatch<React.SetStateAction<AudiobookRow[]>>;
+  isServerContext: boolean;
+  isRemoteSession: boolean;
+  setPlaybackSpeed: (speed: number) => void;
+  playbackSpeed: number;
+  setArrQueue: React.Dispatch<React.SetStateAction<ArrQueueItem[]>>;
+  setDevices: React.Dispatch<React.SetStateAction<DeviceInfo[]>>;
+  syncProgress: any;
+  setSettings: (s: AppSettings) => void;
+  setPendingApprovalCount: (n: number) => void;
+  handleSortHeader: (col: keyof TrackRow) => void;
+  trackTableRef: React.RefObject<any>;
+  playlistPositionMap: Map<number, number>;
+  selectedTrackIdSet: Set<number>;
+  handleSyncListenBrainzPopularity: () => Promise<void>;
+  setTracks: React.Dispatch<React.SetStateAction<TrackRow[]>>;
+  reorderPlaylistTrack: (fromIdx: number, toIdx: number) => Promise<void>;
+  setCacheStats: (s: CacheStats | null) => void;
+  setShowPreferences: (show: boolean) => void;
+  setPrefsInitialTab: (tab: 'general' | 'genreMap') => void;
+  handleRemoveVideoFromPlaylist: (playlistId: number, videoId: number) => Promise<void>;
+  handleToggleTrackCache: (track: TrackRow) => Promise<void>;
+  handleRemoveTrackFromPlaylist: (playlist: PlaylistRow, track: TrackRow) => Promise<void>;
+  handleExplainTrack: (track: TrackRow, anchor: { x: number; y: number }, playlist?: PlaylistRow) => void | Promise<void>;
+  handleRateTrack: (trackId: number, stars: number | null, loved?: -1 | 0 | 1) => Promise<void>;
 }
 
-export const MainStage: React.FC<MainStageProps> = ({
+/**
+ * Memoized main content stage rendering Music, Playlists, TV Shows, Movies, Music Videos,
+ * Audiobooks, Books, Photos, Local Cache, Store, UAC Workspace, Downloads, and Device views.
+ * @calledBy src/App.tsx
+ * @calls invokeRpc, VirtualizedTrackTable, UacWorkspaceView, StorefrontView, DeviceSummaryView
+ */
+export const MainStage = React.memo<MainStageProps>(({
   nav,
   setNav,
   viewMode,
@@ -224,15 +226,12 @@ export const MainStage: React.FC<MainStageProps> = ({
   activeColumnProfileKind,
   visibleTrackColumns,
   tableColumns,
-  toggleColumnVisibility,
   showColumnPopover,
   setShowColumnPopover,
   showEgeniusOverflowMenu,
   setShowEgeniusOverflowMenu,
   egeniusProfiles,
   setEgeniusStudioModal,
-  handleCreateEGeniusFromTrack,
-  handleRefreshEGeniusPlaylist,
   openExplainPopoverForTrack,
   currentTrack,
   isPlaying,
@@ -262,8 +261,6 @@ export const MainStage: React.FC<MainStageProps> = ({
   devices,
   deviceCatalogs,
   setDeviceCatalogs,
-  handleSyncDevice,
-  handleEjectDevice,
   setContextMenu,
   setDetailItem,
   refreshAllData,
@@ -277,53 +274,54 @@ export const MainStage: React.FC<MainStageProps> = ({
   refreshUacState,
   uacModalTrigger,
   setUacModalTrigger,
+  onConsumeUacTrigger,
   setEditingPlaylist,
   setShowSmartModal,
   setShowIgnoredModal,
   formatDuration,
   formatBytes,
   initialLoading,
-  audioRef = { current: null },
-  searchQuery = '',
-  dragOverView = null,
-  setDragOverView = () => {},
-  setPlaylistTracks = () => {},
-  setVideos = () => {},
-  isDesktopRemoteClient = false,
-  setShowUploadWizard = () => {},
-  saveColumnConfig = async () => {},
-  toastBanner = null,
-  handleScanDirectoryQuick = async () => {},
-  handleDropOnLibraryView = () => {},
-  smartExclusions = [],
-  checkLocalCacheQuotaBeforePin = () => true,
-  syncingPopularity = false,
-  indexProgress = null,
-  setAudiobooks = () => {},
-  isServerContext = false,
-  isRemoteSession = false,
-  setPlaybackSpeed = () => {},
-  playbackSpeed = 1.0,
-  setArrQueue = () => {},
-  setDevices = () => {},
-  syncProgress = null,
-  setSettings = () => {},
-  setPendingApprovalCount = () => {},
-  handleSortHeader = () => {},
-  trackTableRef = { current: null },
-  playlistPositionMap = new Map(),
-  selectedTrackIdSet = new Set(),
-  handleSyncListenBrainzPopularity = async () => {},
-  setTracks = () => {},
-  reorderPlaylistTrack = async () => {},
-  setCacheStats = () => {},
-  setShowPreferences = () => {},
-  setPrefsInitialTab = () => {},
-  handleRemoveVideoFromPlaylist = async () => {},
-  handleToggleTrackCache = async () => {},
-  handleRemoveTrackFromPlaylist = async () => {},
-  handleExplainTrack = () => {},
-  handleRateTrack = async () => {},
+  audioRef,
+  searchQuery,
+  dragOverView,
+  setDragOverView,
+  setPlaylistTracks,
+  setVideos,
+  isDesktopRemoteClient,
+  setShowUploadWizard,
+  saveColumnConfig,
+  toastBanner,
+  handleScanDirectoryQuick,
+  handleDropOnLibraryView,
+  smartExclusions,
+  checkLocalCacheQuotaBeforePin,
+  syncingPopularity,
+  indexProgress,
+  setAudiobooks,
+  isServerContext,
+  isRemoteSession,
+  setPlaybackSpeed,
+  playbackSpeed,
+  setArrQueue,
+  setDevices,
+  syncProgress,
+  setSettings,
+  setPendingApprovalCount,
+  handleSortHeader,
+  trackTableRef,
+  playlistPositionMap,
+  selectedTrackIdSet,
+  handleSyncListenBrainzPopularity,
+  setTracks,
+  reorderPlaylistTrack,
+  setCacheStats,
+  setShowPreferences,
+  setPrefsInitialTab,
+  handleRemoveVideoFromPlaylist,
+  handleToggleTrackCache,
+  handleRemoveTrackFromPlaylist,
+  handleExplainTrack,
+  handleRateTrack,
 }) => {
   return (
         <main className="main-pane">
@@ -997,7 +995,7 @@ export const MainStage: React.FC<MainStageProps> = ({
                   onOpenTrackContextMenu={openTrackContextMenu}
                   onPlayTrack={(t) => void playTrack(t)}
                   onToggleTrackCache={(t) => void handleToggleTrackCache(t)}
-                  onRateTrack={(id, stars, loved) => void handleRateTrack(id, stars, loved)}
+                  onRateTrack={handleRateTrack}
                   onExplainTrack={
                     nav.kind === 'playlist' &&
                     playlists.find((p) => p.id === nav.id)?.egenius_seed_track_id
@@ -1402,7 +1400,7 @@ export const MainStage: React.FC<MainStageProps> = ({
                                           checked={Boolean(ep.keep_cached || ep.is_transcoded)}
                                           onChange={async (e) => {
                                             const next = e.target.checked;
-                                            if (!checkLocalCacheQuotaBeforePin(next)) return;
+                                            if (!(await checkLocalCacheQuotaBeforePin(next))) return;
                                             await invokeRpc('cache:toggleVideo', ep.id, next);
                                             const updated = await invokeRpc<VideoRow[]>(
                                               'videos:search',
@@ -1608,7 +1606,7 @@ export const MainStage: React.FC<MainStageProps> = ({
                                       checked={Boolean(v.keep_cached || v.is_transcoded)}
                                       onChange={async (e) => {
                                         const next = e.target.checked;
-                                        if (!checkLocalCacheQuotaBeforePin(next)) return;
+                                        if (!(await checkLocalCacheQuotaBeforePin(next))) return;
                                         await invokeRpc('cache:toggleVideo', v.id, next);
                                         const updated = await invokeRpc<VideoRow[]>('videos:search', searchQuery);
                                         setVideos(updated);
@@ -2136,6 +2134,7 @@ export const MainStage: React.FC<MainStageProps> = ({
               onSelectView={(next) => setNav(next)}
               onRefreshData={() => refreshUacState().then(() => undefined)}
               externalTrigger={uacModalTrigger}
+              onConsumeTrigger={onConsumeUacTrigger}
               onOpenContextMenu={(e, kind, user, roleId) => {
                 if (!canEditRbac) return;
                 e.preventDefault();
@@ -2329,4 +2328,5 @@ export const MainStage: React.FC<MainStageProps> = ({
             })()}
         </main>
   );
-};
+});
+MainStage.displayName = 'MainStage';

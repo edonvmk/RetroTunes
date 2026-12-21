@@ -221,8 +221,8 @@ export const AccountTab: React.FC<AccountTabProps> = ({ prefs, authState, caller
               <div className="aqua-group-box">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong>My Account &amp; Profile</strong>
-                    {(callerMe?.roles || []).map((r: any) => (
+                    <strong>{isServerContext ? 'My Account & Profile' : 'Personal Scrobbling (Local Library)'}</strong>
+                    {isServerContext && (callerMe?.roles || []).map((r: any) => (
                       <span key={r} className="aqua-dev-badge">
                         {r}
                       </span>
@@ -302,9 +302,13 @@ export const AccountTab: React.FC<AccountTabProps> = ({ prefs, authState, caller
                       />
                     </div>
                   </div>
+                ) : isServerContext ? (
+                  <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 10 }}>
+                    Signed in as <strong>{callerMe?.displayName || 'Guest'}</strong> ({callerMe?.authSource || 'guest'}).
+                  </div>
                 ) : (
                   <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 10 }}>
-                    Signed in as <strong>{callerMe?.displayName || 'Local Owner'}</strong> ({callerMe?.authSource || 'local-owner'}).
+                    Running in account-free Standalone Local Library mode.
                   </div>
                 )}
 

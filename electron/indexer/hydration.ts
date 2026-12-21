@@ -9,6 +9,7 @@ import { resolveReachableTrackPath } from '../trackSources';
 import {
   broadcastBatchCommitted,
   broadcastProgress,
+  emitHydrationProgress,
   extractEmbeddedLyricsText,
   indexerState,
   yieldToEventLoop,
@@ -76,6 +77,10 @@ export async function hydrateTrackMetadata(
     let lrcPath = track.lrc_path;
 
     if (needCover && common.picture && common.picture.length > 0) {
+      emitHydrationProgress({
+        activeStep: 'cover_art',
+        currentItem: `${track.artist || 'Unknown Artist'} — ${track.album || 'Unknown Album'}`,
+      });
       const pic = common.picture[0];
       const hash = crypto
         .createHash('md5')
@@ -155,9 +160,14 @@ export async function hydrateTrackMetadata(
     return updated;
   } catch (err) {
     // Mark metadata_loaded = -1 so a missing/offline network file isn't retried endlessly
+    const errMsg = err instanceof Error ? err.message : String(err);
     db.prepare('UPDATE tracks SET metadata_loaded = -1 WHERE id = ?').run(track.id);
+    emitHydrationProgress({
+      failedCount: indexerState.hydrationProgress.failedCount + 1,
+      lastError: errMsg,
+    });
     maybeTriggerLyricImportForTrack(track.id, track.lrc_path, 'hydrateTrackMetadata');
-    logger.debug('LIBRARY', `Skipped tag hydration for ${filePath}`, { error: String(err) }, undefined, 'hydration');
+    logger.debug('LIBRARY', `Skipped tag hydration for ${filePath}`, { error: errMsg }, undefined, 'hydration');
     return track;
   }
 }
@@ -211,11 +221,16 @@ export async function hydrateAlbumMetadata(artist: string, album: string): Promi
  * Gentle background trickle worker that hydrates remaining unhydrated tracks
  * without saturating the SMB/NFS network share or blocking the UI.
  *
- * @calledBy runLibraryScan, cleanAndHydrateAllLibraryTitles, reconcileBackgroundWatchers, electron/main.ts
- * @calls getSettings, getDb, hydrateTrackMetadata, broadcastBatchCommitted, logger.info, logger.warn
+ * @calledBy runLibraryScan, cleanAndHydrateAllLibraryTitles, reconcileBackgroundWatchers, electron/main.ts, electron/rpc/library.ts
+ * @calls getSettings, getDb, hydrateTrackMetadata, emitHydrationProgress, broadcastBatchCommitted, logger.info, logger.warn
  */
 export async function startBackgroundMetadataTrickle(): Promise<void> {
   if (indexerState.backgroundHydrationRunning || indexerState.currentProgress.running) return;
+  if (indexerState.hydrationPaused) {
+    logger.info('LIBRARY', 'Background metadata hydration skipped (paused by user).', { reason: 'user-paused' }, undefined, 'hydration');
+    emitHydrationProgress({ status: 'paused', currentItem: 'Paused by user' }, true);
+    return;
+  }
   const initialSettings = getSettings();
   if (!isServerProfile(initialSettings.appMode) && initialSettings.clientSource === 'remote') {
     logger.info('LIBRARY', 'Background metadata hydration skipped (remote client mode).', { reason: 'client-remote' }, undefined, 'hydration');
@@ -226,6 +241,7 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
     return;
   }
   indexerState.backgroundHydrationRunning = true;
+  emitHydrationProgress({ status: 'running', activeStep: 'id3', currentItem: 'Scanning unhydrated tracks...' }, true);
   logger.info('LIBRARY', 'Background metadata hydration worker started.', { mode: initialSettings.metadataHydrationMode }, undefined, 'hydration');
 
   const db = getDb();
@@ -233,7 +249,11 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
   let consecutiveMisses = 0;
 
   try {
-    while (indexerState.backgroundHydrationRunning && !indexerState.cancelRequested) {
+    while (
+      indexerState.backgroundHydrationRunning &&
+      !indexerState.cancelRequested &&
+      !indexerState.hydrationPaused
+    ) {
       const settings = getSettings();
       if (settings.metadataHydrationMode === 'on_demand') {
         logger.info('LIBRARY', 'Background metadata hydration paused (switched to on_demand).', { hydratedCount }, undefined, 'hydration');
@@ -266,7 +286,17 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
       }
 
       for (const item of targetBatch) {
-        if (!indexerState.backgroundHydrationRunning || indexerState.cancelRequested) break;
+        if (
+          !indexerState.backgroundHydrationRunning ||
+          indexerState.cancelRequested ||
+          indexerState.hydrationPaused
+        ) {
+          break;
+        }
+        emitHydrationProgress({
+          activeStep: 'id3',
+          currentItem: `${item.artist || 'Unknown Artist'} — ${item.album || 'Unknown Album'}`,
+        });
         const updated = await hydrateTrackMetadata(item.id, true);
         if (updated?.metadata_loaded === 1) {
           hydratedCount++;
@@ -277,13 +307,16 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
         } else {
           consecutiveMisses++;
           if (consecutiveMisses >= 15) {
+            const pauseMsg =
+              'Paused background metadata trickle: 15 consecutive files unreachable (share may be unmounted or path changed).';
             logger.warn(
               'LIBRARY',
-              'Paused background metadata trickle: 15 consecutive files unreachable (share may be unmounted or path changed).',
+              pauseMsg,
               { hydratedCount, consecutiveMisses },
               undefined,
               'hydration'
             );
+            emitHydrationProgress({ lastError: pauseMsg }, true);
             indexerState.backgroundHydrationRunning = false;
             break;
           }
@@ -294,6 +327,18 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
     }
   } finally {
     indexerState.backgroundHydrationRunning = false;
+    const nextStep = indexerState.backgroundLyricImportRunning
+      ? 'lyrics'
+      : indexerState.videoPosterHydrationRunning
+      ? 'video_posters'
+      : 'idle';
+    emitHydrationProgress(
+      {
+        activeStep: nextStep,
+        currentItem: indexerState.hydrationPaused ? 'Paused by user' : '',
+      },
+      true
+    );
     if (hydratedCount > 0) {
       broadcastBatchCommitted();
     }

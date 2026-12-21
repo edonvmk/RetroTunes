@@ -10,8 +10,13 @@ export type PreferencesTabId =
   | 'serverSystem';
 
 export type DevicesSubTabId = 'connectedPlayers' | 'syncVideo';
-export type LibraryCacheSubTabId = 'pathsShares' | 'ssdBinaries';
-export type ServerSystemSubTabId = 'hostMedia' | 'securityRbac' | 'transcoderSonic' | 'maintenance';
+export type LibraryCacheSubTabId = 'pathsShares' | 'metadata' | 'ssdBinaries';
+export type ServerSystemSubTabId =
+  | 'hostMedia'
+  | 'metadata'
+  | 'securityRbac'
+  | 'transcoderSonic'
+  | 'maintenance';
 
 export type PreferencesScope = 'local_app' | 'user_account' | 'server_admin';
 export type PreferencesMode =
@@ -82,6 +87,12 @@ export const PREFERENCES_REGISTRY: PreferencesTabSpec[] = [
         allowedModes: ['standalone'],
       },
       {
+        id: 'metadata',
+        label: 'Metadata',
+        scope: 'local_app',
+        allowedModes: ['standalone'],
+      },
+      {
         id: 'ssdBinaries',
         label: 'SSD Cache & Binaries',
         scope: 'local_app',
@@ -116,6 +127,7 @@ export const PREFERENCES_REGISTRY: PreferencesTabSpec[] = [
     requiresElectronOnRemoteClient: true,
     subTabs: [
       { id: 'hostMedia', label: 'Host & Media', scope: 'server_admin' },
+      { id: 'metadata', label: 'Metadata', scope: 'server_admin' },
       { id: 'securityRbac', label: 'Security & RBAC', scope: 'server_admin' },
       { id: 'transcoderSonic', label: 'Transcoder & Sonic', scope: 'server_admin' },
       { id: 'maintenance', label: 'Maintenance', scope: 'server_admin' },

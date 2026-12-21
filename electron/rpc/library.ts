@@ -25,6 +25,13 @@ import {
   runLibraryScan,
   getIndexProgress,
   cancelLibraryScan,
+  indexerState,
+  emitHydrationProgress,
+  getHydrationProgressSnapshot,
+  setHydrationPaused,
+  startBackgroundMetadataTrickle,
+  scheduleBackgroundLyricImport,
+  clearLyricRetryCaches,
   hydrateTrackMetadata,
   hydrateAlbumMetadata,
   hydrateVideoArtwork,
@@ -222,6 +229,82 @@ export function registerLibraryRpcHandlers(registerChannel: RpcRegisterFn): void
     return { ok: true };
   });
   registerChannel('indexer:progress', () => getIndexProgress());
+
+  // --- Metadata Hydration Live Status & Controls ---
+  const assertHydrationControlPermission = (channel: string) => {
+    const caller = getCallerContext();
+    if (
+      !caller.isSuperAdmin &&
+      caller.permissions.rescanLibrary < 1 &&
+      caller.permissions.manageServerSettings < 1
+    ) {
+      throw new ForbiddenError(
+        `Permission denied for ${channel} (requires rescanLibrary or manageServerSettings).`
+      );
+    }
+  };
+  const kickBackgroundHydration = (reason: string) => {
+    if (isRemoteClientSettings(getSettings())) return;
+    void startBackgroundMetadataTrickle().catch((err) => {
+      logger.warn(
+        'LIBRARY',
+        `Background metadata hydration kick failed (${reason}).`,
+        { reason, error: err instanceof Error ? err.message : String(err) },
+        undefined,
+        'hydration'
+      );
+    });
+    scheduleBackgroundLyricImport(reason, { delayMs: 500 });
+  };
+
+  registerChannel('hydration:getStatus', () => getHydrationProgressSnapshot());
+  registerChannel('hydration:setPaused', (paused: boolean) => {
+    assertHydrationControlPermission('hydration:setPaused');
+    const nextPaused = Boolean(paused);
+    const snapshot = setHydrationPaused(nextPaused);
+    if (!nextPaused && !indexerState.currentProgress.running) {
+      kickBackgroundHydration('hydration-resumed');
+    }
+    return snapshot;
+  });
+  registerChannel('hydration:runNow', () => {
+    assertHydrationControlPermission('hydration:runNow');
+    if (!indexerState.currentProgress.running) {
+      indexerState.cancelRequested = false;
+    }
+    setHydrationPaused(false);
+    kickBackgroundHydration('manual-run-now');
+    return { ok: true };
+  });
+  registerChannel('hydration:retryFailed', () => {
+    assertHydrationControlPermission('hydration:retryFailed');
+    clearLyricRetryCaches();
+    if (!isRemoteClientSettings(getSettings())) {
+      try {
+        getDb().prepare('UPDATE tracks SET metadata_loaded = 0 WHERE metadata_loaded = -1').run();
+      } catch {
+        // Ignore if tracks table unavailable
+      }
+    }
+    if (!indexerState.currentProgress.running) {
+      indexerState.cancelRequested = false;
+    }
+    indexerState.hydrationPaused = false;
+    emitHydrationProgress(
+      { failedCount: 0, lastError: null, currentItem: 'Retrying failed hydration items...' },
+      true
+    );
+    logger.info(
+      'LIBRARY',
+      'Cleared failed hydration caches/counters and queued retry pass.',
+      undefined,
+      undefined,
+      'hydration'
+    );
+    kickBackgroundHydration('manual-retry-failed');
+    return { ok: true };
+  });
+
   registerChannel('indexer:syncPopularity', () => syncListenBrainzPopularity());
   registerChannel('indexer:recalculateMedians', () => recalculateArtistPopularityScores());
   registerChannel('indexer:cleanAllTitles', (triggerTagSweep = true) =>

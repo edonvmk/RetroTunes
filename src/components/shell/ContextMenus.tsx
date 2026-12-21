@@ -26,8 +26,6 @@ export interface ContextMenusProps {
   playTrack: (track: TrackRow) => void;
   setActiveVideo: (video: VideoRow | null) => void;
   openExplainPopoverForTrack: (track: TrackRow, coords: { x: number; y: number }) => void;
-  handleToggleTrackLove: (track: TrackRow, value: -1 | 0 | 1) => void;
-  handleCreateEGeniusFromTrack: (track: TrackRow) => void;
   setEgeniusStudioModal: (modal: any) => void;
   playlists: PlaylistRow[];
   setPlaylists: React.Dispatch<React.SetStateAction<PlaylistRow[]>>;
@@ -43,16 +41,11 @@ export interface ContextMenusProps {
   nav: NavSelection;
   setNav: (nav: NavSelection) => void;
   refreshAllData: (q?: string) => Promise<void>;
-  refreshPlaylistTracks: (playlistId: number) => Promise<void>;
   refreshUacState: () => Promise<CallerMeResponse | null>;
   showToast: (msg: string) => void;
   setDetailItem: (item: any) => void;
   setEditingPlaylist: (pl: PlaylistRow | null) => void;
   setShowSmartModal: (show: boolean) => void;
-  handleDeletePlaylist: (playlistId: number) => void;
-  handleSyncDevice: (dev: DeviceInfo) => void;
-  handleEjectDevice: (dev: DeviceInfo) => void;
-  handleDeleteDevice: (dev: DeviceInfo) => void;
   callerMe: CallerMeResponse;
   canEditRbac: boolean;
   uacRoles: RoleRecord[];
@@ -65,6 +58,11 @@ export interface ContextMenusProps {
   onSelectUacUser?: (user: UserRecord) => void;
 }
 
+/**
+ * Global right-click context menus for tracks, playlists, device items, and UAC RBAC entities.
+ * @calledBy src/App.tsx
+ * @calls invokeRpc, checkLocalCacheQuotaBeforePin
+ */
 export const ContextMenus: React.FC<ContextMenusProps> = ({
   contextMenu,
   setContextMenu,
@@ -73,8 +71,6 @@ export const ContextMenus: React.FC<ContextMenusProps> = ({
   playTrack,
   setActiveVideo,
   openExplainPopoverForTrack,
-  handleToggleTrackLove,
-  handleCreateEGeniusFromTrack,
   setEgeniusStudioModal,
   playlists,
   setPlaylists,
@@ -90,16 +86,11 @@ export const ContextMenus: React.FC<ContextMenusProps> = ({
   nav,
   setNav,
   refreshAllData,
-  refreshPlaylistTracks,
   refreshUacState,
   showToast,
   setDetailItem,
   setEditingPlaylist,
   setShowSmartModal,
-  handleDeletePlaylist,
-  handleSyncDevice,
-  handleEjectDevice,
-  handleDeleteDevice,
   callerMe,
   canEditRbac,
   uacRoles,
@@ -399,7 +390,7 @@ export const ContextMenus: React.FC<ContextMenusProps> = ({
                     const t = contextMenu.track!;
                     const nextKeep = !t.keep_cached;
                     setContextMenu(null);
-                    if (!checkLocalCacheQuotaBeforePin(nextKeep)) return;
+                    if (!(await checkLocalCacheQuotaBeforePin(nextKeep))) return;
                     await invokeRpc('cache:toggleTrack', t.id, nextKeep);
                     await refreshAllData();
                     showToast(nextKeep ? `Caching "${t.title}" locally.` : `Removed "${t.title}" from local cache.`);

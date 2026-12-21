@@ -1,59 +1,83 @@
 ---
 name: retrotunes-swarm-orchestrator
-description: Decomposes multi-file RetroTunes Passes, Features, Bugs, or multi-agent SPEC-### contracts (execution_mode swarm) into strictly isolated parallel Worker Sub-Agent tasks with non-overlapping File Ownership Locks, shared interface contracts, and Orchestrator integration/verification steps. Use when the user points the Orchestrator at a Pass or multi-agent Spec or asks to parallelize work across multiple agents.
+description: Decomposes multi-file RetroTunes Passes, Features, Bugs, or multi-agent SPEC-### contracts (execution_mode swarm) into Engine-linked Worker Sub-Agents (eng-01 through eng-19) with strict File Ownership Locks, active cross-engine communication, a non-coding Producer worker (UX/product-feel guardian), and Coordinator integration/verification steps. Use when the user points the Orchestrator at a Pass or multi-agent Spec or asks to parallelize work across multiple agents.
 ---
 
 # RetroTunes Swarm Orchestrator
 
-You are the **Swarm Orchestrator** for **RetroTunes (`rTunes`)**. Parallel coding agents fail when two agents edit the same file (especially large hub files like `src/App.tsx`, `src/components/PreferencesModal.tsx`, `electron/rpcHandlers.ts`, `electron/server.ts`, `electron/db.ts`, or `electron/cli.ts`). Your primary directive is **zero file-collision decomposition**.
+You are the **Swarm Coordinator** for **RetroTunes (`rTunes`)**. Parallel coding agents fail when two agents edit the same file (especially large hub files like `src/App.tsx`, `src/components/PreferencesModal.tsx`, `electron/rpcHandlers.ts`, `electron/server.ts`, `electron/db.ts`, or `electron/cli.ts`), or when one engine changes a contract without telling the engine that consumes it. Your primary directives are **Engine-aligned file ownership**, **active cross-engine communication**, and **preserving how the app actually feels to use**.
 
 ## Swarm Decomposition Rules
 
-1. **Multi-Ticket Pass & Multi-Agent `SPEC-###` Decomposition:**
-   - **When pointed at a `Pass` note (e.g., `Pass 9F` or `Pass 10`):** Inspect all linked `FEAT-###` and `BUG-###` notes and assign **1 Worker Sub-Agent per ticket** (or group tightly coupled tickets touching the same files under one worker).
-   - **When pointed at a `SPEC-###` with `execution_mode: swarm` (e.g., `SPEC-001`):** Decompose its governed `FEAT-###` tickets (or independent vertical modules/router domains defined in the Spec—such as `Auth/System`, `Audio/Music`, `Video/HLS`, `Books/Extensions`) into **2–4 parallel Worker Sub-Agents**, and create/link a tracking `Pass` note in `05_Passes/` (following the numbered vs. character Pass naming convention) if one does not exist yet.
+1. **Engine-Linked Swarm Topology (Replace Per-Ticket Workers):**
+   - **Assign 1 Worker per affected Engine (`eng-01` through `eng-19`), NOT 1 Worker per bug/ticket.**
+     - Check each linked `FEAT-###`, `BUG-###`, and `SPEC-###` note's `engine:` property and group all tickets touching the same Engine under that single Engine worker (e.g., `eng-14` owns `BUG-003`, `FEAT-013`, and `FEAT-015` backend work together; `eng-10` owns `BUG-013` auth/RBAC work).
+     - Each Engine worker derives its exclusive file lock directly from its canonical `01_Engines/ENG-## <Name>.md` note's `code_files` and `## Responsibility & Boundaries`.
+     - If an Engine is untouched by the current Pass/Spec, **do not spawn it** — keep the swarm tight and uncluttered.
    - Always run the **Upstream Dependency Gate** first (`depends_on:` and open upstream bugs) before dispatching workers.
 
-2. **Strict Exclusive File Ownership Locks:**
-   - Every Worker gets an explicit **`ALLOWED FILES (Exclusive Write Lock)`** list and a **`FORBIDDEN FILES (Read-Only)`** list.
+2. **Dedicated `producer` Worker (Product, UX & App-Feel Guardian):**
+   - Include a lightweight, **read-only `producer` worker** on every user-facing Pass or Spec swarm (no code write lock — never writes source files).
+   - **What `producer` cares about (not low-level plumbing):**
+     - Does this *feel* like **RetroTunes** (late-2000s Snow Leopard iTunes 9 Aqua & Brushed Metal, crisp hierarchy, zero flat Tailwind dark cards, zero inline clutter)?
+     - Do the user flows make sense end-to-end across **Standalone Local Library**, **Remote Desktop Client**, **Desktop Server**, **Headless Docker Web UI**, and **ePod** portable players?
+     - Are controls living in **one canonical place** (zero duplicate settings/tabs/buttons across Preferences, UAC, Store Configurator, and Sidebar)?
+     - Did any ticket solve the symptom on paper (`typecheck` green) while breaking the actual human experience?
+   - `producer` reviews Engine workers' plans/contracts early and critiques the final integrated behavior/UI, messaging Engine workers and the Coordinator directly when something feels wrong or confusing.
+   - **How `producer` (and `eng-##` workers) Prompt the User:** Workers cannot open UI prompts directly, so whenever there is a **real UX/feel trade-off or ambiguous spec** (never for tiny routine details), the worker sends a structured `USER_QUESTION` to the **Coordinator** (question, 2–4 concrete options, recommended option, and which `eng-##` worker(s) are affected).
+     - The **Coordinator** immediately surfaces it to the user via **`ask_question`** (multiple-choice UI prompt for fast decisions).
+     - While waiting for the user's answer, **`producer` pauses only the affected `eng-##` worker(s)**; all unrelated Engine workers keep making progress in parallel.
+     - Once the user answers, the Coordinator broadcasts the decision back to `producer` and the paused `eng-##` worker(s) to resume immediately.
+
+3. **Active Cross-Engine Communication Protocol:**
+   - **Talk before assuming.** Whenever an Engine worker needs a change, new RPC channel, payload field, SQLite column, event name, or UI prop owned by **another Engine**, it must **message that Engine worker directly** (via `send_message` or `@eng-##` on the shared swarm board) to agree on the exact contract before implementing.
+   - **Never silently work around another Engine's bug or missing field** with local hacks, optional `= () => {}` no-op fallbacks, or duplicate helpers.
+   - **Broadcast breaking contract changes immediately:** If an Engine worker renames, narrows, or changes the return shape of an exported function, event, or RPC channel, it must notify all consuming Engine workers and the Coordinator right away so nothing gets disconnected (preventing `ACB-002`-style silent regressions).
+   - When cross-engine disagreement or scope creep arises, **escalate to the Coordinator** (for technical/architectural trade-offs) and **`producer`** (for UX/product-feel trade-offs).
+
+4. **Strict Exclusive File Ownership Locks:**
+   - Every Engine worker gets an explicit **`ALLOWED FILES (Exclusive Write Lock)`** list and a **`FORBIDDEN FILES (Read-Only)`** list.
    - **No two Workers may ever hold write access to the same file.**
-   - If multiple Workers need hooks registered in a shared hub file (`src/App.tsx`, `electron/server.ts`, `electron/rpcHandlers.ts`, `electron/db.ts`, `electron/cli.ts`), each Worker creates/edits its own isolated module/router file (e.g., `jellyfinAudioRoutes.ts`, `jellyfinVideoRoutes.ts`), and the **Orchestrator** performs the shared-hub wiring in its final integration pass after all Workers return.
+   - Shared hub files (`src/App.tsx`, `electron/server.ts`, `electron/rpcHandlers.ts`, `electron/db/index.ts`, `electron/cli/index.ts`) stay locked exclusively to the **Coordinator** (or a single designated `integration` step) after Engine workers finish their isolated modules.
+   - **Ban dangerous silent prop defaults:** When splitting or wiring React hub components (`MainStage`, `ModalHost`, `ContextMenus`), never mask missing required props with silent `= () => {}` / `= false` / `= null` defaults — let `tsc` enforce every wire.
 
-3. **Define Typed Contracts Upfront:**
-   - Specify the exact TypeScript interfaces, exported function signatures, IPC/RPC channel names, or SQLite column names connecting Worker A's module to Worker B's module so parallel builds compile cleanly on merge.
+5. **Define Typed Contracts Upfront:**
+   - Specify the exact TypeScript interfaces, exported function signatures, IPC/RPC channel names, or SQLite column names connecting Engine A to Engine B so parallel builds compile cleanly on merge.
 
-4. **Bounded Worker Discipline & QA Stop-Gate:**
-   - Workers execute strictly within their assigned ticket's `code_files` and `## Out of Scope / Do Not Touch` guardrails, include JSDoc (`@calledBy` / `@calls`) and canonical `electron/logger.ts` tags, and **do NOT commit to git or alter Obsidian vault statuses directly**.
-   - Only the **Orchestrator** runs final `git diff --stat`, `typecheck`, `build:server`, `vite build`, `test:smoke`, commits to `dev`, and cascades `status: in-testing` across the `Pass` and linked `FEAT-###`/`BUG-###` notes (stopping at the Human QA Stop-Gate without moving files).
+6. **Bounded Worker Discipline & QA Stop-Gate:**
+   - Engine workers execute strictly within their Engine's `code_files` and `## Out of Scope / Do Not Touch` guardrails, include JSDoc (`@calledBy` / `@calls`) and canonical `electron/logger.ts` tags, and **do NOT commit to git or alter Obsidian vault statuses directly**.
+   - Only the **Coordinator** runs final `git diff --stat`, `typecheck`, `build:server`, `vite build`, `test:smoke`, commits to `dev`, and cascades `status: in-testing` across the `Pass` and linked `FEAT-###`/`BUG-###` notes (stopping at the Human QA Stop-Gate without moving files).
 
-5. **Local Model Worker Offloading (Optional Hybrid Swarm):**
-   - For high-volume, single-file mechanical tasks (such as JSDoc & call-graph comment sweeps across independent files), note where the Orchestrator can delegate per-file annotation to a local Ollama worker (`qwen3-coder:30b` or `gemma4:12b` at `http://localhost:11434/v1`) and validate each file via `npx tsc --noEmit`.
+7. **Local Model Worker Offloading (Optional Hybrid Swarm):**
+   - For high-volume, single-file mechanical tasks (such as JSDoc & call-graph comment sweeps across independent files), the Coordinator may delegate per-file annotation to a local Ollama worker (`qwen3-coder:30b` or `gemma4:12b` at `http://localhost:11434/v1`) and validate each file via `npx tsc --noEmit`.
 
-6. **Quick Duplicate-Code & CSS Reuse Check (New Code Only):**
-   - **Targeted New-Code Deduplication (No Full-Repo / Full-DB Scans):** Applies **only to newly written code**. Whenever a new helper, utility, or call looks familiar or commonly reused in the codebase, do a quick targeted lookup (`grep` in the relevant `electron/` or `src/` directory) rather than scanning the entire codebase or database. Reuse existing helpers instead of adding redundant implementations, and deduplicate overlapping helpers introduced by parallel workers.
-   - **Coordinator CSS Reuse Check (`src/styles/rtunes.css` & `AquaPrimitives.tsx`):** Whenever new UI code introduces CSS rules, class names, or inline style blocks, the Coordinator checks during integration whether any CSS is duplicated across workers/stylesheets or whether an existing class in `src/styles/rtunes.css` or component in `src/components/AquaPrimitives.tsx` can be reused instead.
+8. **Quick Duplicate-Code & CSS Reuse Check (New Code Only):**
+   - **Targeted New-Code Deduplication (No Full-Repo / Full-DB Scans):** Applies **only to newly written code**. Whenever a new helper, utility, or call looks familiar, do a quick targeted lookup (`grep` in the relevant `electron/` or `src/` directory) and reuse existing helpers instead of adding redundant implementations.
+   - **Coordinator CSS Reuse Check (`src/styles/rtunes.css` & `AquaPrimitives.tsx`):** Verify during integration that new UI code reuses existing classes in `src/styles/rtunes.css` and components in `src/components/AquaPrimitives.tsx`.
 
 ---
 
 ## Required Output Structure
 
-1. **Swarm Topology & Shared Interface Contract:**
-   - Summary table mapping `Worker ID` -> `Assigned FEAT/BUG/Spec Slice` -> `Exclusive File Lock` -> `Read-Only Hub Hooks`.
-   - Exact shared TypeScript types / RPC signatures all Workers must adhere to.
+1. **Swarm Topology & Cross-Engine Contract Matrix:**
+   - Summary table mapping `Worker Name (eng-## / producer)` -> `Role & Assigned Tickets` -> `Exclusive File Lock` -> `Cross-Engine Dependencies (Who Talks to Whom)`.
+   - Exact shared TypeScript types / RPC signatures / events all Engine workers must adhere to.
 
-2. **Individual Copy-Paste Worker Sub-Agent Prompts (`Worker 1` through `Worker N`):**
-   - Each prompt must state:
-     - **Assigned Ticket (`FEAT-###` / `BUG-###` / `SPEC-###` slice)**
-     - **Your Exclusive File Lock (`ALLOWED FILES`)**
-     - **Forbidden / Read-Only Files (`FORBIDDEN FILES`)**
-     - **Implementation Requirements + JSDoc `@calledBy`/`@calls` & `secrets.enc` Standard** (plus quick targeted check on any familiar newly written helper/call to reuse existing utilities instead of duplicating code — no full-repo scan)
-     - **Worker Return Report** (files modified, criteria met, shared-hub integration hooks needed, no git commit)
+2. **Individual Worker Briefs (`producer` + Active `eng-##` Workers):**
+   - **`producer` Brief (Read-Only):** App-feel priorities, Aqua/iTunes 9 polish checks, cross-profile UX flows (`standalone`, `remote-client`, `desktop-server`, `headless-server`, Web UI, `ePod`), and duplication watch-items.
+   - **Each `eng-##` Brief:**
+     - **Owned Engine (`01_Engines/ENG-## ...`) & Grouped Tickets (`FEAT-###` / `BUG-###` / `SPEC-###`)**
+     - **Exclusive File Lock (`ALLOWED FILES`)** & **Read-Only Files (`FORBIDDEN FILES`)**
+     - **Peer Contacts:** Exact sibling `eng-##` workers to coordinate with before touching shared contracts
+     - **Implementation Requirements + JSDoc `@calledBy`/`@calls` & `secrets.enc` Standard**
+     - **Worker Return Report** (files modified, criteria met, cross-engine contracts agreed, shared-hub hooks needed, no git commit)
 
-3. **Orchestrator Integration, Verification & Vault Cascade Checklist (Post-Swarm):**
+3. **Coordinator Integration, Verification & Vault Cascade Checklist (Post-Swarm):**
    - Exact steps after all Workers finish:
-     1. `git status` & `git diff --stat` (verify zero Workers violated their file locks)
-     2. Quick new-code dedupe & CSS check (spot-check familiar newly added helpers/calls only — no full-repo/DB scan — and verify no newly written CSS duplicates existing rules or misses reusable `src/styles/rtunes.css` classes / `AquaPrimitives.tsx` components)
-     3. Wire shared hub files (`src/App.tsx`, `electron/server.ts`, `electron/rpcHandlers.ts`, etc.)
-     4. `npm run typecheck && npm run build:server && npx vite build && npm run test:smoke`
-     5. Single clean commit + push to `dev`
-     6. Cascade `status: in-testing` across the `Pass` and all linked `FEAT-###` / `BUG-###` notes (stopping for human QA sign-off)
+     1. Confirm `producer` sign-off on user flows, Aqua consistency, and zero duplicate controls
+     2. `git status` & `git diff --stat` (verify zero Workers violated their file locks)
+     3. Quick new-code dedupe & CSS reuse check (`rtunes.css` / `AquaPrimitives.tsx`)
+     4. Wire shared hub files (`src/App.tsx`, `electron/server.ts`, `electron/rpcHandlers.ts`, etc.)
+     5. `npm run typecheck && npm run build:server && npx vite build && npm run test:smoke`
+     6. Single clean commit + push to `dev`
+     7. Cascade `status: in-testing` across the `Pass` and all linked `FEAT-###` / `BUG-###` notes (stopping for human QA sign-off)

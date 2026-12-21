@@ -224,11 +224,13 @@ function registerAllHandlers() {
     return redactSettingsForCaller(saved, getCallerContext());
   });
 
-  // --- Desktop Remote Auth ---
+  // --- Desktop Remote Auth (SPEC-004: NEVER return raw remoteServerToken to renderer) ---
   registerChannel('auth:getState', async () => {
+    const hasToken = Boolean(resolveEffectiveRemoteServerToken());
     return {
       authenticated: false,
-      remoteServerToken: resolveEffectiveRemoteServerToken() || null,
+      hasRemoteServerToken: hasToken,
+      remoteServerToken: null,
     };
   });
   registerChannel('auth:login', async (arg?: any) => {

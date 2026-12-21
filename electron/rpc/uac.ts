@@ -74,12 +74,30 @@ import { RpcRegisterFn } from './permissions';
 import { handleRemoteAuthRpcAction, triggerBackgroundRemoteSync } from './settingsFields';
 
 /**
+ * Item shape returned by `store:listMyRequests` for `DownloadsQueue.tsx`.
+ */
+export interface StoreMyRequestItem {
+  id: number;
+  media_type: string;
+  title: string;
+  subtitle: string | null;
+  foreign_id: string | null;
+  service: string;
+  status: string;
+  approval_status: string;
+  rejection_reason: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  dismissed_by_requester: number;
+}
+
+/**
  * Registers auth defaults, multi-user UAC, approval queue, store configurator, and API key RPC channels.
  * @calledBy electron/rpc/index.ts
  * @calls rbac, approvalQueue, storeConfig, servarrEngine, apiKeys
  */
 export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
-  // --- Standalone/Server auth default (overridden by electron/main.ts in GUI) ---
+  // --- Standalone/Server auth default (overridden by electron/main.ts in GUI; never exposes raw tokens) ---
   const serverAuth = () => ({
     authenticated: false,
     mode: 'standalone' as const,
@@ -586,8 +604,8 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
 
     return rows.map((r) => ({
       ...r,
-      rejection_reason: showReasons ? r.rejection_reason : null,
-    }));
+      rejection_reason: showReasons ? (r.rejection_reason ?? null) : null,
+    })) as unknown as StoreMyRequestItem[];
   });
 
   registerChannel('store:dismissRejection', (requestId: number) => {

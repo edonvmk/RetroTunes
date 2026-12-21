@@ -83,7 +83,6 @@ export interface SidebarProps {
   arrQueue: ArrQueueItem[];
   expandedDevices: Record<string, boolean>;
   setExpandedDevices: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
-  toggleDeviceExpand: (uuid: string) => void;
   deviceCatalogs: Record<string, DeviceCatalog>;
   setDeviceCatalogs: React.Dispatch<React.SetStateAction<Record<string, DeviceCatalog>>>;
   refreshAllData: (q?: string) => Promise<void>;
@@ -126,7 +125,13 @@ export interface SidebarProps {
   setShowDiagnostics: (show: boolean) => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+/**
+ * Memoized left Source Sidebar listing libraries, Local Cache, rTunes Store,
+ * connected portable devices (ePod / MTP / UMS), playlists, and Access Control roles.
+ * @calledBy src/App.tsx
+ * @calls invokeRpc
+ */
+export const Sidebar = React.memo<SidebarProps>(({
   settings,
   effectivePerms,
   devices,
@@ -149,7 +154,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   arrQueue,
   expandedDevices,
   setExpandedDevices,
-  toggleDeviceExpand,
   deviceCatalogs,
   setDeviceCatalogs,
   refreshAllData,
@@ -1003,4 +1007,5 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </aside>
   );
-};
+});
+Sidebar.displayName = 'Sidebar';

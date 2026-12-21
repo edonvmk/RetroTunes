@@ -420,6 +420,14 @@ async function main() {
       res.write('event: ping\ndata: {"ok":true}\n\n');
       return;
     }
+    if (req.url?.startsWith('/artwork') || req.url?.startsWith('/track')) {
+      res.writeHead(200, {
+        'Content-Type': req.url.startsWith('/artwork') ? 'image/png' : 'audio/mpeg',
+        'Accept-Ranges': 'bytes',
+      });
+      res.end(Buffer.from('stub-media-bytes'));
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -445,6 +453,11 @@ async function main() {
     assert.strictEqual(proxyRpcJson?.data?.stubbed, true, 'headless-client /rpc should proxy response from RTUNES_SERVER_URL');
     assert.strictEqual(recordedRpcAuth, 'Bearer stub-bearer-token', 'headless-client /rpc should forward Bearer token');
     assert.strictEqual(recordedRpcBody?.channel, 'system:ping', 'headless-client /rpc should forward RPC payload');
+
+    const proxyArtworkRes = await fetch(`http://127.0.0.1:${hcPort3}/artwork?path=stub.png`);
+    assert.strictEqual(proxyArtworkRes.status, 200, 'headless-client /artwork proxy should return 200');
+    const proxyArtworkBuf = Buffer.from(await proxyArtworkRes.arrayBuffer());
+    assert.strictEqual(proxyArtworkBuf.toString('utf8'), 'stub-media-bytes', 'headless-client /artwork proxy should relay binary bytes');
 
     const proxyAuthRes = await fetch(`http://127.0.0.1:${hcPort3}/api/auth/me`);
     assert.strictEqual(proxyAuthRes.status, 401, 'headless-client /api/auth/* proxy should surface upstream 401');

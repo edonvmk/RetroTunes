@@ -1345,7 +1345,7 @@ export const MainStage = React.memo<MainStageProps>(({
                           <table className="rtunes-table">
                             <thead>
                               <tr>
-                                <th style={{ width: 68 }}>Play</th>
+                                <th style={{ width: 86 }}>Play</th>
                                 <th style={{ width: 95 }}>Season / Ep</th>
                                 <th>Episode Title</th>
                                 <th style={{ width: 95 }}>360p Cache</th>
@@ -1373,7 +1373,7 @@ export const MainStage = React.memo<MainStageProps>(({
                                   <td>
                                     <button
                                       className="aqua-btn primary"
-                                      style={{ padding: '1px 7px' }}
+                                      style={{ padding: '1px 7px', whiteSpace: 'nowrap', flexShrink: 0 }}
                                       onClick={async () => {
                                         setActiveVideo(ep);
                                         await invokeRpc('videos:markWatched', ep.id, true);

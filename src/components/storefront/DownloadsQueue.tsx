@@ -271,14 +271,23 @@ export const DownloadsQueueView: React.FC<{
                     <td style={{ fontWeight: 600 }}>{item.title}</td>
                     <td>{item.status}</td>
                     <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <div className="aqua-progress-track" style={{ flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <div className="aqua-progress-track" style={{ flex: 1, minWidth: 60 }}>
                           <div
                             className="aqua-progress-fill"
                             style={{ width: `${clampedPct}%` }}
                           />
                         </div>
-                        <span style={{ fontSize: 10.5, fontFamily: 'var(--font-mono)' }}>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontFamily: 'var(--font-mono)',
+                            minWidth: 38,
+                            textAlign: 'right',
+                            flexShrink: 0,
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
                           {item.progressPercent}%
                         </span>
                       </div>

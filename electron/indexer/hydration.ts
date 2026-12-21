@@ -17,6 +17,7 @@ import {
 import { parseTrackFromHierarchy, parseVideoFilename } from './pathParsing';
 import { hydrateVideoArtwork } from './videoPosters';
 import { importLyricsForTrack, scheduleBackgroundLyricImport } from './lyrics';
+import { scheduleBackgroundPopularitySync } from './popularity';
 
 function maybeTriggerLyricImportForTrack(trackId: number, lrcPath: string | null | undefined, reason: string): void {
   if (lrcPath) return;
@@ -243,6 +244,9 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
   indexerState.backgroundHydrationRunning = true;
   emitHydrationProgress({ status: 'running', activeStep: 'id3', currentItem: 'Scanning unhydrated tracks...' }, true);
   logger.info('LIBRARY', 'Background metadata hydration worker started.', { mode: initialSettings.metadataHydrationMode }, undefined, 'hydration');
+  if (initialSettings.metadataHydrationMode === 'hybrid') {
+    scheduleBackgroundPopularitySync('metadata-trickle', { delayMs: 8000 });
+  }
 
   const db = getDb();
   let hydratedCount = 0;
@@ -329,6 +333,8 @@ export async function startBackgroundMetadataTrickle(): Promise<void> {
     indexerState.backgroundHydrationRunning = false;
     const nextStep = indexerState.backgroundLyricImportRunning
       ? 'lyrics'
+      : indexerState.popularitySyncRunning
+      ? 'popularity'
       : indexerState.videoPosterHydrationRunning
       ? 'video_posters'
       : 'idle';

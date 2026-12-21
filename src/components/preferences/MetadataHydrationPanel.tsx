@@ -88,7 +88,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
   const loadHydrationStatus = useCallback(async () => {
     try {
       const st = await invokeForServerScope<HydrationProgress>(isRemote, 'hydration:getStatus');
-      if (st && typeof st.status === 'string') {
+      if (st && typeof st === 'object') {
         setProgress(st);
       }
     } catch {
@@ -320,6 +320,19 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
   const lyricsPct = calcPct(progress?.lyricsImported ?? 0, lyricsTotal);
   const videoPct = calcPct(progress?.videosHydrated ?? 0, progress?.videosTotal ?? 0);
 
+  const freshnessWindowDays =
+    progress?.metadataFreshnessDays ?? cfg.metadataFreshnessDays ?? 7;
+  const freshCount = progress?.metadataFresh ?? progress?.musicHydrated ?? 0;
+  const staleCount = progress?.metadataStale ?? 0;
+  const notHydratedCount =
+    progress?.metadataNotHydrated ??
+    Math.max(0, (progress?.musicTotal ?? 0) - (progress?.musicHydrated ?? 0));
+  const freshnessTotal = freshCount + staleCount + notHydratedCount;
+  const freshPct = calcPct(freshCount, freshnessTotal);
+  const stalePct = calcPct(staleCount, freshnessTotal);
+  const notHydratedPct =
+    freshnessTotal > 0 ? Math.max(0, 100 - freshPct - stalePct) : 0;
+
   const preset = cfg.lrclibRateLimitPreset || '45';
   const effectiveAuthMode: NonNullable<AppSettings['lrclibAuthMode']> =
     preset === 'custom'
@@ -439,6 +452,78 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
               <div className="aqua-progress-fill" style={{ width: `${videoPct}%` }} />
             </div>
           </div>
+
+          <div>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'baseline',
+                gap: 8,
+                flexWrap: 'wrap',
+                fontSize: 11,
+                marginBottom: 3,
+              }}
+            >
+              <span style={{ fontWeight: 600 }}>
+                Metadata Freshness ({freshnessWindowDays}d window)
+              </span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: '#334155' }}>
+                <span style={{ color: '#15803d', fontWeight: 600 }}>
+                  {freshCount.toLocaleString()} Fresh
+                </span>{' '}
+                •{' '}
+                <span style={{ color: '#b45309', fontWeight: 600 }}>
+                  {staleCount.toLocaleString()} Stale
+                </span>{' '}
+                •{' '}
+                <span style={{ color: '#475569' }}>
+                  {notHydratedCount.toLocaleString()} Not Hydrated
+                </span>
+              </span>
+            </div>
+            <div
+              className="aqua-progress-track"
+              style={{ display: 'flex' }}
+              title={`Fresh: ${freshCount.toLocaleString()} (${freshPct}%) • Stale: ${staleCount.toLocaleString()} (${stalePct}%) • Not Hydrated: ${notHydratedCount.toLocaleString()} (${notHydratedPct}%)`}
+            >
+              {freshPct > 0 && (
+                <div
+                  style={{
+                    width: `${freshPct}%`,
+                    height: '100%',
+                    background:
+                      'linear-gradient(180deg, #6ee7b7 0%, #22c55e 52%, #15803d 100%)',
+                    boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.45)',
+                    transition: 'width 0.25s ease',
+                  }}
+                />
+              )}
+              {stalePct > 0 && (
+                <div
+                  style={{
+                    width: `${stalePct}%`,
+                    height: '100%',
+                    background:
+                      'linear-gradient(180deg, #fde68a 0%, #f59e0b 52%, #b45309 100%)',
+                    boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.45)',
+                    transition: 'width 0.25s ease',
+                  }}
+                />
+              )}
+              {notHydratedPct > 0 && (
+                <div
+                  style={{
+                    width: `${notHydratedPct}%`,
+                    height: '100%',
+                    background:
+                      'linear-gradient(180deg, #cbd5e1 0%, #94a3b8 52%, #64748b 100%)',
+                    transition: 'width 0.25s ease',
+                  }}
+                />
+              )}
+            </div>
+          </div>
         </div>
 
         <div className="aqua-activity-tray">
@@ -526,6 +611,54 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
             </option>
             <option value="off">Off: Disable Local &amp; Provider Lyric Import</option>
           </AquaSelect>
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: 10,
+            marginBottom: 10,
+          }}
+        >
+          <div>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+              Freshness Window (days):
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              className="aqua-input"
+              style={{ width: '100%' }}
+              value={cfg.metadataFreshnessDays ?? 7}
+              onChange={(e) =>
+                onChangeField(
+                  'metadataFreshnessDays',
+                  Math.max(1, Math.min(365, Number(e.target.value) || 7))
+                )
+              }
+            />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
+              Auto-Scan Interval (minutes):
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={10080}
+              className="aqua-input"
+              style={{ width: '100%' }}
+              value={cfg.metadataFreshnessScanMinutes ?? 60}
+              onChange={(e) =>
+                onChangeField(
+                  'metadataFreshnessScanMinutes',
+                  Math.max(5, Math.min(10080, Number(e.target.value) || 60))
+                )
+              }
+            />
+          </div>
         </div>
 
         <AquaButton

@@ -10,7 +10,7 @@ import {
   AppSettings,
 } from '../settings';
 import { getActiveLibraryNamespace, switchActiveLibraryNamespace } from '../db';
-import { ForbiddenError, getCallerContext } from '../auth/callerContext';
+import { ForbiddenError, getCallerContext, RolePermissions } from '../auth/callerContext';
 import { stopBackgroundSonicAnalysis, updateSonicWorkerCount } from '../sonicAnalyzer';
 import { reconcileBackgroundWatchers } from '../indexer';
 import { remoteServerProvider } from '../providers/remoteServer';
@@ -43,12 +43,190 @@ export function parseVerifiedRemoteUserId(user: unknown): number | null {
   return null;
 }
 
+/**
+ * Cached in-memory verified remote caller identity for Desktop Remote Client mode (`BUG-013`).
+ * NEVER stores `remoteServerToken` or any raw credential.
+ */
+export interface CachedRemoteCallerContext {
+  userId: number | null;
+  username: string;
+  displayName: string;
+  roles: string[];
+  permissions: RolePermissions;
+  isSuperAdmin: boolean;
+  isGuest?: boolean;
+  authSource: 'remote';
+  serverUrl: string;
+  verifying: boolean;
+  verifiedAt?: number;
+}
+
+let cachedRemoteCallerContext: CachedRemoteCallerContext | null = null;
+
+function createZeroPermissions(): RolePermissions {
+  return {
+    libMusic: 0,
+    libMovies: 0,
+    libTvShows: 0,
+    libMusicVideos: 0,
+    libBooks: 0,
+    libAudiobooks: 0,
+    libPhotos: 0,
+    featEgenius: 0,
+    featGenreMap: 0,
+    featDevicesSync: 0,
+    localCacheTier: 0,
+    localCacheLimitMb: 0,
+    mediaUpload: 0,
+    storeRequest: 0,
+    playlists: 0,
+    approveUploads: 0,
+    approveStore: 0,
+    rescanLibrary: 0,
+    rebuildDb: 0,
+    manageApiKeys: 0,
+    manageServerSettings: 0,
+    manageStoreConfig: 0,
+    viewServerLogs: 0,
+    viewRemoteRbac: 0,
+    manageUac: 0,
+  };
+}
+
+function normalizeRemotePermissions(raw: unknown): RolePermissions {
+  const base = createZeroPermissions();
+  if (!raw || typeof raw !== 'object') return base;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, number> = { ...(base as unknown as Record<string, number>) };
+  for (const key of Object.keys(out)) {
+    const val = src[key];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      out[key] = val;
+    } else if (typeof val === 'boolean') {
+      out[key] = val ? 1 : 0;
+    }
+  }
+  return out as unknown as RolePermissions;
+}
+
+/**
+ * Stores a defensive, token-free clone of the verified remote user's caller context in memory.
+ * @param ctx - Verified (or in-flight `verifying: true`) remote caller metadata.
+ * @returns Cloned `CachedRemoteCallerContext` snapshot.
+ * @calledBy activateRemoteSession, electron/main.ts, electron/rpc/uac.ts
+ * @calls normalizeConfiguredServerUrl, normalizeRemotePermissions
+ */
+export function setCachedRemoteCallerContext(
+  ctx: Omit<CachedRemoteCallerContext, 'authSource'> & { authSource?: 'remote' }
+): CachedRemoteCallerContext {
+  const normalizedUrl = normalizeConfiguredServerUrl(ctx.serverUrl);
+  const stored: CachedRemoteCallerContext = {
+    userId:
+      typeof ctx.userId === 'number' && Number.isInteger(ctx.userId) && ctx.userId >= 0
+        ? ctx.userId
+        : null,
+    username: typeof ctx.username === 'string' ? ctx.username : '',
+    displayName: typeof ctx.displayName === 'string' ? ctx.displayName : '',
+    roles: Array.isArray(ctx.roles) ? ctx.roles.filter((r): r is string => typeof r === 'string') : [],
+    permissions: normalizeRemotePermissions(ctx.permissions),
+    isSuperAdmin: Boolean(ctx.isSuperAdmin),
+    isGuest: Boolean(ctx.isGuest),
+    authSource: 'remote',
+    serverUrl: normalizedUrl,
+    verifying: Boolean(ctx.verifying),
+    verifiedAt: ctx.verifying ? ctx.verifiedAt : (ctx.verifiedAt ?? Date.now()),
+  };
+  cachedRemoteCallerContext = stored;
+  return {
+    ...stored,
+    roles: [...stored.roles],
+    permissions: { ...stored.permissions },
+  };
+}
+
+/**
+ * Returns a defensive clone of the currently cached remote caller context, or `null` if none.
+ * @returns Cached remote caller context or `null`.
+ * @calledBy electron/rpc/uac.ts, electron/main.ts, activateRemoteSession
+ * @calls (none)
+ */
+export function getCachedRemoteCallerContext(): CachedRemoteCallerContext | null {
+  if (!cachedRemoteCallerContext) return null;
+  return {
+    ...cachedRemoteCallerContext,
+    roles: [...cachedRemoteCallerContext.roles],
+    permissions: { ...cachedRemoteCallerContext.permissions },
+  };
+}
+
+/**
+ * Clears the in-memory cached remote caller context (called on logout, 401 expiry, or switch to standalone).
+ * @returns void
+ * @calledBy clearRemoteSessionToStandalone, electron/main.ts
+ * @calls (none)
+ */
+export function clearCachedRemoteCallerContext(): void {
+  cachedRemoteCallerContext = null;
+}
+
+/**
+ * Builds a token-free `CachedRemoteCallerContext` from a remote `/api/auth/me`, `/api/auth/login`,
+ * `/api/auth/setup`, or `/api/auth/pin-login` JSON payload.
+ * @param serverUrl - Normalized or raw remote server origin URL.
+ * @param payload - Raw JSON response body from the remote auth endpoint.
+ * @returns Normalized `CachedRemoteCallerContext` or `null` if payload has no usable `user` object.
+ * @calledBy handleRemoteAuthRpcAction, electron/rpc/uac.ts, electron/main.ts
+ * @calls normalizeConfiguredServerUrl, parseVerifiedRemoteUserId, normalizeRemotePermissions
+ */
+export function buildRemoteCallerFromPayload(
+  serverUrl: string,
+  payload: unknown
+): CachedRemoteCallerContext | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const userObj = (obj.user && typeof obj.user === 'object' ? obj.user : null) as
+    | Record<string, unknown>
+    | null;
+  if (!userObj) return null;
+  const userId = parseVerifiedRemoteUserId(userObj);
+  const username = typeof userObj.username === 'string' ? userObj.username : '';
+  const displayName =
+    typeof userObj.displayName === 'string' && userObj.displayName.trim()
+      ? userObj.displayName
+      : username;
+  const rawRoles = Array.isArray(obj.roles)
+    ? obj.roles
+    : Array.isArray(userObj.roles)
+    ? userObj.roles
+    : [];
+  const roles = rawRoles
+    .map((r) => (typeof r === 'string' ? r : r && typeof r === 'object' && typeof (r as { name?: unknown }).name === 'string' ? (r as { name: string }).name : ''))
+    .filter((r) => r.length > 0);
+  const rawPermissions = obj.permissions ?? userObj.permissions;
+  const isSuperAdmin = Boolean(obj.isSuperAdmin ?? userObj.isSuperAdmin);
+  const isGuest = Boolean(obj.isGuest ?? userObj.isGuest ?? username === 'guest');
+  return {
+    userId,
+    username,
+    displayName,
+    roles,
+    permissions: normalizeRemotePermissions(rawPermissions),
+    isSuperAdmin,
+    isGuest,
+    authSource: 'remote',
+    serverUrl: normalizeConfiguredServerUrl(serverUrl),
+    verifying: false,
+    verifiedAt: Date.now(),
+  };
+}
+
 export interface ActivateRemoteSessionParams {
   serverUrl: string;
   token: string;
   userId: number | null;
   source?: string;
   triggerSync?: boolean;
+  caller?: Omit<CachedRemoteCallerContext, 'authSource' | 'serverUrl'> | null;
 }
 
 export interface ActivateRemoteSessionResult {
@@ -109,6 +287,21 @@ export function activateRemoteSession(
       // best-effort rollback to previous namespace
     }
     throw err;
+  }
+
+  if (params.caller) {
+    setCachedRemoteCallerContext({
+      ...params.caller,
+      userId: params.caller.userId ?? verifiedUserId,
+      serverUrl: base,
+      verifying: Boolean(params.caller.verifying),
+    });
+  } else if (
+    cachedRemoteCallerContext &&
+    (cachedRemoteCallerContext.serverUrl !== base ||
+      cachedRemoteCallerContext.userId !== verifiedUserId)
+  ) {
+    clearCachedRemoteCallerContext();
   }
 
   logger.info(
@@ -197,6 +390,7 @@ export function clearRemoteSessionToStandalone(
   }
 
   const prevNamespace = getActiveLibraryNamespace();
+  clearCachedRemoteCallerContext();
   const namespaceResult = switchActiveLibraryNamespace({ kind: 'standalone' });
   const saved = saveSettings({
     remoteServerToken: '',
@@ -422,12 +616,26 @@ export async function handleRemoteAuthRpcAction(action: RemoteAuthRpcAction): Pr
       }
 
       const userId = parseVerifiedRemoteUserId(json.user);
+      const remoteCaller = buildRemoteCallerFromPayload(base, json);
       activateRemoteSession({
         serverUrl: base,
         token: String(json.token).trim(),
         userId,
         source: `auth:${action.kind}`,
         triggerSync: true,
+        caller: remoteCaller
+          ? {
+              userId: remoteCaller.userId,
+              username: remoteCaller.username,
+              displayName: remoteCaller.displayName,
+              roles: remoteCaller.roles,
+              permissions: remoteCaller.permissions,
+              isSuperAdmin: remoteCaller.isSuperAdmin,
+              isGuest: remoteCaller.isGuest,
+              verifying: false,
+              verifiedAt: remoteCaller.verifiedAt,
+            }
+          : null,
       });
 
       // NOTE (SPEC-004): `json.token` is temporarily retained in this immediate login/pin RPC
@@ -539,6 +747,8 @@ export const SERVER_HOST_SETTINGS_FIELDS = new Set<string>([
   'lastTranscoderUpdateCheckAt',
   'hardwareAccelMode',
   'metadataHydrationMode',
+  'metadataFreshnessDays',
+  'metadataFreshnessScanMinutes',
   'lyricImportMode',
   'lrclibAuthMode',
   'lrclibRateLimitPreset',
@@ -598,6 +808,17 @@ export const CLIENT_LOCAL_SETTINGS_FIELDS = new Set<string>([
   'genreMapLastfmWeight',
 ]);
 
+const REMOTE_CLIENT_BLOCKED_LOCAL_AUTH_KEYS = new Set<string>([
+  'allowGuestRoadie',
+  'allowWanGuestRoadie',
+  'authGateEnabled',
+  'authMode',
+  'guestRoleId',
+  'guestRoleName',
+  'openSubsonicEnabled',
+  'trustedProxyHeader',
+]);
+
 /**
  * Registers settings and connection tester RPC channels.
  * @calledBy electron/rpc/index.ts
@@ -609,6 +830,34 @@ export function registerSettingsRpcHandlers(registerChannel: RpcRegisterFn): voi
     const caller = getCallerContext();
     const sanitizedPartial = { ...(partial || {}) };
     delete sanitizedPartial.remoteServerToken;
+
+    const prevSettings = getSettings();
+    const prevClientSource = prevSettings.clientSource;
+    const nextAppMode =
+      typeof sanitizedPartial.appMode === 'string'
+        ? sanitizedPartial.appMode
+        : prevSettings.appMode;
+
+    // BUG-013: Prevent server-only auth-gate flags (e.g. `allowGuestRoadie` from UsersTable)
+    // from mutating local Desktop client SQLite while connected in remote client mode.
+    if (isRemoteClientSettings(prevSettings) && !isServerProfile(nextAppMode)) {
+      const blockedKeys: string[] = [];
+      for (const key of Object.keys(sanitizedPartial)) {
+        if (REMOTE_CLIENT_BLOCKED_LOCAL_AUTH_KEYS.has(key) && sanitizedPartial[key as keyof AppSettings] !== undefined) {
+          blockedKeys.push(key);
+          delete sanitizedPartial[key as keyof AppSettings];
+        }
+      }
+      if (blockedKeys.length > 0) {
+        logger.warn(
+          'AUTH_OIDC',
+          'Ignored local settings:save write for server-only auth keys while in remote client mode.',
+          { blockedKeys, appMode: prevSettings.appMode, clientSource: prevSettings.clientSource },
+          undefined,
+          'remote_auth'
+        );
+      }
+    }
 
     if (!caller.isSuperAdmin) {
       for (const [key, val] of Object.entries(sanitizedPartial)) {
@@ -638,12 +887,6 @@ export function registerSettingsRpcHandlers(registerChannel: RpcRegisterFn): voi
       }
     }
 
-    const prevSettings = getSettings();
-    const prevClientSource = prevSettings.clientSource;
-    const nextAppMode =
-      typeof sanitizedPartial.appMode === 'string'
-        ? sanitizedPartial.appMode
-        : prevSettings.appMode;
     if (
       !isServerProfile(nextAppMode) &&
       prevClientSource === 'remote' &&

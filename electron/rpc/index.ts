@@ -20,6 +20,11 @@ export {
   parseVerifiedRemoteUserId,
   activateRemoteSession,
   clearRemoteSessionToStandalone,
+  type CachedRemoteCallerContext,
+  setCachedRemoteCallerContext,
+  getCachedRemoteCallerContext,
+  clearCachedRemoteCallerContext,
+  buildRemoteCallerFromPayload,
   type RemoteAuthRpcAction,
   handleRemoteAuthRpcAction,
 } from './settingsFields';

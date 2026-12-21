@@ -96,6 +96,8 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'handbrakeBinaryPath',
   'hardwareAccelMode',
   'metadataHydrationMode',
+  'metadataFreshnessDays',
+  'metadataFreshnessScanMinutes',
   'lyricImportMode',
   'lrclibAuthMode',
   'lrclibRateLimitPreset',
@@ -211,6 +213,8 @@ export function usePrefsForm({
   const [remoteServerError, setRemoteServerError] = useState<string | null>(null);
   const [remoteApiDirty, setRemoteApiDirty] = useState(false);
   const [remoteHostDirty, setRemoteHostDirty] = useState(false);
+  const remoteServerLoadingRef = React.useRef(false);
+  const remoteFetchAttemptedKeyRef = React.useRef<string | null>(null);
 
   // My Account & Personal ListenBrainz state
   const [profileDisplayName, setProfileDisplayName] = useState(callerMe?.user?.displayName || '');
@@ -513,8 +517,16 @@ export function usePrefsForm({
     return () => clearInterval(timer);
   }, [sonicStats?.running, isRemoteDesktopServerMode, tab]);
 
+  const activeRemoteUrl = useMemo(
+    () => normalizeServerUrl(getConfiguredRemoteServerUrl() || form.dockerServerUrl || ''),
+    [form.dockerServerUrl]
+  );
+
   const loadRemoteServerSettings = React.useCallback(async () => {
     if (!isRemoteDesktopApiMode && !isRemoteDesktopServerMode) return;
+    if (remoteServerLoadingRef.current) return;
+    remoteServerLoadingRef.current = true;
+    remoteFetchAttemptedKeyRef.current = activeRemoteUrl || '__connected__';
     setRemoteServerLoading(true);
     setRemoteServerError(null);
     try {
@@ -527,16 +539,18 @@ export function usePrefsForm({
         err instanceof Error ? err.message : 'Unable to load settings from connected server.'
       );
     } finally {
+      remoteServerLoadingRef.current = false;
       setRemoteServerLoading(false);
     }
-  }, [isRemoteDesktopApiMode, isRemoteDesktopServerMode]);
+  }, [isRemoteDesktopApiMode, isRemoteDesktopServerMode, activeRemoteUrl]);
 
   useEffect(() => {
+    const attemptKey = activeRemoteUrl || '__connected__';
     if (
       (tab === 'storeApis' && isRemoteDesktopApiMode) ||
       (tab === 'serverSystem' && isRemoteDesktopServerMode)
     ) {
-      if (!remoteServerForm && !remoteServerLoading) {
+      if (remoteFetchAttemptedKeyRef.current !== attemptKey && !remoteServerLoadingRef.current) {
         void loadRemoteServerSettings();
       }
     }
@@ -559,11 +573,10 @@ export function usePrefsForm({
     }
   }, [
     tab,
+    activeRemoteUrl,
     isRemoteClient,
     isRemoteDesktopApiMode,
     isRemoteDesktopServerMode,
-    remoteServerForm,
-    remoteServerLoading,
     loadRemoteServerSettings,
     loadShares,
   ]);
@@ -616,13 +629,12 @@ export function usePrefsForm({
     }));
   };
 
-  const invokeForServerScope = <T = any>(
-    useRemote: boolean,
-    channel: string,
-    ...args: any[]
-  ): Promise<T> => {
-    return useRemote ? invokeRemoteRpc<T>(channel, ...args) : invokeRpc<T>(channel, ...args);
-  };
+  const invokeForServerScope = React.useCallback(
+    <T = any>(useRemote: boolean, channel: string, ...args: any[]): Promise<T> => {
+      return useRemote ? invokeRemoteRpc<T>(channel, ...args) : invokeRpc<T>(channel, ...args);
+    },
+    []
+  );
 
   const sanitizeFormForSave = (raw: AppSettings): Partial<AppSettings> => {
     const payload: Partial<AppSettings> = {

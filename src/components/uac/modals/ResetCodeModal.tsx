@@ -4,8 +4,24 @@ import { X } from 'lucide-react';
 interface ResetCodeModalProps {
   username: string;
   code: string;
-  expiresAt: string;
+  expiresAt: string | number;
   onClose: () => void;
+}
+
+/**
+ * Formats an epoch timestamp (ms number or numeric string) or ISO date string
+ * into a readable locale date/time string with a safe fallback.
+ */
+function formatExpiry(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') {
+    return 'Unknown';
+  }
+  const asNum = typeof value === 'number' ? value : /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  const date = Number.isFinite(asNum) ? new Date(asNum) : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return String(value);
+  }
+  return date.toLocaleString();
 }
 
 export const ResetCodeModal: React.FC<ResetCodeModalProps> = ({
@@ -48,7 +64,7 @@ export const ResetCodeModal: React.FC<ResetCodeModalProps> = ({
             {code}
           </div>
           <div style={{ fontSize: 10.5, color: '#64748b', marginTop: 6 }}>
-            Expires: {expiresAt}
+            Expires: {formatExpiry(expiresAt)}
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
             <button type="button" className="aqua-btn primary" onClick={onClose}>

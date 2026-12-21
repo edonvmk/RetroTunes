@@ -248,6 +248,8 @@ export interface AppSettings {
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
+  metadataFreshnessDays?: number;
+  metadataFreshnessScanMinutes?: number;
   lyricImportMode: LyricImportMode;
   lrclibAuthMode?: LrclibAuthMode;
   lrclibRateLimitPreset?: LrclibRateLimitPreset;
@@ -511,6 +513,8 @@ export function getDefaultSettings(): AppSettings {
     lastTranscoderUpdateCheckAt: 0,
     hardwareAccelMode: 'auto',
     metadataHydrationMode: 'hybrid',
+    metadataFreshnessDays: 7,
+    metadataFreshnessScanMinutes: 60,
     lyricImportMode: 'auto',
     lrclibAuthMode: 'generic',
     lrclibRateLimitPreset: '45',
@@ -671,6 +675,15 @@ export function getSettings(forceReload = false): AppSettings {
       defaults.lrclibRequestsPerMin
     ),
     lrclibUserAgent: normalizeLrclibUserAgent(stored.lrclibUserAgent),
+    metadataFreshnessDays:
+      stored.metadataFreshnessDays !== undefined && Number.isFinite(Number(stored.metadataFreshnessDays))
+        ? Math.max(1, Math.min(365, Math.round(Number(stored.metadataFreshnessDays))))
+        : defaults.metadataFreshnessDays,
+    metadataFreshnessScanMinutes:
+      stored.metadataFreshnessScanMinutes !== undefined &&
+      Number.isFinite(Number(stored.metadataFreshnessScanMinutes))
+        ? Math.max(5, Math.min(10080, Math.round(Number(stored.metadataFreshnessScanMinutes))))
+        : defaults.metadataFreshnessScanMinutes,
     appMode: runtime.appMode,
     clientSource:
       stored.clientSource === 'remote' || (stored.clientSource === undefined && legacyInferredRemote)
@@ -745,10 +758,18 @@ export function getSettings(forceReload = false): AppSettings {
   return merged;
 }
 
+const SECRET_LIKE_KEY_PATTERN = /(api[_-]?key|token|secret|password|hash)$/i;
+const SECRET_KEY_SET = new Set<string>(SECRET_KEYS as string[]);
+
 /**
  * Redacts credentials before returning `AppSettings` to any renderer or RPC caller.
- * Always clears `remoteServerToken`, `localPinHash`, and `localPinPlaintext` (even for `local-owner`),
- * normalizes `dockerServerUrl`, and clears `SECRET_KEYS` for callers without `manageApiKeys`.
+ * Always deletes removed legacy `plexToken`, clears `remoteServerToken`, `localPinHash`, and
+ * `localPinPlaintext` (even for `local-owner`), normalizes `dockerServerUrl`, clears `SECRET_KEYS`
+ * for callers without `manageApiKeys`, and defensively strips any unknown key matching
+ * `/(api[_-]?key|token|secret|password|hash)$/i` whose value is a non-empty string.
+ * @param settings - Raw `AppSettings` snapshot.
+ * @param caller - Authenticated caller context for RBAC scoping.
+ * @returns Redacted shallow copy safe to return over IPC/HTTP.
  * @calledBy electron/rpc/settingsFields.ts, electron/main.ts
  * @calls normalizeConfiguredServerUrl
  */
@@ -763,6 +784,10 @@ export function redactSettingsForCaller(
     localPinPlaintext: '',
     remoteServerToken: '',
   };
+  const rec = clone as unknown as Record<string, unknown>;
+
+  // BUG-020: Always strip removed legacy keys unconditionally (never leak ciphertext or plaintext).
+  delete rec.plexToken;
 
   if (caller.userId !== null || caller.authSource !== 'local-owner') {
     clone.personalListenbrainzToken = '';
@@ -770,18 +795,29 @@ export function redactSettingsForCaller(
   }
 
   if (!caller.isSuperAdmin && caller.permissions.manageApiKeys < 1) {
+    const isLocalOwner = caller.userId === null && caller.authSource === 'local-owner';
     for (const key of SECRET_KEYS) {
-      if (
-        key === 'personalListenbrainzToken' &&
-        caller.userId === null &&
-        caller.authSource === 'local-owner'
-      ) {
+      if (key === 'personalListenbrainzToken' && isLocalOwner) {
         continue;
       }
-      (clone as unknown as Record<string, unknown>)[key] = '';
+      rec[key] = '';
     }
     clone.listenbrainzToken = '';
     clone.listenbrainzUsername = '';
+
+    // Defensively strip any unknown secret-like string key for non-admin callers.
+    for (const key of Object.keys(rec)) {
+      if (key === 'personalListenbrainzToken' && isLocalOwner) {
+        continue;
+      }
+      if (SECRET_LIKE_KEY_PATTERN.test(key) && typeof rec[key] === 'string' && (rec[key] as string).length > 0) {
+        if (SECRET_KEY_SET.has(key)) {
+          rec[key] = '';
+        } else {
+          delete rec[key];
+        }
+      }
+    }
   }
 
   return clone;
@@ -860,6 +896,18 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   if (sanitized.metadataHydrationMode !== undefined) {
     sanitized.metadataHydrationMode =
       sanitized.metadataHydrationMode === 'on_demand' ? 'on_demand' : 'hybrid';
+  }
+  if (sanitized.metadataFreshnessDays !== undefined) {
+    const rawDays = Number(sanitized.metadataFreshnessDays);
+    sanitized.metadataFreshnessDays = Number.isFinite(rawDays)
+      ? Math.max(1, Math.min(365, Math.round(rawDays)))
+      : 7;
+  }
+  if (sanitized.metadataFreshnessScanMinutes !== undefined) {
+    const rawMins = Number(sanitized.metadataFreshnessScanMinutes);
+    sanitized.metadataFreshnessScanMinutes = Number.isFinite(rawMins)
+      ? Math.max(5, Math.min(10080, Math.round(rawMins)))
+      : 60;
   }
   if (sanitized.lyricImportMode !== undefined) {
     const lm = sanitized.lyricImportMode;

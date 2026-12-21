@@ -645,6 +645,8 @@ export interface AppSettings {
   lastTranscoderUpdateCheckAt: number;
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
+  metadataFreshnessDays?: number;
+  metadataFreshnessScanMinutes?: number;
   lyricImportMode?: 'auto' | 'on_demand' | 'off';
   lrclibAuthMode?: 'generic' | 'user_agent' | 'app_id' | 'api_key';
   lrclibRateLimitPreset?: '45' | '90' | '180' | '6000' | 'custom';
@@ -804,6 +806,10 @@ export interface HydrationProgress {
   lyricsMissing: number;
   videosHydrated: number;
   videosTotal: number;
+  metadataFresh?: number;
+  metadataStale?: number;
+  metadataNotHydrated?: number;
+  metadataFreshnessDays?: number;
   failedCount: number;
   lastError: string | null;
   updatedAt: number;
@@ -828,7 +834,9 @@ export interface CallerMeResponse {
   roles: string[];
   isGuest: boolean;
   isSuperAdmin: boolean;
-  authSource: 'local-owner' | 'session' | 'proxy-headers' | 'pin' | 'guest';
+  authSource: 'local-owner' | 'session' | 'proxy-headers' | 'pin' | 'guest' | 'remote';
+  serverUrl?: string;
+  verifying?: boolean;
   serverAuthMode?: AuthMode;
   permissions: RolePermissions;
   personalListenbrainzUsername?: string;

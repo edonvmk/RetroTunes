@@ -567,8 +567,14 @@ export const App: React.FC = () => {
             !info.allowGuestRoadie &&
             (!me || me.isGuest)
           ) {
-            needsInteractiveSetupOrGate = true;
-            setShowPinUnlockModal(true);
+            const awaitingMainBootVerify =
+              Boolean(window.rtunesElectron) &&
+              Boolean((auth as any)?.hasRemoteServerToken) &&
+              !(auth as any)?.authenticated;
+            if (!awaitingMainBootVerify) {
+              needsInteractiveSetupOrGate = true;
+              setShowPinUnlockModal(true);
+            }
           }
         } catch {
           serverReachable = false;
@@ -1033,6 +1039,18 @@ export const App: React.FC = () => {
       }
     );
 
+    const unsubSessionVerified = subscribeEvent<{
+      serverUrl?: string;
+      caller?: CallerMeResponse | null;
+    }>('auth:sessionVerified', (payload) => {
+      if (payload?.caller) {
+        setCallerMe(payload.caller);
+      }
+      setShowPinUnlockModal(false);
+      void refreshUacState();
+      void refreshAllData('');
+    });
+
     const unsubSessionExpired = subscribeEvent<{ serverUrl?: string }>(
       'auth:sessionExpired',
       (payload) => {
@@ -1047,6 +1065,7 @@ export const App: React.FC = () => {
 
     return () => {
       window.removeEventListener('rtunes:auth-required', handleAuthRequired);
+      unsubSessionVerified();
       unsubSessionExpired();
       unsubOpenAbout();
       unsubOpenPrefs();

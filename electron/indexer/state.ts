@@ -1,5 +1,6 @@
 import { emitRendererEvent } from '../runtimeBus';
 import { getDb, getVideoDb } from '../db';
+import { getSettings } from '../settings';
 import { logger } from '../logger';
 import {
   CanonicalMetadataPatch,
@@ -57,6 +58,10 @@ export interface HydrationProgress {
   musicTotal: number;
   lyricsImported: number;
   lyricsMissing: number;
+  metadataFresh: number;
+  metadataStale: number;
+  metadataNotHydrated: number;
+  metadataFreshnessDays: number;
   videosHydrated: number;
   videosTotal: number;
   failedCount: number;
@@ -92,6 +97,10 @@ export const indexerState = {
     musicTotal: 0,
     lyricsImported: 0,
     lyricsMissing: 0,
+    metadataFresh: 0,
+    metadataStale: 0,
+    metadataNotHydrated: 0,
+    metadataFreshnessDays: 7,
     videosHydrated: 0,
     videosTotal: 0,
     failedCount: 0,
@@ -100,6 +109,7 @@ export const indexerState = {
   } as HydrationProgress,
   sonicScheduleTimer: null as ReturnType<typeof setTimeout> | null,
   lyricImportScheduleTimer: null as ReturnType<typeof setTimeout> | null,
+  popularityScheduleTimer: null as ReturnType<typeof setTimeout> | null,
   lastBroadcastTime: 0,
   lastHydrationBroadcastTime: 0,
   lastHydrationCountRefreshTime: 0,
@@ -108,6 +118,25 @@ export const attemptedLyricTrackIds = new Set<number>();
 
 const HYDRATION_EMIT_THROTTLE_MS = 250;
 const HYDRATION_COUNT_REFRESH_MS = 2500;
+const DAY_MS = 86_400_000;
+
+/**
+ * Resolves the configured metadata freshness window in days (default `7`, clamped `1..365`).
+ *
+ * @returns Freshness window in whole days.
+ * @calledBy refreshHydrationCounts, electron/indexer/popularity.ts
+ * @calls getSettings
+ */
+export function resolveMetadataFreshnessDays(): number {
+  try {
+    const settings = getSettings() as { metadataFreshnessDays?: unknown };
+    const raw = Number(settings?.metadataFreshnessDays);
+    if (!Number.isFinite(raw)) return 7;
+    return Math.max(1, Math.min(365, Math.round(raw)));
+  } catch {
+    return 7;
+  }
+}
 
 function refreshHydrationCounts(force = false): void {
   const now = Date.now();
@@ -120,16 +149,32 @@ function refreshHydrationCounts(force = false): void {
   }
   indexerState.lastHydrationCountRefreshTime = now;
 
+  const freshnessDays = resolveMetadataFreshnessDays();
+  const freshCutoffMs = now - freshnessDays * DAY_MS;
+  indexerState.hydrationProgress.metadataFreshnessDays = freshnessDays;
+
   try {
     const trackCounts = getDb()
       .prepare(
         `SELECT
            COUNT(*) AS musicTotal,
            COALESCE(SUM(CASE WHEN metadata_loaded = 1 THEN 1 ELSE 0 END), 0) AS musicHydrated,
-           COALESCE(SUM(CASE WHEN lrc_path IS NOT NULL AND lrc_path != '' THEN 1 ELSE 0 END), 0) AS lyricsImported
+           COALESCE(SUM(CASE WHEN lrc_path IS NOT NULL AND lrc_path != '' THEN 1 ELSE 0 END), 0) AS lyricsImported,
+           COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NULL THEN 1 ELSE 0 END), 0) AS metadataNotHydrated,
+           COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at < ? THEN 1 ELSE 0 END), 0) AS metadataStale,
+           COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at >= ? THEN 1 ELSE 0 END), 0) AS metadataFresh
          FROM tracks`
       )
-      .get() as { musicTotal: number; musicHydrated: number; lyricsImported: number } | undefined;
+      .get(freshCutoffMs, freshCutoffMs) as
+      | {
+          musicTotal: number;
+          musicHydrated: number;
+          lyricsImported: number;
+          metadataNotHydrated: number;
+          metadataStale: number;
+          metadataFresh: number;
+        }
+      | undefined;
 
     if (trackCounts) {
       const musicTotal = Number(trackCounts.musicTotal) || 0;
@@ -139,9 +184,20 @@ function refreshHydrationCounts(force = false): void {
       indexerState.hydrationProgress.musicHydrated = musicHydrated;
       indexerState.hydrationProgress.lyricsImported = lyricsImported;
       indexerState.hydrationProgress.lyricsMissing = Math.max(0, musicTotal - lyricsImported);
+      indexerState.hydrationProgress.metadataNotHydrated = Number(trackCounts.metadataNotHydrated) || 0;
+      indexerState.hydrationProgress.metadataStale = Number(trackCounts.metadataStale) || 0;
+      indexerState.hydrationProgress.metadataFresh = Number(trackCounts.metadataFresh) || 0;
     }
-  } catch {
-    // Core DB may not be initialized yet during early startup
+  } catch (err) {
+    // Allow immediate retry on next poll so early startup never caches 0 / 0
+    indexerState.lastHydrationCountRefreshTime = 0;
+    logger.debug(
+      'LIBRARY',
+      'Unable to refresh track hydration counts from SQLite.',
+      { error: err instanceof Error ? err.message : String(err) },
+      undefined,
+      'hydration'
+    );
   }
 
   try {
@@ -158,8 +214,15 @@ function refreshHydrationCounts(force = false): void {
       indexerState.hydrationProgress.videosTotal = Number(videoCounts.videosTotal) || 0;
       indexerState.hydrationProgress.videosHydrated = Number(videoCounts.videosHydrated) || 0;
     }
-  } catch {
-    // Video DB may not be initialized yet during early startup
+  } catch (err) {
+    indexerState.lastHydrationCountRefreshTime = 0;
+    logger.debug(
+      'LIBRARY',
+      'Unable to refresh video hydration counts from SQLite.',
+      { error: err instanceof Error ? err.message : String(err) },
+      undefined,
+      'hydration'
+    );
   }
 }
 
@@ -251,6 +314,10 @@ export function setHydrationPaused(paused: boolean): HydrationProgress {
     clearTimeout(indexerState.lyricImportScheduleTimer);
     indexerState.lyricImportScheduleTimer = null;
   }
+  if (paused && indexerState.popularityScheduleTimer) {
+    clearTimeout(indexerState.popularityScheduleTimer);
+    indexerState.popularityScheduleTimer = null;
+  }
   logger.info(
     'LIBRARY',
     paused
@@ -307,6 +374,10 @@ export function cancelLibraryScan(): void {
   if (indexerState.lyricImportScheduleTimer) {
     clearTimeout(indexerState.lyricImportScheduleTimer);
     indexerState.lyricImportScheduleTimer = null;
+  }
+  if (indexerState.popularityScheduleTimer) {
+    clearTimeout(indexerState.popularityScheduleTimer);
+    indexerState.popularityScheduleTimer = null;
   }
   clearIndexCheckpoint();
   emitHydrationProgress({ activeStep: 'idle', currentItem: '' }, true);

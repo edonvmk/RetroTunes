@@ -77,8 +77,11 @@ import { logger } from '../logger';
 import { RpcRegisterFn } from './permissions';
 import {
   activateRemoteSession,
+  buildRemoteCallerFromPayload,
   clearRemoteSessionToStandalone,
+  getCachedRemoteCallerContext,
   handleRemoteAuthRpcAction,
+  isRemoteClientSettings,
   parseVerifiedRemoteUserId,
 } from './settingsFields';
 
@@ -184,14 +187,33 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
         );
         return { ok: false, error: `Failed to verify remote token (HTTP ${res.status}).` };
       }
-      const meJson = (await res.json().catch(() => ({}))) as { user?: unknown };
+      const meJson = (await res.json().catch(() => ({}))) as {
+        user?: unknown;
+        permissions?: unknown;
+        isSuperAdmin?: boolean;
+        roles?: unknown;
+      };
       const userId = parseVerifiedRemoteUserId(meJson?.user);
+      const remoteCaller = buildRemoteCallerFromPayload(targetUrl, meJson);
       activateRemoteSession({
         serverUrl: targetUrl,
         token: cleanedToken,
         userId,
         source: 'auth:setRemoteToken',
         triggerSync: true,
+        caller: remoteCaller
+          ? {
+              userId: remoteCaller.userId,
+              username: remoteCaller.username,
+              displayName: remoteCaller.displayName,
+              roles: remoteCaller.roles,
+              permissions: remoteCaller.permissions,
+              isSuperAdmin: remoteCaller.isSuperAdmin,
+              isGuest: remoteCaller.isGuest,
+              verifying: false,
+              verifiedAt: remoteCaller.verifiedAt,
+            }
+          : null,
       });
       return { ok: true };
     } catch (err: any) {
@@ -237,6 +259,80 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
 
   // --- Multi-User Accounts, Scaled RBAC & Approval Queue ---
   registerChannel('uac:getMe', () => {
+    const currentSettings = getSettings();
+    if (isRemoteClientSettings(currentSettings)) {
+      // BUG-013: In remote client mode, NEVER fall back to `local-owner` / `isSuperAdmin: true`.
+      const cached = getCachedRemoteCallerContext();
+      if (cached && !cached.verifying) {
+        return {
+          user: {
+            id: cached.userId,
+            username: cached.username,
+            displayName: cached.displayName,
+            roles: cached.roles,
+            isSuperAdmin: cached.isSuperAdmin,
+            isActive: 1,
+            authSource: 'remote',
+          },
+          username: cached.username,
+          displayName: cached.displayName,
+          roles: cached.roles,
+          isGuest: Boolean(cached.isGuest),
+          isSuperAdmin: cached.isSuperAdmin,
+          authSource: 'remote' as const,
+          serverUrl: cached.serverUrl,
+          verifying: false,
+          serverAuthMode: currentSettings.authMode,
+          permissions: cached.permissions,
+          personalListenbrainzUsername: '',
+          hasPersonalListenbrainzToken: false,
+          feedbackRules: getUserFeedbackRules(null),
+        };
+      }
+      return {
+        user: null,
+        username: '',
+        displayName: cached?.verifying ? 'Verifying remote session…' : 'Remote (Not Signed In)',
+        roles: [] as string[],
+        isGuest: true,
+        isSuperAdmin: false,
+        authSource: 'remote' as const,
+        serverUrl: cached?.serverUrl || resolveEffectiveRemoteServerUrl(currentSettings.dockerServerUrl),
+        verifying: Boolean(cached?.verifying),
+        serverAuthMode: currentSettings.authMode,
+        permissions: {
+          libMusic: 0,
+          libMovies: 0,
+          libTvShows: 0,
+          libMusicVideos: 0,
+          libBooks: 0,
+          libAudiobooks: 0,
+          libPhotos: 0,
+          featEgenius: 0,
+          featGenreMap: 0,
+          featDevicesSync: 0,
+          localCacheTier: 0,
+          localCacheLimitMb: 0,
+          mediaUpload: 0,
+          storeRequest: 0,
+          playlists: 0,
+          approveUploads: 0,
+          approveStore: 0,
+          rescanLibrary: 0,
+          rebuildDb: 0,
+          manageApiKeys: 0,
+          manageServerSettings: 0,
+          manageStoreConfig: 0,
+          viewServerLogs: 0,
+          viewRemoteRbac: 0,
+          manageUac: 0,
+        } as RolePermissions,
+        personalListenbrainzUsername: '',
+        hasPersonalListenbrainzToken: false,
+        feedbackRules: getUserFeedbackRules(null),
+      };
+    }
+
     const caller = getCallerContext();
     const user = caller.userId !== null ? getUserById(caller.userId) : null;
     const effective =
@@ -252,7 +348,7 @@ export function registerUacRpcHandlers(registerChannel: RpcRegisterFn): void {
       isGuest: caller.isGuest,
       isSuperAdmin: effective.isSuperAdmin,
       authSource: caller.authSource,
-      serverAuthMode: getSettings().authMode,
+      serverAuthMode: currentSettings.authMode,
       permissions: effective.permissions,
       personalListenbrainzUsername: personalLb.username,
       hasPersonalListenbrainzToken: Boolean(personalLb.token),

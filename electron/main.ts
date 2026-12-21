@@ -49,6 +49,10 @@ import {
   parseVerifiedRemoteUserId,
   activateRemoteSession,
   clearRemoteSessionToStandalone,
+  setCachedRemoteCallerContext,
+  getCachedRemoteCallerContext,
+  clearCachedRemoteCallerContext,
+  buildRemoteCallerFromPayload,
   RpcHandlerFn,
 } from './rpcHandlers';
 import { startUnifiedHttpServer, bootHeadlessServer } from './server';
@@ -242,10 +246,13 @@ function registerAllHandlers() {
   // --- Desktop Remote Auth (SPEC-004: NEVER return raw remoteServerToken to renderer) ---
   registerChannel('auth:getState', async () => {
     const hasToken = Boolean(resolveEffectiveRemoteServerToken());
+    const cached = getCachedRemoteCallerContext();
     return {
-      authenticated: false,
+      authenticated: Boolean(cached && !cached.verifying),
       hasRemoteServerToken: hasToken,
       remoteServerToken: null,
+      verifying: Boolean(cached?.verifying),
+      caller: cached,
     };
   });
   registerChannel('auth:login', async (arg?: any) => {
@@ -578,20 +585,65 @@ app.whenReady().then(async () => {
         });
         isRemoteClient = false;
       } else {
+        setCachedRemoteCallerContext({
+          userId: null,
+          username: '',
+          displayName: '',
+          roles: [],
+          permissions: {
+            libMusic: 0,
+            libMovies: 0,
+            libTvShows: 0,
+            libMusicVideos: 0,
+            libBooks: 0,
+            libAudiobooks: 0,
+            libPhotos: 0,
+            featEgenius: 0,
+            featGenreMap: 0,
+            featDevicesSync: 0,
+            localCacheTier: 0,
+            localCacheLimitMb: 0,
+            mediaUpload: 0,
+            storeRequest: 0,
+            playlists: 0,
+            approveUploads: 0,
+            approveStore: 0,
+            rescanLibrary: 0,
+            rebuildDb: 0,
+            manageApiKeys: 0,
+            manageServerSettings: 0,
+            manageStoreConfig: 0,
+            viewServerLogs: 0,
+            viewRemoteRbac: 0,
+            manageUac: 0,
+          },
+          isSuperAdmin: false,
+          isGuest: true,
+          serverUrl: remoteUrl,
+          verifying: true,
+        });
         try {
           const verified = await remoteServerProvider.verifyRemoteSession(remoteUrl, token);
           const verifiedUserId = verified.authenticated
             ? parseVerifiedRemoteUserId(verified.user)
             : null;
           if (verified.authenticated && verifiedUserId !== null) {
+            const remoteCaller = buildRemoteCallerFromPayload(remoteUrl, verified);
             activateRemoteSession({
               serverUrl: remoteUrl,
               token,
               userId: verifiedUserId,
+              caller: remoteCaller,
               source: 'main:boot',
               triggerSync: BrowserWindow.getAllWindows().length === 0,
             });
+            emitRendererEvent('auth:sessionVerified', {
+              serverUrl: remoteUrl,
+              caller: getCachedRemoteCallerContext(),
+            });
+            emitRendererEvent('uac:permissions-updated', {});
           } else {
+            clearCachedRemoteCallerContext();
             clearRemoteSessionToStandalone({
               serverUrl: remoteUrl,
               reason: verified.status === 401 ? 'boot-http-401' : 'boot-unverified',
@@ -612,6 +664,7 @@ app.whenReady().then(async () => {
             undefined,
             'remote_auth'
           );
+          clearCachedRemoteCallerContext();
           clearRemoteSessionToStandalone({
             serverUrl: remoteUrl,
             reason: 'boot-verify-error',

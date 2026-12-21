@@ -29,6 +29,11 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
 
 2. **Dedicated `producer` Worker (Product, UX & App-Feel Guardian):**
    - Include a lightweight, **read-only `producer` worker** on every user-facing Pass or Spec swarm (no code write lock — never writes source files).
+   - **Local Preview First, Live Server Never Deployed by `producer` (`browser` Subagent):**
+     - **Pre-commit visual verification (Local Throwaway Server):** After merging and running `build:server` + `vite build`, the **Coordinator** starts a temporary isolated `dist-electron/cli.js --headless-server --host 127.0.0.1 --port <freePort> --no-open-browser` (using `ELECTRON_RUN_AS_NODE=1 electron` and a scratch `RTUNES_DATA_DIR`, optionally seeded with lightweight sample fixture data) and hands that `http://127.0.0.1:<freePort>/` URL to `producer`. `producer` opens it with the `browser` subagent (`invoke_subagent`, `TypeName: "browser"`, `Model: "flash"`) to verify the **actual uncommitted `dev` UI**, Snow Leopard iTunes 9 Aqua polish, clipping, mojibake, console errors, and `401`/network loops — zero risk to real media or live DB migrations. The Coordinator stops the temporary server and deletes the scratch dir once `producer` signs off.
+     - **Optional read-only live server comparison (`RTUNES_QA_URL`):** Only when comparing against real-world scale/data/baseline regressions, `producer` may open `RTUNES_QA_URL` from gitignored `.env.qa` (see `retrotunes-live-qa`; **never** hardcode IPs, usernames, or passwords in `SKILL.md` or prompts, and never echo secrets on the board) **strictly read-only** — never mutate real media, settings, users, or `*arr` queues, never bypass login (pause via `USER_QUESTION` if a Sign-In gate blocks access), and never claim a deployed screenshot verifies undeployed edits.
+     - **No Live Server Deploys Inside Swarm:** `producer` (and `eng-##` workers) must **never** rebuild, restart, or deploy the live Docker server before commit. Live server updates happen **only after commit/push to `origin dev`** (for clean rollback) and **only with explicit user approval**, followed by `retrotunes-live-qa` against the live library.
+     - When `producer` captures full-window verification screenshots, flag them on their own line (`Screenshot: <absolute path> | what changed, <=10 words`) per `swarm_pane` so they appear in the `/swarm` Overview timeline.
    - **What `producer` cares about (not low-level plumbing):**
      - Does this *feel* like **RetroTunes** (late-2000s Snow Leopard iTunes 9 Aqua & Brushed Metal, crisp hierarchy, zero flat Tailwind dark cards, zero inline clutter)?
      - Do the user flows make sense end-to-end across **Standalone Local Library**, **Remote Desktop Client**, **Desktop Server**, **Headless Docker Web UI**, and **ePod** portable players?
@@ -75,7 +80,7 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
    - Exact shared TypeScript types / RPC signatures / events all Engine workers must adhere to.
 
 2. **Individual Worker Briefs (`producer` + Active `eng-##` Workers):**
-   - **`producer` Brief (Read-Only):** App-feel priorities, Aqua/iTunes 9 polish checks, cross-profile UX flows (`standalone`, `remote-client`, `desktop-server`, `headless-server`, Web UI, `ePod`), and duplication watch-items.
+   - **`producer` Brief (Read-Only, Non-Deploying):** App-feel priorities, Aqua/iTunes 9 polish checks, cross-profile UX flows (`standalone`, `remote-client`, `desktop-server`, `headless-server`, Web UI, `ePod`), duplication watch-items, local throwaway `--headless-server` (`127.0.0.1`) Web UI verification via `browser` subagent (`Model: "flash"`), and optional read-only `RTUNES_QA_URL` baseline check (never deploying/restarting the live server).
    - **Each `eng-##` Brief:**
      - **Owned Engine (`01_Engines/ENG-## ...`) & Grouped Tickets (`FEAT-###` / `BUG-###` / `SPEC-###`)**
      - **Exclusive File Lock (`ALLOWED FILES`)** & **Read-Only Files (`FORBIDDEN FILES`)**
@@ -85,10 +90,10 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
 
 3. **Coordinator Integration, Verification & Vault Cascade Checklist (Post-Swarm):**
    - Exact steps after all Workers finish:
-     1. Confirm `producer` sign-off on user flows, Aqua consistency, and zero duplicate controls
-     2. `git status` & `git diff --stat` (verify zero Workers violated their file locks)
-     3. Quick new-code dedupe & CSS reuse check (`rtunes.css` / `AquaPrimitives.tsx`)
-     4. Wire shared hub files (`src/App.tsx`, `electron/server.ts`, `electron/rpcHandlers.ts`, etc.)
-     5. `npm run typecheck && npm run build:server && npx vite build && npm run test:smoke`
-     6. Single clean commit + push to `dev`
-     7. Cascade `status: in-testing` across the `Pass` and all linked `FEAT-###` / `BUG-###` notes (stopping for human QA sign-off)
+     1. `git status` & `git diff --stat` (verify zero Workers violated their file locks)
+     2. Quick new-code dedupe & CSS reuse check (`rtunes.css` / `AquaPrimitives.tsx`)
+     3. Wire shared hub files (`src/App.tsx`, `electron/server.ts`, `electron/rpcHandlers.ts`, etc.)
+     4. `npm run typecheck && npm run build:server && npx vite build && npm run test:smoke`
+     5. For UI-facing passes, start a temporary local `--headless-server` on `127.0.0.1` (scratch `RTUNES_DATA_DIR`), let `producer` inspect it via `browser` (`Model: "flash"`) and issue `PRODUCER VERDICT: PASS`, then shut down and remove the scratch dir
+     6. Single clean commit + push to `dev` *(never deploy/restart the live server pre-commit)*
+     7. Cascade `status: in-testing` across the `Pass` and all linked `FEAT-###` / `BUG-###` notes (stopping for human QA sign-off; offer post-deploy `retrotunes-live-qa` once the user updates the live server)

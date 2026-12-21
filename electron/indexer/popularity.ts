@@ -1,5 +1,5 @@
 import { getDb, recalculateArtistPopularityScores } from '../db';
-import { getSettings } from '../settings';
+import { getSettings, isServerProfile } from '../settings';
 import { logger } from '../logger';
 import { rebuildGenreMatrix } from '../egenius/genreMatrix';
 import { getEnabledProvidersForDomain } from '../metadataProviders';
@@ -10,6 +10,7 @@ import {
   getProviderDelayMs,
   indexerState,
   isProviderEnabled,
+  resolveMetadataFreshnessDays,
   resolveMetadataProviderMap,
   routeProviderPayload,
 } from './state';
@@ -19,7 +20,27 @@ const MAX_POP_BACKOFF_MS = 30_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 const LIDARR_TIMEOUT_MS = 6_000;
 const LIDARR_THROTTLE_MS = 100;
-const POPULARITY_RECHECK_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const DAY_MS = 86_400_000;
+const DEFAULT_SCAN_INTERVAL_MINUTES = 60;
+const BACKLOG_INTER_BATCH_MS = 15_000;
+
+/**
+ * Resolves the configured automatic popularity scan cooldown in minutes (default `60`, clamped `5..10080`).
+ *
+ * @returns Scan cooldown interval in whole minutes.
+ * @calledBy startBackgroundPopularitySync, scheduleBackgroundPopularitySync
+ * @calls getSettings
+ */
+export function resolveMetadataFreshnessScanMinutes(): number {
+  try {
+    const settings = getSettings() as { metadataFreshnessScanMinutes?: unknown };
+    const raw = Number(settings?.metadataFreshnessScanMinutes);
+    if (!Number.isFinite(raw)) return DEFAULT_SCAN_INTERVAL_MINUTES;
+    return Math.max(5, Math.min(10080, Math.round(raw)));
+  } catch {
+    return DEFAULT_SCAN_INTERVAL_MINUTES;
+  }
+}
 
 interface FetchJsonContext {
   providerId: string;
@@ -100,11 +121,11 @@ function parseRetryAfterMs(retryAfterHeader: string | null, attempt: number): nu
 async function sleepCancelable(ms: number): Promise<boolean> {
   const deadline = Date.now() + Math.max(0, ms);
   while (Date.now() < deadline) {
-    if (indexerState.cancelRequested) return false;
+    if (indexerState.cancelRequested || indexerState.hydrationPaused) return false;
     const chunk = Math.min(250, deadline - Date.now());
     await new Promise((r) => setTimeout(r, chunk));
   }
-  return !indexerState.cancelRequested;
+  return !indexerState.cancelRequested && !indexerState.hydrationPaused;
 }
 
 function formatErrorWithRedaction(err: unknown, timeoutMs: number, secretValues: string[] = []): string {
@@ -140,7 +161,7 @@ async function fetchJsonWithBackoff(
   const safeUrl = sanitizeUrlForLog(url, redactValues);
 
   for (let attempt = 0; attempt <= retries; attempt++) {
-    if (indexerState.cancelRequested) return null;
+    if (indexerState.cancelRequested || indexerState.hydrationPaused) return null;
     try {
       const res = await fetch(url, {
         ...init,
@@ -219,7 +240,7 @@ async function fetchJsonWithBackoff(
       }
     } catch (err) {
       const errMsg = formatErrorWithRedaction(err, timeoutMs, redactValues);
-      if (attempt < retries && !indexerState.cancelRequested) {
+      if (attempt < retries && !indexerState.cancelRequested && !indexerState.hydrationPaused) {
         logger.debug(
           'LIBRARY',
           `${ctx.providerId} transient error on ${ctx.stage}; retrying.`,
@@ -361,6 +382,8 @@ export async function syncListenBrainzPopularity(options: {
   const runNowMs = start;
   const db = getDb();
   const settings = getSettings();
+  const freshnessDays = resolveMetadataFreshnessDays();
+  const freshCutoffMs = runNowMs - freshnessDays * DAY_MS;
   const providerMap = resolveMetadataProviderMap();
   const listenbrainzEnabled = isProviderEnabled(providerMap, 'listenbrainz');
   const musicbrainzEnabled = isProviderEnabled(providerMap, 'musicbrainz');
@@ -368,6 +391,17 @@ export async function syncListenBrainzPopularity(options: {
   const audiodbEnabled = isProviderEnabled(providerMap, 'theaudiodb');
   const mbRateLimitMs = getProviderDelayMs(providerMap, 'musicbrainz', 1100);
   const lbRateLimitMs = getProviderDelayMs(providerMap, 'listenbrainz', 350);
+
+  if (indexerState.popularitySyncRunning) {
+    logger.debug(
+      'LIBRARY',
+      'Skipped popularity hydration start because another popularity pass is already running.',
+      undefined,
+      undefined,
+      'hydration'
+    );
+    return { tracksChecked: 0, mbidsResolved: 0, popularityUpdated: 0, artistsNormalized: 0 };
+  }
 
   const lbToken = settings.listenbrainzToken?.trim() || '';
   const lfmSettingKey = settings.lastfmApiKey?.trim() || '';
@@ -381,13 +415,26 @@ export async function syncListenBrainzPopularity(options: {
       `SELECT
          COUNT(*) AS totalTracks,
          COALESCE(SUM(CASE WHEN mbid_recording IS NOT NULL AND mbid_recording != '' THEN 1 ELSE 0 END), 0) AS tracksWithMbid,
-         COALESCE(SUM(CASE WHEN mbid_recording IS NULL OR mbid_recording = '' THEN 1 ELSE 0 END), 0) AS tracksMissingMbid
+         COALESCE(SUM(CASE WHEN mbid_recording IS NULL OR mbid_recording = '' THEN 1 ELSE 0 END), 0) AS tracksMissingMbid,
+         COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NULL THEN 1 ELSE 0 END), 0) AS notHydrated,
+         COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at < ? THEN 1 ELSE 0 END), 0) AS stale,
+         COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at >= ? THEN 1 ELSE 0 END), 0) AS fresh
        FROM tracks`
     )
-    .get() as { totalTracks: number; tracksWithMbid: number; tracksMissingMbid: number };
+    .get(freshCutoffMs, freshCutoffMs) as {
+      totalTracks: number;
+      tracksWithMbid: number;
+      tracksMissingMbid: number;
+      notHydrated: number;
+      stale: number;
+      fresh: number;
+    };
   const totalTracksCount = Number(candidateStats.totalTracks) || 0;
   const tracksWithMbidRows = Number(candidateStats.tracksWithMbid) || 0;
   const tracksMissingMbidRows = Number(candidateStats.tracksMissingMbid) || 0;
+  const notHydratedRows = Number(candidateStats.notHydrated) || 0;
+  const staleRows = Number(candidateStats.stale) || 0;
+  const freshRows = Number(candidateStats.fresh) || 0;
 
   if (totalTracksCount === 0) {
     logger.info('LIBRARY', 'No tracks in database to fetch popularity metadata for.', undefined, undefined, 'hydration');
@@ -409,12 +456,21 @@ export async function syncListenBrainzPopularity(options: {
   let audiodbUpdated = 0;
 
   try {
-    const distinctMbids = db
-      .prepare("SELECT DISTINCT mbid_recording FROM tracks WHERE mbid_recording IS NOT NULL AND mbid_recording != ''")
-      .all() as { mbid_recording: string }[];
-
-    const cooldownCutoffMs = runNowMs - POPULARITY_RECHECK_COOLDOWN_MS;
     const forceFlag = options.force ? 1 : 0;
+    const distinctMbids = db
+      .prepare(
+        `SELECT
+           mbid_recording,
+           MIN(CASE WHEN popularity_last_checked_at IS NULL THEN 0 WHEN popularity_last_checked_at < ? THEN 1 ELSE 2 END) AS freshness_tier,
+           COALESCE(MIN(popularity_last_checked_at), 0) AS oldest_checked_at
+         FROM tracks
+         WHERE mbid_recording IS NOT NULL AND mbid_recording != ''
+         GROUP BY mbid_recording
+         HAVING ? = 1 OR freshness_tier < 2
+         ORDER BY freshness_tier ASC, oldest_checked_at ASC`
+      )
+      .all(freshCutoffMs, forceFlag) as { mbid_recording: string }[];
+
     const artistsToSync = listenbrainzEnabled
       ? (db
           .prepare(
@@ -423,24 +479,28 @@ export async function syncListenBrainzPopularity(options: {
                MAX(NULLIF(mbid_artist, '')) AS mbid_artist,
                COUNT(*) AS cnt,
                SUM(CASE WHEN popularity_last_checked_at IS NULL THEN 1 ELSE 0 END) AS never_checked_cnt,
+               SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at < ? THEN 1 ELSE 0 END) AS stale_cnt,
+               SUM(CASE WHEN COALESCE(global_listen_count, 0) = 0 THEN 1 ELSE 0 END) AS zero_play_cnt,
                SUM(CASE WHEN mbid_release_group IS NULL OR mbid_release_group = '' THEN 1 ELSE 0 END) AS missing_album_mbid_cnt
              FROM tracks
              WHERE artist IS NOT NULL AND artist != '' AND artist != 'Unknown Artist'
-               AND COALESCE(global_listen_count, 0) = 0
              GROUP BY artist
-             HAVING ? = 1 OR never_checked_cnt > 0 OR MIN(popularity_last_checked_at) < ?
+             HAVING ? = 1 OR never_checked_cnt > 0 OR stale_cnt > 0
              ORDER BY
-               CASE WHEN never_checked_cnt > 0 THEN 0 ELSE 1 END ASC,
+               CASE WHEN never_checked_cnt > 0 THEN 0 WHEN stale_cnt > 0 THEN 1 ELSE 2 END ASC,
+               CASE WHEN zero_play_cnt > 0 THEN 0 ELSE 1 END ASC,
                COALESCE(MIN(popularity_last_checked_at), 0) ASC,
                CASE WHEN MAX(NULLIF(mbid_artist, '')) IS NOT NULL THEN 0 ELSE 1 END ASC,
                cnt DESC
              LIMIT 60`
           )
-          .all(forceFlag, cooldownCutoffMs) as {
+          .all(freshCutoffMs, forceFlag) as {
             artist: string;
             mbid_artist: string | null;
             cnt: number;
             never_checked_cnt: number;
+            stale_cnt: number;
+            zero_play_cnt: number;
             missing_album_mbid_cnt: number;
           }[])
       : [];
@@ -462,12 +522,16 @@ export async function syncListenBrainzPopularity(options: {
 
     logger.info(
       'LIBRARY',
-      `Starting multi-provider popularity hydration (${totalTracksCount} tracks, ${distinctMbids.length} distinct recording MBIDs, ${artistsToSync.length} artists queued).`,
+      `Starting multi-provider popularity hydration (${totalTracksCount} tracks: ${notHydratedRows} not hydrated, ${staleRows} stale, ${freshRows} fresh [window=${freshnessDays}d]; ${distinctMbids.length} recording MBIDs, ${artistsToSync.length} artists queued).`,
       {
         totalTracks: totalTracksCount,
         tracksWithMbid: tracksWithMbidRows,
         distinctRecordingMbids: distinctMbids.length,
         tracksMissingMbid: tracksMissingMbidRows,
+        metadataNotHydrated: notHydratedRows,
+        metadataStale: staleRows,
+        metadataFresh: freshRows,
+        freshnessDays,
         artistsToSync: artistsToSync.length,
         force: Boolean(options.force),
         enabledProviders: {
@@ -511,7 +575,7 @@ export async function syncListenBrainzPopularity(options: {
       }
 
       for (let i = 0; i < mbidList.length; i += batchSize) {
-        if (indexerState.cancelRequested) break;
+        if (indexerState.cancelRequested || indexerState.hydrationPaused) break;
         const batch = mbidList.slice(i, i + batchSize);
         const batchIndex = Math.floor(i / batchSize) + 1;
         const rawPopData = await fetchJsonWithBackoff(
@@ -661,7 +725,7 @@ export async function syncListenBrainzPopularity(options: {
     );
 
     for (let idx = 0; idx < artistsToSync.length; idx++) {
-      if (indexerState.cancelRequested) break;
+      if (indexerState.cancelRequested || indexerState.hydrationPaused) break;
       const artRow = artistsToSync[idx];
       let artistMbid = artRow.mbid_artist;
       let mbidSource: 'existing' | 'lidarr' | 'musicbrainz' | 'unresolved' = artistMbid
@@ -969,8 +1033,8 @@ export async function syncListenBrainzPopularity(options: {
     }
 
     // STEP 3: Multi-Source Global Plays (Last.fm track.getInfo + TheAudioDB searchtrack.php/track-mb.php)
+    // Prioritizes Not Hydrated -> Stale -> Fresh based on popularity_last_checked_at & freshnessDays.
     const nowSec = Math.floor(Date.now() / 1000);
-    const ttlCutoff = nowSec - 30 * 24 * 60 * 60;
     const trackBatchLimit = Math.max(1, Math.min(500, options.limit ?? 120));
     let lastfmKey = lastfmEnabled ? lfmSettingKey : '';
     const audiodbKey = audiodbCustomKey || '123';
@@ -994,16 +1058,24 @@ export async function syncListenBrainzPopularity(options: {
                 ? `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
                    FROM tracks
                    WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
-                   ORDER BY artist_relative_popularity_score DESC, id ASC
+                   ORDER BY
+                     CASE WHEN popularity_last_checked_at IS NULL THEN 0 WHEN popularity_last_checked_at < ? THEN 1 ELSE 2 END ASC,
+                     COALESCE(popularity_last_checked_at, 0) ASC,
+                     artist_relative_popularity_score DESC,
+                     id ASC
                    LIMIT ?`
                 : `SELECT id, title, artist, mbid_recording, global_listen_count, lastfm_plays, audiodb_plays, COALESCE(audiodb_listeners, 0) as audiodb_listeners
                    FROM tracks
                    WHERE artist IS NOT NULL AND artist != '' AND title IS NOT NULL AND title != ''
-                     AND COALESCE(popularity_updated_at, 0) < ?
-                   ORDER BY COALESCE(popularity_updated_at, 0) ASC, id ASC
+                     AND (popularity_last_checked_at IS NULL OR popularity_last_checked_at < ?)
+                   ORDER BY
+                     CASE WHEN popularity_last_checked_at IS NULL THEN 0 ELSE 1 END ASC,
+                     COALESCE(popularity_last_checked_at, 0) ASC,
+                     artist_relative_popularity_score DESC,
+                     id ASC
                    LIMIT ?`
             )
-            .all(...(options.force ? [trackBatchLimit] : [ttlCutoff, trackBatchLimit])) as {
+            .all(freshCutoffMs, trackBatchLimit) as {
             id: number;
             title: string;
             artist: string;
@@ -1028,7 +1100,7 @@ export async function syncListenBrainzPopularity(options: {
 
     const CONCURRENCY = 4;
     for (let i = 0; i < tracksToHydrate.length; i += CONCURRENCY) {
-      if (indexerState.cancelRequested) break;
+      if (indexerState.cancelRequested || indexerState.hydrationPaused) break;
       const chunk = tracksToHydrate.slice(i, i + CONCURRENCY);
       await Promise.all(
         chunk.map(async (tr) => {
@@ -1257,6 +1329,195 @@ export async function syncListenBrainzPopularity(options: {
       true
     );
   }
+}
+
+/**
+ * Counts how many tracks are currently `Not Hydrated` or `Stale` relative to the configured
+ * `metadataFreshnessDays` window.
+ *
+ * @returns Pending track counts split into `notHydrated`, `stale`, and `fresh`.
+ * @calledBy startBackgroundPopularitySync
+ * @calls getDb, resolveMetadataFreshnessDays
+ */
+function countPendingPopularityTracks(): {
+  notHydrated: number;
+  stale: number;
+  fresh: number;
+  freshnessDays: number;
+} {
+  const freshnessDays = resolveMetadataFreshnessDays();
+  const freshCutoffMs = Date.now() - freshnessDays * DAY_MS;
+  const row = getDb()
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NULL THEN 1 ELSE 0 END), 0) AS notHydrated,
+         COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at < ? THEN 1 ELSE 0 END), 0) AS stale,
+         COALESCE(SUM(CASE WHEN popularity_last_checked_at IS NOT NULL AND popularity_last_checked_at >= ? THEN 1 ELSE 0 END), 0) AS fresh
+       FROM tracks`
+    )
+    .get(freshCutoffMs, freshCutoffMs) as
+    | { notHydrated: number; stale: number; fresh: number }
+    | undefined;
+  return {
+    notHydrated: Number(row?.notHydrated) || 0,
+    stale: Number(row?.stale) || 0,
+    fresh: Number(row?.fresh) || 0,
+    freshnessDays,
+  };
+}
+
+/**
+ * Runs one polite automatic background popularity hydration pass (prioritizing `Not Hydrated` -> `Stale` -> `Fresh`)
+ * and schedules the next pass respecting `metadataFreshnessScanMinutes` so MusicBrainz/ListenBrainz are never hammered.
+ *
+ * @param options - Optional Step 3 track batch limit.
+ * @calledBy scheduleBackgroundPopularitySync
+ * @calls getSettings, countPendingPopularityTracks, syncListenBrainzPopularity, scheduleBackgroundPopularitySync, resolveMetadataFreshnessScanMinutes, logger.info, logger.debug
+ */
+export async function startBackgroundPopularitySync(
+  options: { limit?: number } = {}
+): Promise<void> {
+  if (
+    indexerState.popularitySyncRunning ||
+    indexerState.currentProgress.running ||
+    indexerState.cancelRequested ||
+    indexerState.hydrationPaused
+  ) {
+    return;
+  }
+  const settings = getSettings();
+  const allowLocalWork = isServerProfile(settings.appMode) || settings.clientSource !== 'remote';
+  if (!allowLocalWork || settings.metadataHydrationMode !== 'hybrid') {
+    return;
+  }
+
+  const scanMinutes = resolveMetadataFreshnessScanMinutes();
+  const scanIntervalMs = scanMinutes * 60_000;
+  let beforeCounts: ReturnType<typeof countPendingPopularityTracks>;
+  try {
+    beforeCounts = countPendingPopularityTracks();
+  } catch {
+    return;
+  }
+
+  if (beforeCounts.notHydrated === 0 && beforeCounts.stale === 0) {
+    logger.debug(
+      'LIBRARY',
+      `Automatic popularity hydration idle: all ${beforeCounts.fresh} track(s) are fresh (window=${beforeCounts.freshnessDays}d). Next check in ${scanMinutes}m.`,
+      { ...beforeCounts, scanMinutes },
+      undefined,
+      'hydration'
+    );
+    scheduleBackgroundPopularitySync('freshness-cooldown', {
+      delayMs: scanIntervalMs,
+      limit: options.limit,
+    });
+    return;
+  }
+
+  logger.info(
+    'LIBRARY',
+    `Running automatic background popularity hydration (${beforeCounts.notHydrated} not hydrated, ${beforeCounts.stale} stale, ${beforeCounts.fresh} fresh; window=${beforeCounts.freshnessDays}d, interval=${scanMinutes}m).`,
+    { ...beforeCounts, scanMinutes },
+    undefined,
+    'hydration'
+  );
+
+  await syncListenBrainzPopularity({ force: false, limit: options.limit ?? 80 });
+
+  if (indexerState.cancelRequested || indexerState.hydrationPaused) {
+    return;
+  }
+
+  let afterCounts: ReturnType<typeof countPendingPopularityTracks>;
+  try {
+    afterCounts = countPendingPopularityTracks();
+  } catch {
+    return;
+  }
+
+  const pendingAfter = afterCounts.notHydrated + afterCounts.stale;
+  const madeProgress =
+    pendingAfter < beforeCounts.notHydrated + beforeCounts.stale;
+
+  if (pendingAfter > 0 && madeProgress) {
+    scheduleBackgroundPopularitySync('backlog-continue', {
+      delayMs: BACKLOG_INTER_BATCH_MS,
+      limit: options.limit,
+    });
+  } else {
+    scheduleBackgroundPopularitySync('freshness-cooldown', {
+      delayMs: scanIntervalMs,
+      limit: options.limit,
+    });
+  }
+}
+
+/**
+ * Debounced, non-blocking background scheduler for `startBackgroundPopularitySync`.
+ * Respects `metadataHydrationMode === 'hybrid'`, `paused`, `cancelRequested`, and never double-runs.
+ *
+ * @param reason - Caller reason label for diagnostics.
+ * @param options - Optional debounce delay and batch limit.
+ * @returns `true` if scheduled, `false` if skipped due to mode/cancellation/active run.
+ * @calledBy startBackgroundMetadataTrickle, startBackgroundPopularitySync
+ * @calls getSettings, startBackgroundPopularitySync, logger.warn, logger.debug
+ */
+export function scheduleBackgroundPopularitySync(
+  reason: string,
+  options: { delayMs?: number; limit?: number } = {}
+): boolean {
+  if (
+    indexerState.cancelRequested ||
+    indexerState.hydrationPaused ||
+    indexerState.popularitySyncRunning
+  ) {
+    return false;
+  }
+  const settings = getSettings();
+  const allowLocalWork = isServerProfile(settings.appMode) || settings.clientSource !== 'remote';
+  if (!allowLocalWork || settings.metadataHydrationMode !== 'hybrid') {
+    return false;
+  }
+
+  if (indexerState.popularityScheduleTimer) {
+    clearTimeout(indexerState.popularityScheduleTimer);
+    indexerState.popularityScheduleTimer = null;
+  }
+
+  const delayMs = Math.max(1000, options.delayMs ?? 5000);
+  indexerState.popularityScheduleTimer = setTimeout(() => {
+    indexerState.popularityScheduleTimer = null;
+    if (
+      indexerState.cancelRequested ||
+      indexerState.hydrationPaused ||
+      indexerState.popularitySyncRunning ||
+      indexerState.currentProgress.running
+    ) {
+      return;
+    }
+    logger.debug(
+      'LIBRARY',
+      `Triggering deferred background popularity hydration (${reason}).`,
+      { reason, delayMs, limit: options.limit ?? 80 },
+      undefined,
+      'hydration'
+    );
+    void startBackgroundPopularitySync({ limit: options.limit }).catch((err) => {
+      logger.warn(
+        'LIBRARY',
+        `Deferred background popularity hydration error (${reason}).`,
+        { reason, error: err instanceof Error ? err.message : String(err) },
+        undefined,
+        'hydration'
+      );
+    });
+  }, delayMs);
+
+  if (indexerState.popularityScheduleTimer.unref) {
+    indexerState.popularityScheduleTimer.unref();
+  }
+  return true;
 }
 
 /**

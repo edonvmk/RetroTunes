@@ -54,7 +54,10 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
                     <code>{getConfiguredRemoteServerUrl() || form.dockerServerUrl || 'connected server'}</code>
                     {remoteServerError && (
                       <div style={{ color: '#b91c1c', marginTop: 4, fontWeight: 600 }}>
-                        {remoteServerError}
+                        {remoteServerError}{' '}
+                        <span style={{ fontWeight: 400, color: '#7f1d1d' }}>
+                          Check server connectivity, then click Reload from Server.
+                        </span>
                       </div>
                     )}
                   </div>

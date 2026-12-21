@@ -28,6 +28,10 @@ export function stopBackgroundWatchers(): void {
     clearTimeout(indexerState.lyricImportScheduleTimer);
     indexerState.lyricImportScheduleTimer = null;
   }
+  if (indexerState.popularityScheduleTimer) {
+    clearTimeout(indexerState.popularityScheduleTimer);
+    indexerState.popularityScheduleTimer = null;
+  }
   if (watcherDebounceTimer) {
     clearTimeout(watcherDebounceTimer);
     watcherDebounceTimer = null;

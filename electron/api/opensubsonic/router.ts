@@ -15,6 +15,7 @@ import { handlePlaylistsEndpoint } from './playlists';
 import { handleAnnotationEndpoint } from './annotation';
 import { handleBookmarksEndpoint } from './bookmarks';
 import { handleMediaEndpoint } from './media';
+import { handleLyricsEndpoint } from './lyrics';
 
 export async function handleOpenSubsonicRequest(
   req: http.IncomingMessage,
@@ -111,6 +112,7 @@ export async function handleOpenSubsonicRequest(
         { name: 'apiKeyAuthentication', versions: [1] },
         { name: 'formPost', versions: [1] },
         { name: 'sonicSimilarity', versions: [1] },
+        { name: 'songLyrics', versions: [1] },
       ],
     });
     return true;
@@ -141,6 +143,7 @@ export async function handleOpenSubsonicRequest(
   if (handleAnnotationEndpoint(ctx)) return true;
   if (handleBookmarksEndpoint(ctx)) return true;
   if (handleMediaEndpoint(ctx)) return true;
+  if (handleLyricsEndpoint(ctx)) return true;
 
   sendSubsonicError(res, format, 0, `Unsupported OpenSubsonic endpoint: ${endpoint}`);
   return true;

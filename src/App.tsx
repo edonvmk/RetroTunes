@@ -997,6 +997,9 @@ export const App: React.FC = () => {
       current_rev?: number;
       source?: string;
       _fromRemoteSse?: boolean;
+      incremental?: boolean;
+      upsertedCount?: number;
+      deletedCount?: number;
     }>('library:updated', (payload) => {
       if (payload?.source === 'local-track-state' && !payload?._fromRemoteSse) {
         void invokeRpc<PlaylistRow[]>('playlists:list')
@@ -1007,6 +1010,14 @@ export const App: React.FC = () => {
         return;
       }
       if (payload?.source === 'remote-delta-applied') {
+        if (payload.incremental) {
+          void invokeRpc<PlaylistRow[]>('playlists:list')
+            .then((pls) => {
+              if (Array.isArray(pls)) setPlaylists(pls);
+            })
+            .catch(() => {});
+          return;
+        }
         void refreshAllData();
         return;
       }

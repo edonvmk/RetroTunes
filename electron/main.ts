@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, Menu, shell } from 'electron';
+import { app, BrowserWindow, crashReporter, ipcMain, dialog, Menu, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { emitRendererEvent, getAppDataPath, openExternalUrl } from './runtimeBus';
@@ -56,7 +56,7 @@ import {
   RpcHandlerFn,
 } from './rpcHandlers';
 import { startUnifiedHttpServer, bootHeadlessServer } from './server';
-import { remoteServerProvider } from './providers/remoteServer';
+import { cancelActiveRemoteSync, remoteServerProvider } from './providers/remoteServer';
 import {
   createLocalOwnerCallerContext,
   getCallerContext,
@@ -65,6 +65,64 @@ import {
 import { ensureRbacSeeded } from './auth/rbac';
 import { logger } from './logger';
 import { platformDriver } from './platform';
+
+try {
+  crashReporter.start({ uploadToServer: false });
+} catch {
+  // ignore if crashReporter unavailable
+}
+
+process.on('uncaughtException', (err) => {
+  logger.flushSync({
+    level: 'ERROR',
+    subsystem: 'SYSTEM',
+    component: 'crash',
+    message: `Uncaught exception in main process: ${err?.message || String(err)}`,
+    details: { name: err?.name, stack: err?.stack, memory: process.memoryUsage() },
+  });
+});
+
+process.on('unhandledRejection', (reason) => {
+  const err = reason instanceof Error ? reason : null;
+  logger.flushSync({
+    level: 'ERROR',
+    subsystem: 'SYSTEM',
+    component: 'crash',
+    message: `Unhandled promise rejection in main process: ${err?.message || String(reason)}`,
+    details: { name: err?.name, stack: err?.stack, memory: process.memoryUsage() },
+  });
+});
+
+app.on('child-process-gone', (_event, details) => {
+  logger.flushSync({
+    level: 'ERROR',
+    subsystem: 'SYSTEM',
+    component: 'crash',
+    message: `Electron child process gone (${details.type}): ${details.reason}`,
+    details: { ...details, memory: process.memoryUsage() },
+  });
+});
+
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('render-process-gone', (_e, details) => {
+    logger.flushSync({
+      level: 'ERROR',
+      subsystem: 'SYSTEM',
+      component: 'crash',
+      message: `Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`,
+      details: { ...details, memory: process.memoryUsage() },
+    });
+  });
+  contents.on('unresponsive', () => {
+    logger.flushSync({
+      level: 'WARN',
+      subsystem: 'SYSTEM',
+      component: 'crash',
+      message: 'Renderer window became unresponsive.',
+      details: { memory: process.memoryUsage() },
+    });
+  });
+});
 
 try {
   app.setPath('userData', getAppDataPath());
@@ -257,12 +315,14 @@ function registerAllHandlers() {
   });
   registerChannel('auth:login', async (arg?: any) => {
     if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
+      cancelActiveRemoteSync('auth_login');
       return handleRemoteAuthRpcAction(arg);
     }
     return { ok: false, error: 'Unsupported auth:login action' };
   });
   registerChannel('auth:logout', async (arg?: any) => {
     if (arg && typeof arg === 'object' && typeof arg.kind === 'string') {
+      cancelActiveRemoteSync('auth_logout');
       return handleRemoteAuthRpcAction(arg);
     }
     return { ok: false, error: 'Unsupported auth:logout action' };
@@ -704,6 +764,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('will-quit', () => {
+  cancelActiveRemoteSync('app_quit');
   stopBackgroundWatchers();
   if (activeLanServer) {
     try {
@@ -715,6 +776,7 @@ app.on('will-quit', () => {
   }
   void unmountAllManagedSharesOnQuit();
   closeAllDatabases();
+  logger.writeSessionEnd('will-quit', Math.round(process.uptime() * 1000));
 });
 
 app.on('window-all-closed', () => {

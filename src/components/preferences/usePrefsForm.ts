@@ -97,6 +97,7 @@ const SERVER_HOST_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'hardwareAccelMode',
   'metadataHydrationMode',
   'metadataFreshnessDays',
+  'metadataFreshnessUnit',
   'metadataFreshnessScanMinutes',
   'lyricImportMode',
   'lrclibAuthMode',

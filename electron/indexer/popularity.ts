@@ -11,6 +11,8 @@ import {
   indexerState,
   isProviderEnabled,
   resolveMetadataFreshnessDays,
+  resolveMetadataFreshnessMs,
+  resolveMetadataFreshnessUnit,
   resolveMetadataProviderMap,
   routeProviderPayload,
 } from './state';
@@ -20,7 +22,6 @@ const MAX_POP_BACKOFF_MS = 30_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
 const LIDARR_TIMEOUT_MS = 6_000;
 const LIDARR_THROTTLE_MS = 100;
-const DAY_MS = 86_400_000;
 const DEFAULT_SCAN_INTERVAL_MINUTES = 60;
 const BACKLOG_INTER_BATCH_MS = 15_000;
 
@@ -383,7 +384,8 @@ export async function syncListenBrainzPopularity(options: {
   const db = getDb();
   const settings = getSettings();
   const freshnessDays = resolveMetadataFreshnessDays();
-  const freshCutoffMs = runNowMs - freshnessDays * DAY_MS;
+  const freshnessUnit = resolveMetadataFreshnessUnit(settings);
+  const freshCutoffMs = runNowMs - resolveMetadataFreshnessMs(settings);
   const providerMap = resolveMetadataProviderMap();
   const listenbrainzEnabled = isProviderEnabled(providerMap, 'listenbrainz');
   const musicbrainzEnabled = isProviderEnabled(providerMap, 'musicbrainz');
@@ -522,7 +524,7 @@ export async function syncListenBrainzPopularity(options: {
 
     logger.info(
       'LIBRARY',
-      `Starting multi-provider popularity hydration (${totalTracksCount} tracks: ${notHydratedRows} not hydrated, ${staleRows} stale, ${freshRows} fresh [window=${freshnessDays}d]; ${distinctMbids.length} recording MBIDs, ${artistsToSync.length} artists queued).`,
+      `Starting multi-provider popularity hydration (${totalTracksCount} tracks: ${notHydratedRows} not hydrated, ${staleRows} stale, ${freshRows} fresh [window=${freshnessDays} ${freshnessUnit}]; ${distinctMbids.length} recording MBIDs, ${artistsToSync.length} artists queued).`,
       {
         totalTracks: totalTracksCount,
         tracksWithMbid: tracksWithMbidRows,
@@ -532,6 +534,7 @@ export async function syncListenBrainzPopularity(options: {
         metadataStale: staleRows,
         metadataFresh: freshRows,
         freshnessDays,
+        freshnessUnit,
         artistsToSync: artistsToSync.length,
         force: Boolean(options.force),
         enabledProviders: {
@@ -1344,9 +1347,11 @@ function countPendingPopularityTracks(): {
   stale: number;
   fresh: number;
   freshnessDays: number;
+  freshnessUnit: string;
 } {
   const freshnessDays = resolveMetadataFreshnessDays();
-  const freshCutoffMs = Date.now() - freshnessDays * DAY_MS;
+  const freshnessUnit = resolveMetadataFreshnessUnit();
+  const freshCutoffMs = Date.now() - resolveMetadataFreshnessMs();
   const row = getDb()
     .prepare(
       `SELECT
@@ -1363,6 +1368,7 @@ function countPendingPopularityTracks(): {
     stale: Number(row?.stale) || 0,
     fresh: Number(row?.fresh) || 0,
     freshnessDays,
+    freshnessUnit,
   };
 }
 

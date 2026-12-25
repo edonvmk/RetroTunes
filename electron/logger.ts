@@ -272,6 +272,83 @@ class DiagnosticLogger {
       sessionId: this.sessionId,
     };
   }
+
+  /**
+   * Synchronously formats and appends a log entry (such as a fatal crash) directly
+   * to the log files via `fs.appendFileSync` so it survives abrupt process exit.
+   * All `details` are sanitized to prevent leaking credentials or tokens.
+   */
+  public flushSync(entry?: {
+    level?: LogLevel;
+    subsystem?: LegacyLogSubsystem;
+    component?: string;
+    message: string;
+    details?: unknown;
+    durationMs?: number;
+  }): LogEntry | void {
+    if (!entry) return;
+    const now = new Date();
+    const formattedTime = formatLocalDateTime(now);
+    const level: LogLevel = entry.level || 'ERROR';
+    const { subsystem, component } = normalizeSubsystem(entry.subsystem || 'SYSTEM', entry.component);
+    const sanitized = this.sanitizeDetails(entry.details);
+    const logEntry: LogEntry = {
+      id: this.nextId++,
+      timestamp: now.toISOString(),
+      formattedTime,
+      sessionId: this.sessionId,
+      level,
+      subsystem,
+      ...(component ? { component } : {}),
+      message: entry.message,
+      ...(sanitized !== undefined ? { details: sanitized } : {}),
+      ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+    };
+
+    this.entries.push(logEntry);
+    if (this.entries.length > MAX_BUFFER_SIZE) {
+      this.entries.shift();
+    }
+
+    const durationStr = entry.durationMs !== undefined ? ` (${entry.durationMs}ms)` : '';
+    const detailStr = sanitized !== undefined ? ` | ${JSON.stringify(sanitized)}` : '';
+    const compStr = component ? ` [${component}]` : '';
+    const formattedLine = `[${formattedTime}] [${level.padEnd(5)}] ${subsystem}${compStr} ${entry.message}${durationStr}${detailStr}\n`;
+
+    if (level === 'ERROR' || process.argv.includes('--json')) {
+      console.error(formattedLine.trim());
+    } else if (level === 'WARN') {
+      console.warn(formattedLine.trim());
+    } else {
+      console.log(formattedLine.trim());
+    }
+
+    this.appendToFile(this.workspaceLogPath, formattedLine);
+    this.appendToFile(this.sessionLogPath, formattedLine);
+    if (this.logFilePath !== this.workspaceLogPath) {
+      this.appendToFile(this.logFilePath, formattedLine);
+    }
+
+    return logEntry;
+  }
+
+  /**
+   * Synchronously writes a `[SESSION END]` banner to the active log files.
+   */
+  public writeSessionEnd(reason = 'shutdown', uptimeMs?: number): void {
+    const now = new Date();
+    const resolvedUptimeMs =
+      typeof uptimeMs === 'number' && Number.isFinite(uptimeMs)
+        ? Math.max(0, Math.round(uptimeMs))
+        : Math.round(process.uptime() * 1000);
+    const uptimeSec = (resolvedUptimeMs / 1000).toFixed(1);
+    const banner = `[SESSION END] ${formatLocalDateTime(now)} (Session ID: ${this.sessionId}, Reason: ${reason}, Uptime: ${uptimeSec}s)\n================================================================================\n`;
+    this.appendToFile(this.workspaceLogPath, banner);
+    this.appendToFile(this.sessionLogPath, banner);
+    if (this.logFilePath !== this.workspaceLogPath) {
+      this.appendToFile(this.logFilePath, banner);
+    }
+  }
 }
 
 export const logger = new DiagnosticLogger();

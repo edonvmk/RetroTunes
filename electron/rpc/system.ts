@@ -58,6 +58,31 @@ export function registerSystemRpcHandlers(
   registerChannel('logs:testEvent', (level: LogLevel, subsystem: LogSubsystem, message: string) =>
     logger.log(level, subsystem, message, { triggeredBy: 'User Diagnostic Test' })
   );
+  registerChannel(
+    'logs:reportCrash',
+    (payload?: {
+      source?: string;
+      message?: string;
+      stack?: string;
+      componentStack?: string;
+      href?: string;
+    }) => {
+      const msg = String(payload?.message || 'Unknown renderer error').slice(0, 1000);
+      const stack = typeof payload?.stack === 'string' ? payload.stack.slice(0, 4000) : undefined;
+      const componentStack =
+        typeof payload?.componentStack === 'string'
+          ? payload.componentStack.slice(0, 2000)
+          : undefined;
+      logger.flushSync({
+        level: 'ERROR',
+        subsystem: 'SYSTEM',
+        component: 'renderer_crash',
+        message: `Renderer crash (${String(payload?.source || 'ui')}): ${msg}`,
+        details: { stack, componentStack, href: payload?.href || undefined },
+      });
+      return { ok: true };
+    }
+  );
   registerChannel('system:credentialStoreLabel', () => platformDriver.credentialStoreLabel);
 
   // --- Desktop-only stubs in headless server mode (overridden by electron/main.ts in GUI) ---

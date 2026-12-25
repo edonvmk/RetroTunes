@@ -646,6 +646,7 @@ export interface AppSettings {
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   metadataFreshnessDays?: number;
+  metadataFreshnessUnit?: 'hours' | 'days' | 'weeks' | 'months';
   metadataFreshnessScanMinutes?: number;
   lyricImportMode?: 'auto' | 'on_demand' | 'off';
   lrclibAuthMode?: 'generic' | 'user_agent' | 'app_id' | 'api_key';
@@ -810,6 +811,7 @@ export interface HydrationProgress {
   metadataStale?: number;
   metadataNotHydrated?: number;
   metadataFreshnessDays?: number;
+  metadataFreshnessUnit?: 'hours' | 'days' | 'weeks' | 'months';
   failedCount: number;
   lastError: string | null;
   updatedAt: number;

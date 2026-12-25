@@ -398,6 +398,60 @@ export function switchActiveLibraryNamespace(next: LibraryNamespace): {
   };
 }
 
+/**
+ * Detects (and optionally clears) pre-SPEC-004 remote sync pollution in the root `core.sqlite`
+ * `settings` table (`remote_sync_server_url`). Must only be called in Desktop `client` mode —
+ * NEVER on a server profile's authoritative library DB.
+ * @calledBy electron/main.ts
+ * @calls logger.warn
+ */
+export function quarantineLegacyRemoteRootDbIfNeeded(options?: {
+  isServerMode?: boolean;
+  clearLegacyMarker?: boolean;
+}): { detected: boolean; serverUrl: string; quarantined: boolean } {
+  if (options?.isServerMode) {
+    return { detected: false, serverUrl: '', quarantined: false };
+  }
+  const db = rootCoreDbInstance || (activeNamespace.kind === 'standalone' ? coreDbInstance : null);
+  if (!db) {
+    return { detected: false, serverUrl: '', quarantined: false };
+  }
+  try {
+    const row = db
+      .prepare("SELECT value FROM settings WHERE key = 'remote_sync_server_url'")
+      .get() as { value?: string } | undefined;
+    const rawVal = typeof row?.value === 'string' ? row.value.trim() : '';
+    let serverUrl = rawVal;
+    if (rawVal.startsWith('"') && rawVal.endsWith('"')) {
+      try {
+        const parsed = JSON.parse(rawVal);
+        serverUrl = typeof parsed === 'string' ? parsed.trim() : rawVal;
+      } catch {
+        serverUrl = rawVal;
+      }
+    }
+    if (!serverUrl) {
+      return { detected: false, serverUrl: '', quarantined: false };
+    }
+    let quarantined = false;
+    if (options?.clearLegacyMarker) {
+      db.prepare("DELETE FROM settings WHERE key = 'remote_sync_server_url'").run();
+      quarantined = true;
+    }
+    logger.warn(
+      'DB',
+      'Detected legacy remote_sync_server_url row in root core.sqlite (pre-SPEC-004 remote pollution).',
+      { serverUrl, quarantined },
+      undefined,
+      'namespace'
+    );
+    return { detected: true, serverUrl, quarantined };
+  } catch (err) {
+    logger.debug('DB', 'Skipped legacy remote root DB check.', { error: String(err) });
+    return { detected: false, serverUrl: '', quarantined: false };
+  }
+}
+
 function registerDbShutdownHooks(): void {
   if (shutdownHooksRegistered) return;
   shutdownHooksRegistered = true;

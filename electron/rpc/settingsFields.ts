@@ -14,6 +14,7 @@ import { ForbiddenError, getCallerContext, RolePermissions } from '../auth/calle
 import { stopBackgroundSonicAnalysis, updateSonicWorkerCount } from '../sonicAnalyzer';
 import { reconcileBackgroundWatchers } from '../indexer';
 import { remoteServerProvider } from '../providers/remoteServer';
+import { emitRendererEvent } from '../runtimeBus';
 import { logger } from '../logger';
 import { RpcRegisterFn } from './permissions';
 
@@ -319,6 +320,12 @@ export function activateRemoteSession(
     undefined,
     'remote_auth'
   );
+
+  emitRendererEvent('auth:sessionVerified', {
+    serverUrl: base,
+    caller: getCachedRemoteCallerContext(),
+  });
+  emitRendererEvent('uac:permissions-updated', {});
 
   if (params.triggerSync !== false) {
     triggerBackgroundRemoteSync(saved);
@@ -748,6 +755,7 @@ export const SERVER_HOST_SETTINGS_FIELDS = new Set<string>([
   'hardwareAccelMode',
   'metadataHydrationMode',
   'metadataFreshnessDays',
+  'metadataFreshnessUnit',
   'metadataFreshnessScanMinutes',
   'lyricImportMode',
   'lrclibAuthMode',

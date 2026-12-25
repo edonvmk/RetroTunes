@@ -62,6 +62,7 @@ export interface HydrationProgress {
   metadataStale: number;
   metadataNotHydrated: number;
   metadataFreshnessDays: number;
+  metadataFreshnessUnit?: MetadataFreshnessUnit;
   videosHydrated: number;
   videosTotal: number;
   failedCount: number;
@@ -101,6 +102,7 @@ export const indexerState = {
     metadataStale: 0,
     metadataNotHydrated: 0,
     metadataFreshnessDays: 7,
+    metadataFreshnessUnit: 'days',
     videosHydrated: 0,
     videosTotal: 0,
     failedCount: 0,
@@ -119,6 +121,56 @@ export const attemptedLyricTrackIds = new Set<number>();
 const HYDRATION_EMIT_THROTTLE_MS = 250;
 const HYDRATION_COUNT_REFRESH_MS = 2500;
 const DAY_MS = 86_400_000;
+
+export type MetadataFreshnessUnit = 'hours' | 'days' | 'weeks' | 'months';
+
+const FRESHNESS_UNIT_MS: Record<MetadataFreshnessUnit, number> = {
+  hours: 3_600_000,
+  days: DAY_MS,
+  weeks: 604_800_000,
+  months: 30 * DAY_MS,
+};
+
+/**
+ * Resolves the configured metadata freshness unit (`'hours' | 'days' | 'weeks' | 'months'`, default `'days'`).
+ */
+export function resolveMetadataFreshnessUnit(settings?: {
+  metadataFreshnessUnit?: unknown;
+}): MetadataFreshnessUnit {
+  try {
+    const src = settings ?? (getSettings() as { metadataFreshnessUnit?: unknown });
+    const raw = src?.metadataFreshnessUnit;
+    if (raw === 'hours' || raw === 'days' || raw === 'weeks' || raw === 'months') {
+      return raw;
+    }
+    return 'days';
+  } catch {
+    return 'days';
+  }
+}
+
+/**
+ * Resolves the configured metadata freshness window in milliseconds using
+ * `metadataFreshnessDays` (numeric value, default `7`, clamped `1..365`) and
+ * `metadataFreshnessUnit` (`'hours' | 'days' | 'weeks' | 'months'`, default `'days'`).
+ */
+export function resolveMetadataFreshnessMs(settings?: {
+  metadataFreshnessDays?: unknown;
+  metadataFreshnessUnit?: unknown;
+}): number {
+  const unit = resolveMetadataFreshnessUnit(settings);
+  let value = 7;
+  try {
+    const src = settings ?? (getSettings() as { metadataFreshnessDays?: unknown });
+    const raw = Number(src?.metadataFreshnessDays);
+    if (Number.isFinite(raw)) {
+      value = Math.max(1, Math.min(365, Math.round(raw)));
+    }
+  } catch {
+    value = 7;
+  }
+  return value * FRESHNESS_UNIT_MS[unit];
+}
 
 /**
  * Resolves the configured metadata freshness window in days (default `7`, clamped `1..365`).
@@ -150,8 +202,10 @@ function refreshHydrationCounts(force = false): void {
   indexerState.lastHydrationCountRefreshTime = now;
 
   const freshnessDays = resolveMetadataFreshnessDays();
-  const freshCutoffMs = now - freshnessDays * DAY_MS;
+  const freshnessUnit = resolveMetadataFreshnessUnit();
+  const freshCutoffMs = now - resolveMetadataFreshnessMs();
   indexerState.hydrationProgress.metadataFreshnessDays = freshnessDays;
+  indexerState.hydrationProgress.metadataFreshnessUnit = freshnessUnit;
 
   try {
     const trackCounts = getDb()

@@ -810,26 +810,26 @@ export async function resetUserPasswordDirect(
   return getUserById(row.id)!;
 }
 
-export function generateResetCode(userId: number): { code: string; expiresAt: number } {
+export function generateResetCode(userId: number): { code: string; expiresAt: string } {
   const db = getUsersDb();
   const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
   if (!user) throw new Error(`User #${userId} not found.`);
   const code = crypto.randomBytes(6).toString('hex').toUpperCase();
-  const expiresAt = Date.now() + 30 * 60 * 1000;
+  const expiresAtMs = Date.now() + 30 * 60 * 1000;
   db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ? OR expires_at <= ?').run(
     userId,
     Date.now()
   );
   db.prepare(
     'INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, used) VALUES (?, ?, ?, 0)'
-  ).run(hashToken(code), userId, expiresAt);
-  return { code, expiresAt };
+  ).run(hashToken(code), userId, expiresAtMs);
+  return { code, expiresAt: new Date(expiresAtMs).toISOString() };
 }
 
 export function generateResetCodeForUsername(username: string): {
   username: string;
   code: string;
-  expiresAt: number;
+  expiresAt: string;
 } {
   const row = getUsersDb()
     .prepare('SELECT id, username FROM users WHERE username = ? COLLATE NOCASE')

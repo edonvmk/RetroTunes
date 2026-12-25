@@ -84,12 +84,47 @@ interface NamespaceCheckResult {
 }
 
 let activeSyncPromise: Promise<RemoteDeltaSyncResult> | null = null;
+let activeSyncAbortController: AbortController | null = null;
+let activeSyncGeneration = 0;
+let activeSyncTarget: { serverUrl: string; userId: number | null } | null = null;
 let pendingSyncRequest: {
   serverUrl?: string;
   authToken?: string;
   forceFull?: boolean;
   allowStandaloneNamespace?: boolean;
 } | null = null;
+
+/**
+ * Cancels any in-flight remote delta sync immediately by aborting its fetch
+ * signal and advancing the internal generation token.
+ * @param reason Optional diagnostic reason logged under `SYSTEM [sync]`.
+ */
+export function cancelActiveRemoteSync(reason?: string): void {
+  const cancelReason = reason || 'cancelled';
+  activeSyncGeneration++;
+  pendingSyncRequest = null;
+  if (activeSyncAbortController) {
+    logger.info(
+      'SYSTEM',
+      `Cancelling active remote delta sync (${cancelReason}).`,
+      {
+        reason: cancelReason,
+        generation: activeSyncGeneration,
+        ...(activeSyncTarget
+          ? {
+              serverUrl: activeSyncTarget.serverUrl,
+              userId: activeSyncTarget.userId,
+            }
+          : {}),
+      },
+      undefined,
+      'sync'
+    );
+    activeSyncAbortController.abort(new Error(`Remote sync cancelled: ${cancelReason}`));
+    activeSyncAbortController = null;
+  }
+  activeSyncTarget = null;
+}
 
 function readSettingValue(db: ReturnType<typeof getCoreDb>, key: string): string {
   const row = db
@@ -702,8 +737,13 @@ function applyVideoAuxiliarySnapshot(
 async function runSyncDeltaInternal(
   serverUrl?: string,
   authToken?: string,
-  options?: RemoteDeltaSyncOptions
+  options?: RemoteDeltaSyncOptions,
+  abortSignal?: AbortSignal,
+  generation?: number
 ): Promise<RemoteDeltaSyncResult> {
+  const isCancelled = () =>
+    Boolean(abortSignal?.aborted) ||
+    (generation !== undefined && generation !== activeSyncGeneration);
   const startMs = Date.now();
   const base = resolveEffectiveRemoteServerUrl(serverUrl);
   if (!base) {
@@ -865,10 +905,30 @@ async function runSyncDeltaInternal(
     let lastAuxiliary: DeltaSyncAuxiliaryPayload | undefined;
 
     while (hasMore) {
-      const res = await fetch(`${base}/api/sync/delta?since_rev=${sinceRev}&limit=2000&aux=1`, {
-        headers: authHeaders,
-        signal: AbortSignal.timeout(30000),
-      });
+      if (isCancelled()) {
+        return { serverTotalTracks, lastAuxiliary, seenServerUids };
+      }
+      const reqController = new AbortController();
+      const timeoutId = setTimeout(() => reqController.abort(new Error('timeout')), 30000);
+      const onExternalAbort = () => reqController.abort(abortSignal?.reason);
+      if (abortSignal) {
+        abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      let res: Response;
+      try {
+        res = await fetch(`${base}/api/sync/delta?since_rev=${sinceRev}&limit=2000&aux=1`, {
+          headers: authHeaders,
+          signal: reqController.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        if (abortSignal) {
+          abortSignal.removeEventListener('abort', onExternalAbort);
+        }
+      }
+      if (isCancelled()) {
+        return { serverTotalTracks, lastAuxiliary, seenServerUids };
+      }
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
           if (res.status === 401) {
@@ -1075,7 +1135,7 @@ async function runSyncDeltaInternal(
     });
 
     let outcome = await runLoop();
-    if (abortedByNamespace) {
+    if (abortedByNamespace || isCancelled()) {
       return {
         ok: false,
         previousRev,
@@ -1213,9 +1273,14 @@ async function runSyncDeltaInternal(
 
     if (upsertedCount > 0 || deletedCount > 0 || auxChanged) {
       bumpLibraryRevision();
+      const incremental = Boolean(upsertedCount <= 20 && deletedCount === 0 && !auxChanged);
       emitRendererEvent('library:updated', {
         current_rev: latestRev,
         source: 'remote-delta-applied',
+        upsertedCount,
+        deletedCount,
+        auxChanged,
+        incremental,
       });
     }
 
@@ -1240,6 +1305,24 @@ async function runSyncDeltaInternal(
       upsertedCount,
       deletedCount,
     };
+  } catch (err) {
+    if (isCancelled()) {
+      logger.info(
+        'SYSTEM',
+        'Remote delta sync aborted cleanly due to cancellation.',
+        { serverUrl: base, previousRev, upsertedCount, deletedCount },
+        Date.now() - startMs,
+        'sync'
+      );
+      return {
+        ok: false,
+        previousRev,
+        currentRev: previousRev,
+        upsertedCount,
+        deletedCount,
+      };
+    }
+    throw err;
   } finally {
     if (touchedSyncFlag && checkRemoteMirrorNamespace(base, expectedUserId).ok) {
       try {
@@ -1248,15 +1331,17 @@ async function runSyncDeltaInternal(
         // ignore if handle closed concurrently during namespace switch
       }
     }
-    emitRendererEvent('indexer:progress', {
-      running: false,
-      phase: 'idle',
-      processed: 0,
-      total: 0,
-      currentFile: '',
-      audioAdded: 0,
-      videoAdded: 0,
-    });
+    if (!isCancelled()) {
+      emitRendererEvent('indexer:progress', {
+        running: false,
+        phase: 'idle',
+        processed: 0,
+        total: 0,
+        currentFile: '',
+        audioAdded: 0,
+        videoAdded: 0,
+      });
+    }
   }
 }
 
@@ -1382,37 +1467,70 @@ export const remoteServerProvider = {
     authToken?: string,
     options?: RemoteDeltaSyncOptions
   ): Promise<RemoteDeltaSyncResult> {
+    const targetBase = resolveEffectiveRemoteServerUrl(serverUrl);
+    const activeNs = getActiveLibraryNamespace();
+    const targetUserId = activeNs.kind === 'remote' ? activeNs.userId : null;
+
     if (activeSyncPromise) {
-      pendingSyncRequest = {
-        serverUrl: serverUrl ?? pendingSyncRequest?.serverUrl,
-        authToken: authToken ?? pendingSyncRequest?.authToken,
-        forceFull: Boolean(pendingSyncRequest?.forceFull || options?.forceFull),
-        allowStandaloneNamespace: Boolean(
-          pendingSyncRequest?.allowStandaloneNamespace || options?.allowStandaloneNamespace
-        ),
-      };
-      return activeSyncPromise;
+      const targetChanged =
+        activeSyncTarget &&
+        (activeSyncTarget.serverUrl !== targetBase || activeSyncTarget.userId !== targetUserId);
+      if (targetChanged) {
+        cancelActiveRemoteSync('target_changed');
+      } else {
+        pendingSyncRequest = {
+          serverUrl: serverUrl ?? pendingSyncRequest?.serverUrl,
+          authToken: authToken ?? pendingSyncRequest?.authToken,
+          forceFull: Boolean(pendingSyncRequest?.forceFull || options?.forceFull),
+          allowStandaloneNamespace: Boolean(
+            pendingSyncRequest?.allowStandaloneNamespace || options?.allowStandaloneNamespace
+          ),
+        };
+        return activeSyncPromise;
+      }
     }
 
-    activeSyncPromise = (async () => {
+    const myGeneration = ++activeSyncGeneration;
+    const myAbortController = new AbortController();
+    activeSyncAbortController = myAbortController;
+    activeSyncTarget = { serverUrl: targetBase, userId: targetUserId };
+
+    const myPromise = (async () => {
       try {
-        const result = await runSyncDeltaInternal(serverUrl, authToken, options);
-        if (pendingSyncRequest) {
+        const result = await runSyncDeltaInternal(
+          serverUrl,
+          authToken,
+          options,
+          myAbortController.signal,
+          myGeneration
+        );
+        if (pendingSyncRequest && myGeneration === activeSyncGeneration) {
           const next = pendingSyncRequest;
           pendingSyncRequest = null;
-          return await runSyncDeltaInternal(next.serverUrl, next.authToken, {
-            forceFull: next.forceFull,
-            allowStandaloneNamespace: next.allowStandaloneNamespace,
-          });
+          return await runSyncDeltaInternal(
+            next.serverUrl,
+            next.authToken,
+            {
+              forceFull: next.forceFull,
+              allowStandaloneNamespace: next.allowStandaloneNamespace,
+            },
+            myAbortController.signal,
+            myGeneration
+          );
         }
         return result;
       } finally {
-        pendingSyncRequest = null;
-        activeSyncPromise = null;
+        if (myGeneration === activeSyncGeneration) {
+          pendingSyncRequest = null;
+          activeSyncPromise = null;
+          activeSyncAbortController = null;
+          activeSyncTarget = null;
+        }
       }
     })();
 
-    return activeSyncPromise;
+    activeSyncPromise = myPromise;
+    return myPromise;
   },
 
   /**

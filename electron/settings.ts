@@ -249,6 +249,7 @@ export interface AppSettings {
   hardwareAccelMode: 'auto' | 'vt_h264' | 'nvenc' | 'qsv' | 'vaapi' | 'software';
   metadataHydrationMode: 'hybrid' | 'on_demand';
   metadataFreshnessDays?: number;
+  metadataFreshnessUnit?: 'hours' | 'days' | 'weeks' | 'months';
   metadataFreshnessScanMinutes?: number;
   lyricImportMode: LyricImportMode;
   lrclibAuthMode?: LrclibAuthMode;
@@ -514,6 +515,7 @@ export function getDefaultSettings(): AppSettings {
     hardwareAccelMode: 'auto',
     metadataHydrationMode: 'hybrid',
     metadataFreshnessDays: 7,
+    metadataFreshnessUnit: 'days',
     metadataFreshnessScanMinutes: 60,
     lyricImportMode: 'auto',
     lrclibAuthMode: 'generic',
@@ -679,6 +681,13 @@ export function getSettings(forceReload = false): AppSettings {
       stored.metadataFreshnessDays !== undefined && Number.isFinite(Number(stored.metadataFreshnessDays))
         ? Math.max(1, Math.min(365, Math.round(Number(stored.metadataFreshnessDays))))
         : defaults.metadataFreshnessDays,
+    metadataFreshnessUnit:
+      stored.metadataFreshnessUnit === 'hours' ||
+      stored.metadataFreshnessUnit === 'days' ||
+      stored.metadataFreshnessUnit === 'weeks' ||
+      stored.metadataFreshnessUnit === 'months'
+        ? stored.metadataFreshnessUnit
+        : defaults.metadataFreshnessUnit,
     metadataFreshnessScanMinutes:
       stored.metadataFreshnessScanMinutes !== undefined &&
       Number.isFinite(Number(stored.metadataFreshnessScanMinutes))
@@ -902,6 +911,11 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
     sanitized.metadataFreshnessDays = Number.isFinite(rawDays)
       ? Math.max(1, Math.min(365, Math.round(rawDays)))
       : 7;
+  }
+  if (sanitized.metadataFreshnessUnit !== undefined) {
+    const u = sanitized.metadataFreshnessUnit;
+    sanitized.metadataFreshnessUnit =
+      u === 'hours' || u === 'days' || u === 'weeks' || u === 'months' ? u : 'days';
   }
   if (sanitized.metadataFreshnessScanMinutes !== undefined) {
     const rawMins = Number(sanitized.metadataFreshnessScanMinutes);

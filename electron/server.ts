@@ -1073,7 +1073,47 @@ export async function bootHeadlessServer(): Promise<void> {
     void runStartupTranscoderCheck(runtime.appMode);
   }, 4000).unref();
 
-  const shutdown = () => {
+  const handleUncaughtException = (err: Error) => {
+    logger.flushSync({
+      level: 'ERROR',
+      subsystem: 'SYSTEM',
+      component: 'crash',
+      message: 'Uncaught exception',
+      details: {
+        name: err?.name,
+        message: err?.message,
+        stack: err?.stack,
+        memoryUsage: process.memoryUsage(),
+      },
+    });
+    logger.writeSessionEnd('uncaughtException', Math.round(process.uptime() * 1000));
+    process.exit(1);
+  };
+  const handleUnhandledRejection = (reason: unknown) => {
+    const details =
+      reason instanceof Error
+        ? {
+            name: reason.name,
+            message: reason.message,
+            stack: reason.stack,
+            memoryUsage: process.memoryUsage(),
+          }
+        : {
+            reason: String(reason),
+            memoryUsage: process.memoryUsage(),
+          };
+    logger.flushSync({
+      level: 'ERROR',
+      subsystem: 'SYSTEM',
+      component: 'crash',
+      message: 'Unhandled promise rejection',
+      details,
+    });
+  };
+  process.on('uncaughtException', handleUncaughtException);
+  process.on('unhandledRejection', handleUnhandledRejection);
+
+  const shutdown = (signal: string) => {
     stopBackgroundWatchers();
     try {
       started.server.close();
@@ -1081,10 +1121,11 @@ export async function bootHeadlessServer(): Promise<void> {
       // ignore
     }
     closeAllDatabases();
+    logger.writeSessionEnd(signal, Math.round(process.uptime() * 1000));
     process.exit(0);
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   if (isServerRole) {
     if (hasPendingIndexCheckpoint()) {

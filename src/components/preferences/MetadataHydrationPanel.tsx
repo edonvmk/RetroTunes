@@ -320,8 +320,18 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
   const lyricsPct = calcPct(progress?.lyricsImported ?? 0, lyricsTotal);
   const videoPct = calcPct(progress?.videosHydrated ?? 0, progress?.videosTotal ?? 0);
 
-  const freshnessWindowDays =
+  const freshnessWindowValue =
     progress?.metadataFreshnessDays ?? cfg.metadataFreshnessDays ?? 7;
+  const freshnessWindowUnit: NonNullable<AppSettings['metadataFreshnessUnit']> =
+    progress?.metadataFreshnessUnit ?? cfg.metadataFreshnessUnit ?? 'days';
+  const freshnessUnitSuffix =
+    freshnessWindowUnit === 'hours'
+      ? 'h'
+      : freshnessWindowUnit === 'weeks'
+      ? 'w'
+      : freshnessWindowUnit === 'months'
+      ? 'mo'
+      : 'd';
   const freshCount = progress?.metadataFresh ?? progress?.musicHydrated ?? 0;
   const staleCount = progress?.metadataStale ?? 0;
   const notHydratedCount =
@@ -466,7 +476,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
               }}
             >
               <span style={{ fontWeight: 600 }}>
-                Metadata Freshness ({freshnessWindowDays}d window)
+                Metadata Freshness ({freshnessWindowValue}{freshnessUnitSuffix} window)
               </span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: '#334155' }}>
                 <span style={{ color: '#15803d', fontWeight: 600 }}>
@@ -623,22 +633,40 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
         >
           <div>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
-              Freshness Window (days):
+              Freshness Window:
             </label>
-            <input
-              type="number"
-              min={1}
-              max={365}
-              className="aqua-input"
-              style={{ width: '100%' }}
-              value={cfg.metadataFreshnessDays ?? 7}
-              onChange={(e) =>
-                onChangeField(
-                  'metadataFreshnessDays',
-                  Math.max(1, Math.min(365, Number(e.target.value) || 7))
-                )
-              }
-            />
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                className="aqua-input"
+                style={{ flex: 1, minWidth: 0 }}
+                value={cfg.metadataFreshnessDays ?? 7}
+                onChange={(e) =>
+                  onChangeField(
+                    'metadataFreshnessDays',
+                    Math.max(1, Math.min(365, Number(e.target.value) || 7))
+                  )
+                }
+              />
+              <AquaSelect
+                aria-label="Freshness Window Unit"
+                style={{ width: 96, flexShrink: 0 }}
+                value={cfg.metadataFreshnessUnit || 'days'}
+                onChange={(e) =>
+                  onChangeField(
+                    'metadataFreshnessUnit',
+                    e.target.value as NonNullable<AppSettings['metadataFreshnessUnit']>
+                  )
+                }
+              >
+                <option value="hours">Hours</option>
+                <option value="days">Days</option>
+                <option value="weeks">Weeks</option>
+                <option value="months">Months</option>
+              </AquaSelect>
+            </div>
           </div>
           <div>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>

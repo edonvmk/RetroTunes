@@ -62,7 +62,7 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
 
 6. **Bounded Worker Discipline & QA Stop-Gate:**
    - Engine workers execute strictly within their Engine's `code_files` and `## Out of Scope / Do Not Touch` guardrails, include JSDoc (`@calledBy` / `@calls`) and canonical `electron/logger.ts` tags, and **do NOT commit to git or alter Obsidian vault statuses directly**.
-   - Only the **Coordinator** runs final `git diff --stat`, `typecheck`, `build:server`, `vite build`, `test:smoke`, commits to `dev`, and cascades `status: in-testing` across the `Pass` and linked `FEAT-###`/`BUG-###` notes (stopping at the Human QA Stop-Gate without moving files).
+   - Only the **Coordinator** runs final `git diff --stat`, `typecheck`, `build:server`, `vite build`, `test:smoke`, commits to `dev`, and closes out the Pass per Rule 9 (moves the `Pass` note to `08_Completed/PASSES/`, sets linked `FEAT-###`/`BUG-###` notes to `status: in-testing` and leaves them in place until QA sign-off).
 
 7. **Local Model Worker Offloading (Optional Hybrid Swarm):**
    - For high-volume, single-file mechanical tasks (such as JSDoc & call-graph comment sweeps across independent files), the Coordinator may delegate per-file annotation to a local Ollama worker (`qwen3-coder:30b` or `gemma4:12b` at `http://localhost:11434/v1`) and validate each file via `npx tsc --noEmit`.
@@ -70,6 +70,14 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
 8. **Quick Duplicate-Code & CSS Reuse Check (New Code Only):**
    - **Targeted New-Code Deduplication (No Full-Repo / Full-DB Scans):** Applies **only to newly written code**. Whenever a new helper, utility, or call looks familiar, do a quick targeted lookup (`grep` in the relevant `electron/` or `src/` directory) and reuse existing helpers instead of adding redundant implementations.
    - **Coordinator CSS Reuse Check (`src/styles/rtunes.css` & `AquaPrimitives.tsx`):** Verify during integration that new UI code reuses existing classes in `src/styles/rtunes.css` and components in `src/components/AquaPrimitives.tsx`.
+
+9. **Close Out the Pass (Coordinator, Required When the Swarm Finishes):**
+   - When all workers are integrated and the verification gate passes, the Coordinator closes out the Pass — do not leave it `queued` / `in-progress`:
+     1. Move the `Pass` note to `08_Completed/PASSES/` and set its `status: completed` (the Pass itself is closed out when the swarm finishes). Set every linked `FEAT-###` / `BUG-###` to `status: in-testing` and leave them in place — they are only moved to `08_Completed/` after the user signs off the QA note (Human QA Stop-Gate). Record the dev commit hash in the Pass's `## Verification & Live QA Results`.
+     2. Create the next QA note in `06_QA_and_Audits/` (next free `QA-###` across **all** vault folders, following `99_Templates/tpl_qa.md`) named `QA-### <Pass ID> Human QA - <short title>.md`.
+     3. Put an initialization note directly under the QA title: `> **<Pass ID> Finished on MM/DD/YYYY**` (plus the dev commit hash), followed by the list of **engines touched** (from the actual diff, not only the Pass frontmatter).
+     4. Add one test scenario per linked ticket, and a `## Carryover Open Items from <previous QA>` section listing every still-unchecked item from the previous QA (items already routed into this Pass may be noted as covered).
+     5. Link any bugs discovered during the pass under `## Regressions Found`.
 
 ---
 
@@ -96,4 +104,4 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
      4. `npm run typecheck && npm run build:server && npx vite build && npm run test:smoke`
      5. For UI-facing passes, start a temporary local `--headless-server` on `127.0.0.1` (scratch `RTUNES_DATA_DIR`), let `producer` inspect it via `browser` (`Model: "flash"`) and issue `PRODUCER VERDICT: PASS`, then shut down and remove the scratch dir
      6. Single clean commit + push to `dev` *(never deploy/restart the live server pre-commit)*
-     7. Cascade `status: in-testing` across the `Pass` and all linked `FEAT-###` / `BUG-###` notes (stopping for human QA sign-off; offer post-deploy `retrotunes-live-qa` once the user updates the live server)
+     7. Close out the Pass (Rule 9): move the `Pass` note to `08_Completed/PASSES/` (`status: completed`), set linked `FEAT-###` / `BUG-###` notes to `status: in-testing` (left in place until QA sign-off), and create the next QA note with the `<Pass ID> Finished on MM/DD/YYYY` note, engines touched, and carryovers from the previous QA (offer post-deploy `retrotunes-live-qa` once the user updates the live server)

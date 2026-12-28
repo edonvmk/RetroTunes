@@ -5,6 +5,27 @@ import { getSettings } from '../../settings';
 import { authenticateApiKey, ApiKeyScope } from '../../auth/apiKeys';
 import { buildCallerContextForUser, verifyPassword } from '../../auth/rbac';
 import { CallerContext } from '../../auth/callerContext';
+import { parseGenres } from '../../genreParser';
+
+/**
+ * Maps a raw `tracks.genre` string into OpenSubsonic legacy `genre` (primary)
+ * plus multi-value `genres: [{ name }]` fields without mutating stored metadata.
+ *
+ * @param rawGenre - Raw `tracks.genre` string.
+ * @returns Spread-ready OpenSubsonic genre fields object.
+ * @calledBy electron/api/opensubsonic/format.ts, electron/api/opensubsonic/browsing.ts
+ * @calls parseGenres
+ */
+export function mapGenreFields(
+  rawGenre: string | null | undefined
+): { genre?: string; genres?: Array<{ name: string }> } {
+  const parsed = parseGenres(rawGenre);
+  if (parsed.length === 0) return {};
+  return {
+    genre: parsed[0],
+    genres: parsed.map((name) => ({ name })),
+  };
+}
 
 export function toIsoUtc(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
@@ -306,7 +327,7 @@ export function mapTrackToSubsonicSong(track: TrackWithUserState) {
     track: track.track_num || undefined,
     discNumber: track.disc_num || undefined,
     year: track.year || undefined,
-    genre: track.genre || undefined,
+    ...mapGenreFields(track.genre),
     coverArt: track.cover_art_path ? String(track.id) : makeAlbumId(track.artist, track.album),
     size: track.file_size || 0,
     contentType,

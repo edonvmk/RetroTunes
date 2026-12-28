@@ -3,6 +3,7 @@ import { getCoreDb, getLibraryRevision, getVideoDb, PlaylistRow, TrackRow, Video
 import { getCallerContext } from './auth/callerContext';
 import { logger } from './logger';
 import { getMatchingArtistsForSceneFilter, listAllMatrixGenres } from './egenius/genreMatrix';
+import { matchRawGenresForTokens, parseGenres } from './genreParser';
 import {
   applySeededRandomSort,
   applySmartSortRules,
@@ -98,6 +99,47 @@ export function getDistinctSmartFieldValues(field: SmartField, search = ''): str
   if (!spec || spec.isVirtual) return [];
   const colIdent = `"${spec.name}"`;
   const q = search.trim();
+  if (field === 'genre') {
+    try {
+      const rows = (
+        q
+          ? db
+              .prepare(
+                `SELECT DISTINCT genre as val FROM tracks
+                 WHERE genre IS NOT NULL AND TRIM(genre) != ''
+                   AND genre LIKE ? COLLATE NOCASE`
+              )
+              .all(`%${q}%`)
+          : db
+              .prepare(
+                `SELECT DISTINCT genre as val FROM tracks
+                 WHERE genre IS NOT NULL AND TRIM(genre) != ''`
+              )
+              .all()
+      ) as { val: string }[];
+      const seen = new Map<string, string>();
+      const needle = q.toLowerCase();
+      for (const r of rows) {
+        for (const token of parseGenres(r.val)) {
+          const key = token.toLowerCase();
+          if (needle && !key.includes(needle)) continue;
+          if (!seen.has(key)) seen.set(key, token);
+        }
+      }
+      return Array.from(seen.values())
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, q ? 200 : 500);
+    } catch (err) {
+      logger.warn(
+        'PLAYBACK',
+        `Failed fetching distinct Smart Playlist values for field "genre"`,
+        { field, error: String(err) },
+        undefined,
+        'smart_playlist'
+      );
+      return [];
+    }
+  }
   try {
     if (q) {
       const rows = db
@@ -262,6 +304,48 @@ function compileCondition(
 
   const isNumeric = dataType === 'integer' || dataType === 'real';
   const val = isNumeric ? Number(rule.value || 0) : String(rule.value ?? '');
+
+  if (rule.field === 'genre') {
+    const db = getCoreDb();
+    const resolveMatchedRaw = (targets: string[]): string[] => {
+      const cleanTargets = targets.map((t) => String(t || '').trim()).filter(Boolean);
+      if (cleanTargets.length === 0) return [];
+      const rows = db
+        .prepare(`SELECT DISTINCT genre FROM tracks WHERE genre IS NOT NULL AND TRIM(genre) != ''`)
+        .all() as { genre: string }[];
+      return matchRawGenresForTokens(
+        rows.map((r) => r.genre),
+        cleanTargets
+      );
+    };
+
+    if (rule.operator === 'is' || rule.operator === 'is_not') {
+      const matched = resolveMatchedRaw([String(val)]);
+      if (matched.length === 0) {
+        return rule.operator === 'is' ? '1=0' : '1=1';
+      }
+      params.push(JSON.stringify(matched));
+      return rule.operator === 'is'
+        ? `${col} IN (SELECT value FROM json_each(?))`
+        : `(${col} IS NULL OR ${col} NOT IN (SELECT value FROM json_each(?)))`;
+    }
+
+    if (rule.operator === 'in_list' || rule.operator === 'not_in_list') {
+      const items = String(rule.value ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (items.length === 0) return '1=1';
+      const matched = resolveMatchedRaw(items);
+      if (matched.length === 0) {
+        return rule.operator === 'in_list' ? '1=0' : '1=1';
+      }
+      params.push(JSON.stringify(matched));
+      return rule.operator === 'in_list'
+        ? `${col} IN (SELECT value FROM json_each(?))`
+        : `(${col} IS NULL OR ${col} NOT IN (SELECT value FROM json_each(?)))`;
+    }
+  }
 
   switch (rule.operator) {
     case 'is':

@@ -6,6 +6,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { parseGenres } from './utils/genreParser';
 import {
   AppSettings,
   ArrQueueItem,
@@ -1360,31 +1361,52 @@ export const App: React.FC = () => {
   const baseTrackList = nav.kind === 'playlist' ? playlistTracks : tracks;
 
   const genres = useMemo(() => {
-    const s = new Set<string>();
+    const byKey = new Map<string, string>();
     for (const t of baseTrackList) {
-      if (t.genre) s.add(t.genre);
+      if (!t.genre) continue;
+      for (const g of parseGenres(t.genre)) {
+        const key = g.toLowerCase();
+        if (!byKey.has(key)) byKey.set(key, g);
+      }
     }
-    return ['All', ...Array.from(s).sort()];
+    return ['All', ...Array.from(byKey.values()).sort((a, b) => TRACK_COLLATOR.compare(a, b))];
   }, [baseTrackList]);
+
+  // Fast O(1) raw-genre lookup set for the currently selected parsed genre token.
+  const selectedGenreRawSet = useMemo(() => {
+    if (selectedGenre === 'All') return null;
+    const needle = selectedGenre.toLowerCase();
+    const matched = new Set<string>();
+    const checked = new Set<string>();
+    for (const t of baseTrackList) {
+      const raw = t.genre;
+      if (!raw || checked.has(raw)) continue;
+      checked.add(raw);
+      if (parseGenres(raw).some((g) => g.toLowerCase() === needle)) {
+        matched.add(raw);
+      }
+    }
+    return matched;
+  }, [baseTrackList, selectedGenre]);
 
   const artists = useMemo(() => {
     const s = new Set<string>();
     for (const t of baseTrackList) {
-      if (selectedGenre !== 'All' && t.genre !== selectedGenre) continue;
+      if (selectedGenreRawSet && (!t.genre || !selectedGenreRawSet.has(t.genre))) continue;
       if (t.artist) s.add(t.artist);
     }
     return ['All', ...Array.from(s).sort()];
-  }, [baseTrackList, selectedGenre]);
+  }, [baseTrackList, selectedGenreRawSet]);
 
   const albums = useMemo(() => {
     const s = new Set<string>();
     for (const t of baseTrackList) {
-      if (selectedGenre !== 'All' && t.genre !== selectedGenre) continue;
+      if (selectedGenreRawSet && (!t.genre || !selectedGenreRawSet.has(t.genre))) continue;
       if (selectedArtist !== 'All' && t.artist !== selectedArtist) continue;
       if (t.album) s.add(t.album);
     }
     return ['All', ...Array.from(s).sort()];
-  }, [baseTrackList, selectedGenre, selectedArtist]);
+  }, [baseTrackList, selectedGenreRawSet, selectedArtist]);
 
   // Distinct albums for Cover Flow & Grid View
   const distinctAlbums = useMemo(() => {
@@ -1481,10 +1503,10 @@ export const App: React.FC = () => {
         ? baseTrackList.filter((t) => Boolean(t.local_cache_path && t.local_cache_path.trim()))
         : baseTrackList;
     if (viewMode === 'list') {
-      if (selectedGenre !== 'All' || selectedArtist !== 'All' || selectedAlbum !== 'All') {
+      if (selectedGenreRawSet || selectedArtist !== 'All' || selectedAlbum !== 'All') {
         list = list.filter(
           (t) =>
-            (selectedGenre === 'All' || t.genre === selectedGenre) &&
+            (!selectedGenreRawSet || (Boolean(t.genre) && selectedGenreRawSet.has(t.genre!))) &&
             (selectedArtist === 'All' || t.artist === selectedArtist) &&
             (selectedAlbum === 'All' || t.album === selectedAlbum)
         );
@@ -1520,7 +1542,7 @@ export const App: React.FC = () => {
     });
 
     return sorted;
-  }, [baseTrackList, nav.kind, viewMode, selectedGenre, selectedArtist, selectedAlbum, sortCol, sortAsc, playlistPositionMap]);
+  }, [baseTrackList, nav.kind, viewMode, selectedGenreRawSet, selectedArtist, selectedAlbum, sortCol, sortAsc, playlistPositionMap]);
 
   const handleSortHeader = useCallback(
     (col: keyof TrackRow) => {

@@ -13,6 +13,7 @@ import {
   PlaylistAgent,
 } from '../ai/PlaylistAgent';
 import { formatDuration, invokeRpc, subscribeEvent } from '../bridge';
+import { formatGenresDisplay } from '../utils/genreParser';
 import { SmartRule, SmartRuleGroup, TrackRow } from '../types';
 
 interface AiPlaylistModalProps {
@@ -566,7 +567,7 @@ export const AiPlaylistModal: React.FC<AiPlaylistModalProps> = ({ onClose, onSav
                           <tr key={t.id}>
                             <td style={{ fontWeight: 600 }}>{t.title}</td>
                             <td>{t.artist}</td>
-                            <td>{t.genre}</td>
+                            <td>{formatGenresDisplay(t.genre)}</td>
                             <td style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
                               {formatDuration(t.duration)}
                             </td>

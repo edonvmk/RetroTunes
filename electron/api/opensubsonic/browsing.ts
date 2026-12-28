@@ -1,5 +1,6 @@
 import { TrackRow } from '../../db';
 import { cosineSimilarityUnit, parseSonicFeatures } from '../../sonicAnalyzer';
+import { matchRawGenresForTokens, parseGenres } from '../../genreParser';
 import {
   SubsonicRequestContext,
   sendSubsonicResponse,
@@ -10,6 +11,7 @@ import {
   decodeAlbumId,
   parseNumericTrackId,
   mapTrackToSubsonicSong,
+  mapGenreFields,
   getTracksWithUserStateSql,
 } from './format';
 
@@ -112,7 +114,7 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
           songCount: a.songCount,
           duration: Math.round(a.duration || 0),
           ...(a.year ? { year: a.year } : {}),
-          ...(a.genre ? { genre: a.genre } : {}),
+          ...mapGenreFields(a.genre),
           ...(a.coverTrackId ? { coverArt: String(a.coverTrackId) } : {}),
         })),
       },
@@ -150,7 +152,7 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
         songCount: rows.length,
         duration: Math.round(totalDuration),
         ...(rows[0].year ? { year: rows[0].year } : {}),
-        ...(rows[0].genre ? { genre: rows[0].genre } : {}),
+        ...mapGenreFields(rows[0].genre),
         ...(coverTrack ? { coverArt: String(coverTrack.id) } : {}),
         song: rows.map(mapTrackToSubsonicSong),
       },
@@ -178,13 +180,38 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
   }
 
   if (endpoint === 'getGenres') {
-    const rows = db
+    const rawRows = db
       .prepare(
-        `SELECT genre as value, COUNT(*) as songCount, COUNT(DISTINCT album) as albumCount
+        `SELECT artist, album, genre, COUNT(*) as cnt
          FROM tracks WHERE genre IS NOT NULL AND TRIM(genre) != ''
-         GROUP BY genre ORDER BY songCount DESC`
+         GROUP BY artist, album, genre`
       )
-      .all() as Array<{ value: string; songCount: number; albumCount: number }>;
+      .all() as Array<{ artist: string; album: string; genre: string; cnt: number }>;
+    const buckets = new Map<string, { value: string; songCount: number; albums: Set<string> }>();
+    for (const row of rawRows) {
+      const albumKey = `${row.artist || ''}\0${row.album || ''}`;
+      for (const token of parseGenres(row.genre)) {
+        const key = token.toLowerCase();
+        const existing = buckets.get(key);
+        if (existing) {
+          existing.songCount += row.cnt;
+          existing.albums.add(albumKey);
+        } else {
+          buckets.set(key, {
+            value: token,
+            songCount: row.cnt,
+            albums: new Set([albumKey]),
+          });
+        }
+      }
+    }
+    const rows = Array.from(buckets.values())
+      .map((entry) => ({
+        value: entry.value,
+        songCount: entry.songCount,
+        albumCount: entry.albums.size,
+      }))
+      .sort((a, b) => b.songCount - a.songCount || a.value.localeCompare(b.value));
     sendSubsonicResponse(res, format, { genres: { genre: rows } });
     return true;
   }
@@ -216,8 +243,22 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
       sqlParams.push(fromYear, toYear);
       orderClause = 't.year ASC, t.album COLLATE NOCASE ASC';
     } else if (type === 'byGenre' && genre) {
-      whereClause = 'LOWER(t.genre) = LOWER(?)';
-      sqlParams.push(genre);
+      const candidateRows = db
+        .prepare(
+          `SELECT DISTINCT genre FROM tracks
+           WHERE genre IS NOT NULL AND TRIM(genre) != '' AND genre LIKE ? COLLATE NOCASE`
+        )
+        .all(`%${genre}%`) as Array<{ genre: string }>;
+      const matchedRawGenres = matchRawGenresForTokens(
+        candidateRows.map((r) => r.genre),
+        [genre]
+      );
+      if (matchedRawGenres.length === 0) {
+        whereClause = '1=0';
+      } else {
+        whereClause = 't.genre IN (SELECT value FROM json_each(?))';
+        sqlParams.push(JSON.stringify(matchedRawGenres));
+      }
     } else if (type === 'newest') {
       orderClause = 'MAX(t.date_added) DESC';
     } else if (type === 'frequent') {
@@ -260,7 +301,7 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
       songCount: a.songCount,
       duration: Math.round(a.duration || 0),
       ...(a.year ? { year: a.year } : {}),
-      ...(a.genre ? { genre: a.genre } : {}),
+      ...mapGenreFields(a.genre),
       ...(a.coverTrackId ? { coverArt: String(a.coverTrackId) } : {}),
     }));
 
@@ -330,7 +371,7 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
             songCount: a.songCount,
             duration: Math.round(a.duration || 0),
             ...(a.year ? { year: a.year } : {}),
-            ...(a.genre ? { genre: a.genre } : {}),
+            ...mapGenreFields(a.genre),
             ...(a.coverTrackId ? { coverArt: String(a.coverTrackId) } : {}),
           }))
         : [];
@@ -412,16 +453,40 @@ export function handleBrowsingEndpoint(ctx: SubsonicRequestContext): boolean {
 
     // Fallback to same genre/artist if Sonic DNA vectors aren't analyzed yet
     if (results.length === 0) {
-      results = db
-        .prepare(
-          `${getTracksWithUserStateSql(userId)}
-           WHERE t.id != ? AND (t.artist = ? OR (t.genre != '' AND t.genre = ?))
-           ORDER BY CASE WHEN t.artist = ? THEN 0 ELSE 1 END, t.artist_relative_popularity_score DESC
-           LIMIT ?`
-        )
-        .all(tid, seed.artist, seed.genre || '', seed.artist, count) as Array<
-        TrackRow & { user_loved?: number; user_rating?: number; user_play_count?: number }
-      >;
+      const seedGenres = parseGenres(seed.genre);
+      let matchedRawGenres: string[] = [];
+      if (seedGenres.length > 0) {
+        const distinctRows = db
+          .prepare(`SELECT DISTINCT genre FROM tracks WHERE genre IS NOT NULL AND TRIM(genre) != ''`)
+          .all() as Array<{ genre: string }>;
+        matchedRawGenres = matchRawGenresForTokens(
+          distinctRows.map((r) => r.genre),
+          seedGenres
+        );
+      }
+      if (matchedRawGenres.length > 0) {
+        results = db
+          .prepare(
+            `${getTracksWithUserStateSql(userId)}
+             WHERE t.id != ? AND (t.artist = ? OR t.genre IN (SELECT value FROM json_each(?)))
+             ORDER BY CASE WHEN t.artist = ? THEN 0 ELSE 1 END, t.artist_relative_popularity_score DESC
+             LIMIT ?`
+          )
+          .all(tid, seed.artist, JSON.stringify(matchedRawGenres), seed.artist, count) as Array<
+          TrackRow & { user_loved?: number; user_rating?: number; user_play_count?: number }
+        >;
+      } else {
+        results = db
+          .prepare(
+            `${getTracksWithUserStateSql(userId)}
+             WHERE t.id != ? AND t.artist = ?
+             ORDER BY t.artist_relative_popularity_score DESC
+             LIMIT ?`
+          )
+          .all(tid, seed.artist, count) as Array<
+          TrackRow & { user_loved?: number; user_rating?: number; user_play_count?: number }
+        >;
+      }
     }
 
     const songs = results.map(mapTrackToSubsonicSong);

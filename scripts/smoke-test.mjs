@@ -1281,6 +1281,99 @@ async function main() {
   assert.strictEqual(simRes.sub?.status, 'ok', 'OpenSubsonic getSimilarSongs2 failed');
   assert.ok(Array.isArray(simRes.sub?.similarSongs2?.song), 'Expected similarSongs2.song array');
 
+  // BUG-018: Verify parse-at-boundary genre splitting (;, , | only; ignore /)
+  const rawGenreA = 'Alternative Metal;Rock;rock;R&B/Soul';
+  const rawGenreB = 'Heavy Metal, Rock|Post-Grunge';
+  const coreDbGenre = new Database(path.join(serverDataDir, 'core.sqlite'));
+  const gTrackA = Number(
+    coreDbGenre
+      .prepare(
+        `INSERT INTO tracks (track_uid, title, artist, album, genre, year, duration, remote_nfs_path, metadata_loaded)
+         VALUES ('bug018-a', 'Genre Track A', 'GenreTest Band', 'Multi Genre LP', ?, 2024, 180, '/tmp/bug018_a.flac', 1)`
+      )
+      .run(rawGenreA).lastInsertRowid
+  );
+  const gTrackB = Number(
+    coreDbGenre
+      .prepare(
+        `INSERT INTO tracks (track_uid, title, artist, album, genre, year, duration, remote_nfs_path, metadata_loaded)
+         VALUES ('bug018-b', 'Genre Track B', 'GenreTest Band', 'Multi Genre LP', ?, 2024, 195, '/tmp/bug018_b.flac', 1)`
+      )
+      .run(rawGenreB).lastInsertRowid
+  );
+  coreDbGenre.close();
+
+  const genresRes = await osGet('getGenres');
+  assert.strictEqual(genresRes.sub?.status, 'ok', 'OpenSubsonic getGenres failed');
+  const genreRows = genresRes.sub?.genres?.genre || [];
+  assert.ok(!genreRows.some((g) => g.value.includes(';')), 'getGenres must not emit raw semicolon-joined genres');
+  const rockEntry = genreRows.find((g) => g.value.toLowerCase() === 'rock');
+  assert.ok(rockEntry && rockEntry.songCount >= 2, `Expected Rock songCount >= 2, got ${JSON.stringify(rockEntry)}`);
+  const genreTestAlbumsRes = await osGet('getAlbumList2', '&type=byGenre&genre=Rock&size=50');
+  assert.strictEqual(genreTestAlbumsRes.sub?.status, 'ok', 'getAlbumList2 byGenre failed');
+  const multiAlbum = (genreTestAlbumsRes.sub?.albumList2?.album || []).find((a) => a.name === 'Multi Genre LP');
+  assert.ok(multiAlbum, 'Expected Multi Genre LP in getAlbumList2?type=byGenre&genre=Rock');
+  assert.ok(genreRows.some((g) => g.value === 'R&B/Soul'), 'Expected slash genre R&B/Soul to stay intact');
+  assert.ok(!genreRows.some((g) => g.value === 'R&B' || g.value === 'Soul'), 'Slash must NOT split R&B/Soul');
+  const gSongRes = await osGet('getSong', `&id=${gTrackA}`);
+  assert.strictEqual(gSongRes.sub?.song?.genre, 'Alternative Metal', 'Legacy song.genre must be primary parsed genre');
+  assert.deepStrictEqual(
+    (gSongRes.sub?.song?.genres || []).map((g) => g.name),
+    ['Alternative Metal', 'Rock', 'R&B/Soul'],
+    'OpenSubsonic song.genres must emit deduplicated display-cased parsed genres'
+  );
+
+  // Verify raw tracks.genre in SQLite was NOT mutated
+  const coreDbGenreCheck = new Database(path.join(serverDataDir, 'core.sqlite'), { readonly: true });
+  const rawStoredA = coreDbGenreCheck.prepare('SELECT genre FROM tracks WHERE id = ?').get(gTrackA)?.genre;
+  coreDbGenreCheck.close();
+  assert.strictEqual(rawStoredA, rawGenreA, 'tracks.genre must never be mutated in SQLite');
+
+  // Verify Smart Playlist distinct genre values & token-based is/is_not matching
+  const distinctGenresRes = await rpc(serverUrl, 'playlists:getDistinctFieldValues', ['genre', ''], labelToken);
+  assert.strictEqual(distinctGenresRes.ok, true, 'playlists:getDistinctFieldValues genre failed');
+  assert.ok(Array.isArray(distinctGenresRes.data) && !distinctGenresRes.data.some((g) => g.includes(';')), 'Smart Playlist genre suggestions must be parsed');
+  assert.ok(distinctGenresRes.data.includes('R&B/Soul'), 'Smart Playlist distinct genres must keep R&B/Soul intact');
+
+  const spRockRes = await rpc(
+    serverUrl,
+    'playlists:previewSmart',
+    [{ match: 'ALL', conditions: [{ field: 'genre', operator: 'is', value: 'Rock' }] }, 'tracks', 100, 'most_played'],
+    labelToken
+  );
+  assert.strictEqual(spRockRes.ok, true, 'Smart Playlist preview genre is Rock failed');
+  const spRockIds = (spRockRes.data?.tracks || []).map((t) => t.id);
+  assert.ok(spRockIds.includes(gTrackA) && spRockIds.includes(gTrackB), 'Smart Playlist genre=Rock must match both multi-genre tracks');
+
+  const spNotRnbRes = await rpc(
+    serverUrl,
+    'playlists:previewSmart',
+    [{ match: 'ALL', conditions: [{ field: 'genre', operator: 'is_not', value: 'R&B/Soul' }] }, 'tracks', 100, 'most_played'],
+    labelToken
+  );
+  assert.strictEqual(spNotRnbRes.ok, true, 'Smart Playlist preview genre is_not R&B/Soul failed');
+  const spNotRnbIds = (spNotRnbRes.data?.tracks || []).map((t) => t.id);
+  assert.ok(!spNotRnbIds.includes(gTrackA), 'Smart Playlist genre is_not R&B/Soul must exclude Track A');
+  assert.ok(spNotRnbIds.includes(gTrackB), 'Smart Playlist genre is_not R&B/Soul must include Track B');
+
+  // Verify albumCount for Rock on Multi Genre LP is 1 (not double-counted across raw genre strings)
+  const coreDbCleanG = new Database(path.join(serverDataDir, 'core.sqlite'));
+  const rockOnlyAlbums = coreDbCleanG
+    .prepare(`SELECT COUNT(DISTINCT artist || char(0) || album) as c FROM tracks WHERE id IN (?, ?)`)
+    .get(gTrackA, gTrackB).c;
+  assert.strictEqual(rockOnlyAlbums, 1);
+  // Check exact albumCount via a unique genre only shared by these two tracks across the smoke DB
+  const sharedTagRes = await osGet('getGenres');
+  const rockRowAfter = (sharedTagRes.sub?.genres?.genre || []).find((g) => g.value.toLowerCase() === 'rock');
+  const expectedRockAlbums = coreDbCleanG
+    .prepare(`SELECT DISTINCT artist, album, genre FROM tracks WHERE genre IS NOT NULL AND TRIM(genre) != ''`)
+    .all()
+    .filter((r) => String(r.genre).split(/[;,|]+/).some((p) => p.trim().toLowerCase() === 'rock'));
+  const uniqueExpectedRockAlbums = new Set(expectedRockAlbums.map((r) => `${r.artist}\0${r.album}`)).size;
+  assert.strictEqual(rockRowAfter?.albumCount, uniqueExpectedRockAlbums, 'getGenres albumCount must not double-count multi-genre albums');
+  coreDbCleanG.prepare('DELETE FROM tracks WHERE id IN (?, ?)').run(gTrackA, gTrackB);
+  coreDbCleanG.close();
+
   // Revoke key -> immediate Subsonic error 40
   const revokeRes = await rpc(serverUrl, 'apikeys:revokeMine', [mintedKeyId], labelToken);
   assert.strictEqual(revokeRes.ok, true, 'apikeys:revokeMine failed');

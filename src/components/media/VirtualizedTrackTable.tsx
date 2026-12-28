@@ -1,6 +1,7 @@
 ﻿import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { PlaylistRow, TrackRow, VideoRow } from '../../types';
 import { formatDuration, invokeRpc } from '../../bridge';
+import { formatGenresDisplay } from '../../utils/genreParser';
 import type { TableColumnConfig } from './tableColumns';
 import { SonicDnaBadge } from './cells/SonicDnaBadge';
 import { EGeniusScoreBadge } from './cells/EGeniusScoreBadge';
@@ -241,7 +242,7 @@ const TrackTableRow: React.FC<TrackTableRowProps> = React.memo(
             case 'album':
               return <td key={col.id}>{track.album}</td>;
             case 'genre':
-              return <td key={col.id}>{track.genre}</td>;
+              return <td key={col.id}>{formatGenresDisplay(track.genre)}</td>;
             case 'year':
               return (
                 <td key={col.id} style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>

@@ -262,7 +262,11 @@ export const DownloadsQueueView: React.FC<{
             ) : (
               queue.map((item) => {
                 const typeLabel = getMediaTypeLabel(item.service);
-                const clampedPct = Math.max(0, Math.min(100, item.progressPercent));
+                const rawPct = Number(item.progressPercent);
+                const clampedPct = Number.isFinite(rawPct)
+                  ? Math.max(0, Math.min(100, rawPct))
+                  : 0;
+                const displayPct = Math.round(clampedPct);
                 return (
                   <tr key={item.id}>
                     <td>
@@ -271,8 +275,8 @@ export const DownloadsQueueView: React.FC<{
                     <td style={{ fontWeight: 600 }}>{item.title}</td>
                     <td>{item.status}</td>
                     <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        <div className="aqua-progress-track" style={{ flex: 1, minWidth: 60 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingRight: 4 }}>
+                        <div className="aqua-progress-track" style={{ flex: 1, minWidth: 68 }}>
                           <div
                             className="aqua-progress-fill"
                             style={{ width: `${clampedPct}%` }}
@@ -282,13 +286,14 @@ export const DownloadsQueueView: React.FC<{
                           style={{
                             fontSize: 10.5,
                             fontFamily: 'var(--font-mono)',
-                            minWidth: 38,
+                            fontVariantNumeric: 'tabular-nums',
+                            minWidth: 42,
                             textAlign: 'right',
                             flexShrink: 0,
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {item.progressPercent}%
+                          {displayPct}%
                         </span>
                       </div>
                     </td>

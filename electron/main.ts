@@ -1,6 +1,8 @@
 import { app, BrowserWindow, crashReporter, ipcMain, dialog, Menu, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import { emitRendererEvent, getAppDataPath, openExternalUrl } from './runtimeBus';
 import { initDatabase, closeAllDatabases } from './db';
 import {
@@ -214,6 +216,136 @@ function registerAllHandlers() {
     if (res.canceled || res.filePaths.length === 0) return [];
     return res.filePaths;
   });
+  registerChannel(
+    'upload:stageLocalFilesToRemote',
+    async (localPaths: string[]): Promise<{ ok: boolean; filePaths: string[]; error?: string }> => {
+      const files = Array.isArray(localPaths) ? localPaths.filter((p) => typeof p === 'string' && p.trim()) : [];
+      if (files.length === 0) {
+        return { ok: false, filePaths: [], error: 'No local files selected for upload.' };
+      }
+      const remoteUrl = resolveEffectiveRemoteServerUrl();
+      if (!remoteUrl) {
+        return { ok: false, filePaths: [], error: 'No remote rTunes-Server URL is configured.' };
+      }
+      const token = resolveEffectiveRemoteServerToken();
+      const targetEndpoint = new URL('/api/upload-files', remoteUrl.endsWith('/') ? remoteUrl : `${remoteUrl}/`);
+      const transport = targetEndpoint.protocol === 'https:' ? https : http;
+
+      // Sum total bytes upfront so multi-GB files report accurate overall progress.
+      let totalBytes = 0;
+      const stats: { filePath: string; size: number; baseName: string }[] = [];
+      for (const fp of files) {
+        if (!fs.existsSync(fp)) {
+          return { ok: false, filePaths: [], error: `Local file not found: ${fp}` };
+        }
+        const st = fs.statSync(fp);
+        stats.push({ filePath: fp, size: st.size, baseName: path.basename(fp) });
+        totalBytes += st.size;
+      }
+
+      const collectedServerPaths: string[] = [];
+      let uploadedBeforeCurrent = 0;
+
+      for (let i = 0; i < stats.length; i++) {
+        const entry = stats[i];
+        emitRendererEvent('upload:stageProgress', {
+          currentFile: entry.baseName,
+          fileIndex: i + 1,
+          totalFiles: stats.length,
+          percent: totalBytes > 0 ? Math.min(99, Math.round((uploadedBeforeCurrent / totalBytes) * 100)) : 0,
+        });
+
+        try {
+          const serverPaths = await new Promise<string[]>((resolve, reject) => {
+            const headers: Record<string, string | number> = {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': entry.size,
+              'X-File-Name': encodeURIComponent(entry.baseName),
+            };
+            if (token) {
+              headers.Authorization = `Bearer ${token}`;
+            }
+            const req = transport.request(
+              targetEndpoint,
+              { method: 'POST', headers, timeout: 0 },
+              (res) => {
+                let rawBody = '';
+                res.setEncoding('utf8');
+                res.on('data', (chunk) => {
+                  rawBody += chunk;
+                });
+                res.on('end', () => {
+                  let parsed: { ok?: boolean; filePaths?: string[]; error?: string } | null = null;
+                  try {
+                    parsed = JSON.parse(rawBody || '{}');
+                  } catch {
+                    parsed = null;
+                  }
+                  const status = res.statusCode || 0;
+                  if (status >= 200 && status < 300 && parsed?.ok && Array.isArray(parsed.filePaths)) {
+                    resolve(parsed.filePaths);
+                  } else {
+                    reject(
+                      new Error(
+                        parsed?.error || `Remote upload failed for ${entry.baseName} (HTTP ${status || 'ERR'}).`
+                      )
+                    );
+                  }
+                });
+              }
+            );
+            req.on('error', reject);
+
+            let sentForFile = 0;
+            let lastEmitAt = 0;
+            const rs = fs.createReadStream(entry.filePath);
+            rs.on('error', (err) => {
+              req.destroy(err);
+              reject(err);
+            });
+            rs.on('data', (chunk) => {
+              sentForFile += chunk.length;
+              const now = Date.now();
+              if (now - lastEmitAt >= 150) {
+                lastEmitAt = now;
+                const overall = uploadedBeforeCurrent + sentForFile;
+                const percent = totalBytes > 0 ? Math.min(99, Math.round((overall / totalBytes) * 100)) : 0;
+                emitRendererEvent('upload:stageProgress', {
+                  currentFile: entry.baseName,
+                  fileIndex: i + 1,
+                  totalFiles: stats.length,
+                  percent,
+                });
+              }
+            });
+            rs.pipe(req);
+          });
+
+          collectedServerPaths.push(...serverPaths);
+          uploadedBeforeCurrent += entry.size;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error('LIBRARY', `Remote desktop upload staging failed for ${entry.baseName}`, { error: message }, undefined, 'import');
+          return { ok: false, filePaths: [], error: message };
+        }
+      }
+
+      emitRendererEvent('upload:stageProgress', {
+        currentFile: stats[stats.length - 1]?.baseName || '',
+        fileIndex: stats.length,
+        totalFiles: stats.length,
+        percent: 100,
+      });
+      logger.info(
+        'LIBRARY',
+        `Streamed ${stats.length} local file(s) to remote server staging`,
+        { count: stats.length, totalBytes, remoteUrl },
+        undefined,
+        'import'
+      );
+      return { ok: true, filePaths: collectedServerPaths };
+    }
+  );
   registerChannel('shell:showItemInFolder', (targetPath?: string) => {
     if (!targetPath || typeof targetPath !== 'string') {
       return { ok: false, error: 'No file path available for this item.' };

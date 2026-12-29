@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
   SmartField,
@@ -18,6 +18,15 @@ interface AutocompleteValueInputProps {
   onChange: (nextVal: string) => void;
 }
 
+/**
+ * Autocomplete input for Smart Playlist rule values.
+ * Loads the complete A–Z genre list once for `genre` / `artist_scene_affinity` so every
+ * parsed genre is browsable and filters instantaneously client-side without truncation;
+ * non-genre columns use debounced server-side search bounded by SQL `LIMIT`.
+ *
+ * @calledBy RuleRow
+ * @calls invokeRpc
+ */
 const AutocompleteValueInput: React.FC<AutocompleteValueInputProps> = ({
   field,
   value,
@@ -29,24 +38,35 @@ const AutocompleteValueInput: React.FC<AutocompleteValueInputProps> = ({
   const [options, setOptions] = useState<string[]>([]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const strVal = String(value ?? '');
+  const isFullListField = field === 'genre' || field === 'artist_scene_affinity';
+  const rpcQuery = isFullListField ? '' : strVal;
+
+  useEffect(() => {
+    setOptions([]);
+  }, [field]);
 
   useEffect(() => {
     let cancelled = false;
+    const delayMs = isFullListField ? 0 : 90;
     const timer = setTimeout(async () => {
       try {
-        const list = await invokeRpc<string[]>('playlists:getDistinctFieldValues', field, strVal);
+        const list = await invokeRpc<string[]>(
+          'playlists:getDistinctFieldValues',
+          field,
+          rpcQuery
+        );
         if (!cancelled && Array.isArray(list)) {
           setOptions(list);
         }
       } catch {
         // ignore autocomplete errors
       }
-    }, 90);
+    }, delayMs);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [field, strVal]);
+  }, [field, isFullListField, rpcQuery]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -58,9 +78,15 @@ const AutocompleteValueInput: React.FC<AutocompleteValueInputProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  const filtered = options.filter((opt) =>
-    !strVal.trim() ? true : opt.toLowerCase().includes(strVal.trim().toLowerCase())
+  const trimmedLower = strVal.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      !trimmedLower
+        ? options
+        : options.filter((opt) => opt.toLowerCase().includes(trimmedLower)),
+    [options, trimmedLower]
   );
+  const visibleOptions = isFullListField ? filtered : filtered.slice(0, 120);
 
   return (
     <div ref={containerRef} style={{ position: 'relative', flex: 1, minWidth: 120 }}>
@@ -71,19 +97,23 @@ const AutocompleteValueInput: React.FC<AutocompleteValueInputProps> = ({
         value={strVal}
         placeholder={placeholder}
         onFocus={() => setOpen(true)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') setOpen(false);
+        }}
         onChange={(e) => {
           onChange(e.target.value);
           setOpen(true);
         }}
       />
-      {open && filtered.length > 0 && (
+      {open && visibleOptions.length > 0 && (
         <div
+          role="listbox"
           style={{
             position: 'absolute',
             top: 'calc(100% + 2px)',
             left: 0,
             right: 0,
-            maxHeight: 190,
+            maxHeight: 220,
             overflowY: 'auto',
             background: '#ffffff',
             border: '1px solid #94a3b8',
@@ -92,27 +122,35 @@ const AutocompleteValueInput: React.FC<AutocompleteValueInputProps> = ({
             zIndex: 60,
           }}
         >
-          {filtered.slice(0, 80).map((item) => (
-            <div
-              key={item}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                onChange(item);
-                setOpen(false);
-              }}
-              style={{
-                padding: '4px 9px',
-                fontSize: 11.5,
-                cursor: 'pointer',
-                color: '#1e293b',
-                borderBottom: '1px solid #f1f5f9',
-                background:
-                  item.toLowerCase() === strVal.trim().toLowerCase() ? '#dbeafe' : 'transparent',
-              }}
-            >
-              {item}
-            </div>
-          ))}
+          {visibleOptions.map((item) => {
+            const isSelected = item.toLowerCase() === trimmedLower;
+            return (
+              <div
+                key={item}
+                role="option"
+                aria-selected={isSelected}
+                title={item}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onChange(item);
+                  setOpen(false);
+                }}
+                style={{
+                  padding: '4px 9px',
+                  fontSize: 11.5,
+                  cursor: 'pointer',
+                  color: '#1e293b',
+                  borderBottom: '1px solid #f1f5f9',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  background: isSelected ? '#dbeafe' : 'transparent',
+                }}
+              >
+                {item}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

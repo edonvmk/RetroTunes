@@ -12,10 +12,12 @@ You are the **Swarm Coordinator** for **RetroTunes (`rTunes`)**. Parallel coding
 Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. When this skill is invoked (e.g. `/retrotunes-swarm-orchestrator` or "run the swarm"), that counts as an explicit swarm request, so use the native **`swarm`** tool:
 
 1. `swarm` → `title`: short name for the Pass (e.g. `ACB-PASS 2 Wiring Repair`).
-2. For each worker, `swarm` → `add` with `name` (`eng-10`, `eng-14`, `producer`, ...), the full brief (engine, tickets, exclusive file lock, forbidden files, peer contacts, return report) and `workspace: "share"` for workers that edit files. `producer` is read-only, so leave it on `inherit`.
-3. Load the `swarm_pane` skill and write `plan.json` after the workers are added (goal, per-worker tasks, threads grouped by outcome). Rewrite it whenever workers are added or work moves.
+2. **Check `swarm` → `status` first to reuse existing workers:** For any Engine (`eng-10`, `eng-14`, ...) or `producer` already in `waiting` or `stopped`, **do NOT call `add`** — post its new Pass brief on the board with `@<name>` (and for a reused `workspace: "share"` worker, sync/reset its worktree to the latest `dev` commit first once prior edits are merged). Only call `swarm` → `add` when no live worker exists for that role (or after retiring a bloated one), using `workspace: "share"` for workers that edit files and `inherit` for read-only `producer`.
+3. Load the `swarm_pane` skill and write `plan.json` after the workers are assigned/added (goal, per-worker tasks, threads grouped by outcome). Rewrite it whenever workers are added, retired, or work moves.
 4. Peers message each other by roster name (`send_message` / board `@eng-##`). The Coordinator relays `USER_QUESTION`s via `ask_question`.
-5. Use `swarm` → `status` to monitor. Never `kill` a worker before its `share` workspace is merged. Call `kill` only after its work is integrated.
+5. **Reuse by Default, Kill Only on Context Bloat or Retirement:** Use `swarm` → `status` to monitor and `swarm` → `model` to switch models (never `kill` + `add`). After a worker's `share` workspace is merged, **leave it in `waiting`** (idle workers cost zero tokens) so the next Pass can reuse it. **Never `kill` a worker before its `share` workspace is merged.** Call `swarm` → `kill` **only** when:
+   - **Context bloat:** the worker has run several heavy Passes (e.g., ~3–4+ Passes), hit context compaction, or shows slow/repetitive/stale-context replies — merge its work, `kill` it, and spawn a fresh replacement on the next Pass.
+   - **One-off worker:** a temporary non-engine role that will not be needed again.
 6. Fall back to `invoke_subagent` only for one-off read-only research outside a swarm.
 
 ## Swarm Decomposition Rules
@@ -47,6 +49,7 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
 
 3. **Active Cross-Engine Communication Protocol:**
    - **Talk before assuming.** Whenever an Engine worker needs a change, new RPC channel, payload field, SQLite column, event name, or UI prop owned by **another Engine**, it must **message that Engine worker directly** (via `send_message` or `@eng-##` on the shared swarm board) to agree on the exact contract before implementing.
+   - **Ask on the board before duplicating code:** If a worker suspects a helper, query, parser, or UI component may already exist in another Engine, **post a quick `@eng-##` check on the board** before writing a new one. If **no worker is spawned** for that Engine, the worker is **free to read/grep that Engine's files directly (read-only)** to locate and reuse the existing code instead of reinventing it.
    - **Never silently work around another Engine's bug or missing field** with local hacks, optional `= () => {}` no-op fallbacks, or duplicate helpers.
    - **Broadcast breaking contract changes immediately:** If an Engine worker renames, narrows, or changes the return shape of an exported function, event, or RPC channel, it must notify all consuming Engine workers and the Coordinator right away so nothing gets disconnected (preventing `ACB-002`-style silent regressions).
    - When cross-engine disagreement or scope creep arises, **escalate to the Coordinator** (for technical/architectural trade-offs) and **`producer`** (for UX/product-feel trade-offs).
@@ -62,13 +65,14 @@ Workers launched with `invoke_subagent` do **not** show up in the `/swarm` UI. W
 
 6. **Bounded Worker Discipline & QA Stop-Gate:**
    - Engine workers execute strictly within their Engine's `code_files` and `## Out of Scope / Do Not Touch` guardrails, include JSDoc (`@calledBy` / `@calls`) and canonical `electron/logger.ts` tags, and **do NOT commit to git or alter Obsidian vault statuses directly**.
+   - **Concise, On-Track Code Comments:** Comment non-obvious logic, edge-case guards, and cross-engine handoffs more consistently—keep comments **short and high-signal** (brief 1-liners explaining *why*, never verbose essays) so code stays readable without wasting tokens.
    - Only the **Coordinator** runs final `git diff --stat`, `typecheck`, `build:server`, `vite build`, `test:smoke`, commits to `dev`, and closes out the Pass per Rule 9 (moves the `Pass` note to `08_Completed/PASSES/`, sets linked `FEAT-###`/`BUG-###` notes to `status: in-testing` and leaves them in place until QA sign-off).
 
 7. **Local Model Worker Offloading (Optional Hybrid Swarm):**
    - For high-volume, single-file mechanical tasks (such as JSDoc & call-graph comment sweeps across independent files), the Coordinator may delegate per-file annotation to a local Ollama worker (`qwen3-coder:30b` or `gemma4:12b` at `http://localhost:11434/v1`) and validate each file via `npx tsc --noEmit`.
 
 8. **Quick Duplicate-Code & CSS Reuse Check (New Code Only):**
-   - **Targeted New-Code Deduplication (No Full-Repo / Full-DB Scans):** Applies **only to newly written code**. Whenever a new helper, utility, or call looks familiar, do a quick targeted lookup (`grep` in the relevant `electron/` or `src/` directory) and reuse existing helpers instead of adding redundant implementations.
+   - **Targeted New-Code Deduplication (No Full-Repo / Full-DB Scans):** Applies **only to newly written code**. Whenever a new helper, utility, or call looks familiar, post a quick check on the board (`@eng-##` if that Engine is active) or read/grep the other Engine's directory directly (read-only) if no worker is spawned for it, and reuse existing helpers instead of adding redundant implementations.
    - **Coordinator CSS Reuse Check (`src/styles/rtunes.css` & `AquaPrimitives.tsx`):** Verify during integration that new UI code reuses existing classes in `src/styles/rtunes.css` and components in `src/components/AquaPrimitives.tsx`.
 
 9. **Close Out the Pass (Coordinator, Required When the Swarm Finishes):**

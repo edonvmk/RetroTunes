@@ -84,14 +84,22 @@ export interface SmartRuleGroup {
 /**
  * Returns distinct autocomplete suggestions for any dynamically introspected `tracks` column
  * or the virtual `artist_scene_affinity` genre matrix field.
- * @calledBy electron/rpcHandlers.ts
- * @calls listAllMatrixGenres, getCoreDb, getTrackSchemaMap
+ *
+ * Returns all matching parsed genres sorted A–Z for `genre` and `artist_scene_affinity`
+ * (no arbitrary 200/500 cap); non-genre columns remain SQL-bounded (`LIMIT 200`/`500`).
+ *
+ * @param field - Track schema column name or `'artist_scene_affinity'`.
+ * @param search - Optional case-insensitive substring filter.
+ * @returns Sorted list of distinct suggestion strings.
+ * @calledBy electron/rpc/egenius.ts
+ * @calls listAllMatrixGenres, getCoreDb, getTrackSchemaMap, parseGenres
  */
 export function getDistinctSmartFieldValues(field: SmartField, search = ''): string[] {
   if (field === 'artist_scene_affinity') {
     const q = search.trim().toLowerCase();
     const all = listAllMatrixGenres();
-    return (q ? all.filter((g) => g.toLowerCase().includes(q)) : all).slice(0, 200);
+    const matched = q ? all.filter((g) => g.toLowerCase().includes(q)) : all;
+    return matched.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
   }
   const db = getCoreDb();
   const schemaMap = getTrackSchemaMap(db);
@@ -126,9 +134,9 @@ export function getDistinctSmartFieldValues(field: SmartField, search = ''): str
           if (!seen.has(key)) seen.set(key, token);
         }
       }
-      return Array.from(seen.values())
-        .sort((a, b) => a.localeCompare(b))
-        .slice(0, q ? 200 : 500);
+      return Array.from(seen.values()).sort((a, b) =>
+        a.localeCompare(b, undefined, { sensitivity: 'base' })
+      );
     } catch (err) {
       logger.warn(
         'PLAYBACK',

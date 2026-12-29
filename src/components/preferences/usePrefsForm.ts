@@ -61,6 +61,36 @@ export interface PreferencesModalProps {
   initialTab?: PreferencesTabId;
 }
 
+const ALL_API_KEY_SETTINGS_KEYS: (keyof AppSettings)[] = [
+  'listenbrainzToken',
+  'listenbrainzUsername',
+  'lastfmApiKey',
+  'theAudioDbApiKey',
+  'lrclibAppId',
+  'lrclibApiKey',
+  'lidarrUrl',
+  'lidarrApiKey',
+  'lidarrQualityProfileId',
+  'lidarrMetadataProfileId',
+  'lidarrRootFolderPath',
+  'radarrUrl',
+  'radarrApiKey',
+  'radarrQualityProfileId',
+  'radarrRootFolderPath',
+  'sonarrUrl',
+  'sonarrApiKey',
+  'sonarrQualityProfileId',
+  'sonarrRootFolderPath',
+  'chaptarrUrl',
+  'chaptarrApiKey',
+  'audiobookshelfUrl',
+  'audiobookshelfToken',
+  'immichUrl',
+  'immichApiKey',
+  'tmdbApiKey',
+  'tvdbApiKey',
+];
+
 const API_SETTINGS_KEYS: (keyof AppSettings)[] = [
   'listenbrainzToken',
   'listenbrainzUsername',
@@ -156,6 +186,8 @@ export function usePrefsForm({
   const [binaryStatus, setBinaryStatus] = useState<any>(null);
   const [checkingBinaries, setCheckingBinaries] = useState(false);
   const [form, setForm] = useState<AppSettings>({ ...settings });
+  const formDirtyRef = React.useRef(false);
+  const [settingsSaveSeq, setSettingsSaveSeq] = useState(0);
   const [saving, setSaving] = useState(false);
   const [testingTarget, setTestingTarget] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({});
@@ -291,8 +323,19 @@ export function usePrefsForm({
     }
   }, [initialRuntimeInfo]);
 
+  const hasElectronBridge = Boolean(window.rtunesElectron?.invoke);
+  const isRuntimePendingInWebUi = !runtimeInfo && !hasElectronBridge;
+  // In Headless/Docker Web UI, never fall back to `'client'` when `runtimeInfo` is still
+  // loading or unlocked; otherwise `Server & System` (and its Metadata subtab) disappears.
   const effectiveAppMode: AppProfile = runtimeInfo?.isModeLocked
     ? runtimeInfo.appMode
+    : !hasElectronBridge &&
+      isServerContext &&
+      form.appMode !== 'desktop-server' &&
+      form.appMode !== 'headless-server'
+    ? runtimeInfo?.isServerRole
+      ? runtimeInfo.appMode
+      : 'headless-server'
     : form.appMode || 'client';
   const prefsMode = resolvePreferencesMode(effectiveAppMode, form.clientSource || 'local');
   const isServerRole = prefsMode === 'desktop-server' || prefsMode === 'headless-server';
@@ -300,9 +343,7 @@ export function usePrefsForm({
   const isClientRole = !isServerRole;
   const isRemoteClient = prefsMode === 'remote-client';
   const isDockerMode = Boolean(runtimeInfo?.isDocker);
-  const isRuntimePendingInWebUi = !runtimeInfo && !window.rtunesElectron?.invoke;
   const isProfileLocked = runtimeInfo ? runtimeInfo.isModeLocked : isRuntimePendingInWebUi;
-  const hasElectronBridge = Boolean(window.rtunesElectron?.invoke);
 
   const perms = effectivePermissions || DEFAULT_LOCAL_OWNER_PERMISSIONS;
   const canManageUac = Boolean(callerMe?.isSuperAdmin || perms.manageUac >= 1);
@@ -444,6 +485,17 @@ export function usePrefsForm({
     invokeRpc<RuntimeModeInfo>('system:runtimeInfo')
       .then((rt) => setRuntimeInfo(rt))
       .catch(() => {});
+    // In Web UI (no Electron bridge), refresh live server settings on modal open so
+    // server-side fields (including metadata freshness) never lag behind startup state.
+    if (!window.rtunesElectron?.invoke) {
+      invokeRpc<AppSettings>('settings:get')
+        .then((freshCfg) => {
+          if (freshCfg && typeof freshCfg === 'object' && !formDirtyRef.current) {
+            setForm({ ...freshCfg, localPinPlaintext: '' });
+          }
+        })
+        .catch(() => {});
+    }
     invokeRpc<boolean>('devices:getAutoOpenOnMtp')
       .then((v) => setAutoOpenOnMtp(Boolean(v)))
       .catch(() => {});
@@ -583,6 +635,7 @@ export function usePrefsForm({
   ]);
 
   const updateField = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
+    formDirtyRef.current = true;
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
@@ -621,6 +674,7 @@ export function usePrefsForm({
       setRemoteHostDirty(true);
       return;
     }
+    formDirtyRef.current = true;
     setForm((prev) => ({
       ...prev,
       serverSidebarVisibility: {
@@ -644,6 +698,17 @@ export function usePrefsForm({
     };
     delete payload.remoteServerToken;
     delete payload.smartPlaylistVisibleFields;
+    // Avoid sending fields the caller lacks RBAC permission to mutate in server Web UI.
+    if (isServerContext && !canManageApiKeys) {
+      for (const key of ALL_API_KEY_SETTINGS_KEYS) {
+        delete payload[key];
+      }
+    }
+    if (isServerContext && !canManageServerSettings) {
+      for (const key of SERVER_HOST_SETTINGS_KEYS) {
+        delete payload[key];
+      }
+    }
     return payload;
   };
 
@@ -815,7 +880,9 @@ export function usePrefsForm({
     setSaving(true);
     try {
       const updated = await invokeRpc<AppSettings>('settings:save', sanitizeFormForSave(form));
+      formDirtyRef.current = false;
       setForm({ ...updated, localPinPlaintext: '' });
+      setSettingsSaveSeq((seq) => seq + 1);
       const normalizedSavedUrl = normalizeServerUrl(updated.dockerServerUrl);
       if (
         (updated.appMode === 'client' || updated.appMode === 'headless-client') &&
@@ -877,6 +944,7 @@ export function usePrefsForm({
           setRemoteServerForm({ ...savedRemote, localPinPlaintext: '' });
           setRemoteApiDirty(false);
           setRemoteHostDirty(false);
+          setSettingsSaveSeq((seq) => seq + 1);
           setStatusBanner(
             `Local preferences and connected server settings saved (${credentialStoreLabel}).`
           );
@@ -923,6 +991,7 @@ export function usePrefsForm({
     setCheckingBinaries,
     form,
     setForm,
+    settingsSaveSeq,
     saving,
     setSaving,
     testingTarget,

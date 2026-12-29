@@ -5,6 +5,7 @@ import http from 'http';
 import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import {
   initDatabase,
   closeAllDatabases,
@@ -277,16 +278,68 @@ function readJsonBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+/**
+ * Produces a log-safe snapshot of incoming HTTP headers with auth/cookie/secret
+ * values redacted so credentials are never written to diagnostic logs.
+ *
+ * @param headers Incoming Node HTTP request headers.
+ * @returns Plain header map with sensitive fields replaced by `[REDACTED]`.
+ * @calledBy startUnifiedHttpServer (`handleRequest`)
+ * @calls Object.entries
+ */
+function redactRequestHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    const rawVal = Array.isArray(value) ? value.join(', ') : String(value ?? '');
+    if (
+      lower === 'authorization' ||
+      lower === 'cookie' ||
+      lower === 'set-cookie' ||
+      lower === 'proxy-authorization' ||
+      lower.includes('token') ||
+      lower.includes('secret') ||
+      lower.includes('key') ||
+      lower.includes('password') ||
+      lower.includes('auth')
+    ) {
+      out[key] = rawVal ? '[REDACTED]' : '';
+    } else {
+      out[key] = rawVal.slice(0, 200);
+    }
+  }
+  return out;
+}
+
+/**
+ * Stages uploaded media files from either `multipart/form-data` (Web UI) or raw
+ * binary HTTP streaming with `x-file-name` header (Desktop Remote Client, safe
+ * for multi-GB `.mkv` transfers without buffering in RAM).
+ *
+ * @param req Incoming HTTP POST request to `/api/upload-files`.
+ * @param res Outgoing HTTP response returning `{ ok: true, filePaths }`.
+ * @returns Promise resolved once files are staged and response is written.
+ * @calledBy startUnifiedHttpServer (`handleRequest`)
+ * @calls pipeline, fsp.mkdir, fsp.writeFile, fsp.rm, logger.info
+ */
 async function handleFileUploadRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse
 ): Promise<void> {
-  const stagingDir = path.join(getAppDataPath(), 'staging', String(Date.now()));
+  req.setTimeout(0);
+  res.setTimeout(0);
+
+  const startedAt = Date.now();
+  const batchId = `${startedAt}-${crypto.randomBytes(4).toString('hex')}`;
+  const stagingDir = path.join(getAppDataPath(), 'staging', batchId);
   await fsp.mkdir(stagingDir, { recursive: true });
   const filePaths: string[] = [];
+  let totalBytes = 0;
 
   const contentType = String(req.headers['content-type'] || '');
-  if (contentType.includes('multipart/form-data')) {
+  const isMultipart = contentType.includes('multipart/form-data');
+
+  if (isMultipart) {
     const webReq = new Request('http://localhost/api/upload-files', {
       method: 'POST',
       headers: req.headers as Record<string, string>,
@@ -296,30 +349,52 @@ async function handleFileUploadRequest(
     const form = await webReq.formData();
     for (const [, value] of form.entries()) {
       if (typeof value === 'string') continue;
-      const safeName = path.basename(value.name || 'upload.bin').replace(/[/\\?%*:|"<>]/g, '_');
+      const safeName =
+        path.basename(value.name || 'upload.bin').replace(/[/\\?%*:|"<>]/g, '_').trim() ||
+        'upload.bin';
       const destPath = path.join(stagingDir, safeName);
       const buf = Buffer.from(await value.arrayBuffer());
       await fsp.writeFile(destPath, buf);
+      totalBytes += buf.byteLength;
       filePaths.push(destPath);
     }
   } else {
-    const rawName = String(req.headers['x-file-name'] || 'upload.bin');
-    const safeName = path.basename(rawName).replace(/[/\\?%*:|"<>]/g, '_');
+    const rawHeader = Array.isArray(req.headers['x-file-name'])
+      ? req.headers['x-file-name'][0]
+      : req.headers['x-file-name'];
+    let decodedName = String(rawHeader || 'upload.bin');
+    try {
+      decodedName = decodeURIComponent(decodedName);
+    } catch {
+      // Fallback to raw header when filename contains unencoded '%' characters.
+    }
+    const safeName =
+      path.basename(decodedName).replace(/[/\\?%*:|"<>]/g, '_').trim() || 'upload.bin';
     const destPath = path.join(stagingDir, safeName);
-    await new Promise<void>((resolve, reject) => {
-      const ws = fs.createWriteStream(destPath);
-      req.pipe(ws);
-      ws.on('finish', () => resolve());
-      ws.on('error', reject);
-      req.on('error', reject);
-    });
-    filePaths.push(destPath);
+    const ws = fs.createWriteStream(destPath);
+    try {
+      await pipeline(req, ws);
+      totalBytes = ws.bytesWritten;
+      filePaths.push(destPath);
+    } catch (err) {
+      await fsp.rm(destPath, { force: true }).catch(() => {});
+      await fsp.rmdir(stagingDir).catch(() => {});
+      throw err;
+    }
   }
 
-  logger.info('LIBRARY', `Staged ${filePaths.length} uploaded file(s) via HTTP upload endpoint`, {
-    stagingDir,
-    files: filePaths.map((p) => path.basename(p)),
-  }, undefined, 'import');
+  logger.info(
+    'LIBRARY',
+    `Staged ${filePaths.length} uploaded file(s) via HTTP upload endpoint`,
+    {
+      mode: isMultipart ? 'multipart' : 'raw-stream',
+      stagingDir,
+      files: filePaths.map((p) => path.basename(p)),
+      bytesWritten: totalBytes,
+    },
+    Date.now() - startedAt,
+    'import'
+  );
 
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ ok: true, filePaths }));
@@ -334,7 +409,14 @@ function serveStaticAsset(reqPath: string, distDir: string, res: http.ServerResp
   }
   if (!fs.existsSync(target)) return false;
   const ext = path.extname(target).toLowerCase();
-  res.writeHead(200, { 'Content-Type': STATIC_MIME[ext] || 'application/octet-stream' });
+  const headers: Record<string, string> = {
+    'Content-Type': STATIC_MIME[ext] || 'application/octet-stream',
+  };
+  if (ext === '.html') {
+    // Prevent browsers from caching stale index.html across Docker rebuilds.
+    headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+  }
+  res.writeHead(200, headers);
   fs.createReadStream(target).pipe(res);
   return true;
 }
@@ -354,6 +436,15 @@ function resolveStaticDistDir(): string {
   return path.resolve(getAppPath(), 'dist');
 }
 
+/**
+ * Starts the unified RetroTunes HTTP server (Web UI, `/rpc`, `/api/*`, `/events`,
+ * OpenSubsonic `/rest/*`, and optional media streaming / split API listener).
+ *
+ * @param options Listener bind address, RPC registry, static UI, media mount, and auth gate config.
+ * @returns Promise resolving to the bound `http.Server` instance(s) and port(s).
+ * @calledBy bootHeadlessServer, startEmbeddedLanServer (electron/main.ts)
+ * @calls resolveRequestCaller, handleFileUploadRequest, handleMediaHttpRequest, handleOpenSubsonicRequest
+ */
 export function startUnifiedHttpServer(
   options: UnifiedHttpServerOptions
 ): Promise<{ server: http.Server; port: number; apiServer?: http.Server; apiPort?: number }> {
@@ -372,7 +463,14 @@ export function startUnifiedHttpServer(
     res: http.ServerResponse,
     apiOnly = false
   ): Promise<void> => {
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (reqOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
+      } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+      }
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, Authorization');
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -399,13 +497,17 @@ export function startUnifiedHttpServer(
                 ? '***REDACTED***'
                 : v;
           });
-          logger.info(
+          const status = res.statusCode;
+          const level = status >= 500 ? 'ERROR' : status >= 400 ? 'WARN' : 'INFO';
+          logger.log(
+            level,
             'API',
-            `${req.method || 'GET'} ${reqPath} -> ${res.statusCode}`,
+            `${req.method || 'GET'} ${reqPath} -> ${status}`,
             {
-              ip: String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(),
+              ip: getClientIp(req),
               userAgent: String(req.headers['user-agent'] || '').slice(0, 120),
               params: safeParams,
+              ...(status >= 400 ? { headers: redactRequestHeaders(req.headers) } : {}),
             },
             Date.now() - startedAt
           );
@@ -419,14 +521,46 @@ export function startUnifiedHttpServer(
         reqPath === '/rpc';
 
       if (apiOnly && isUiOrAdminPath) {
+        const error = 'Not found on API port';
+        if (reqPath === '/rpc') {
+          logger.warn(
+            'API',
+            'POST /rpc -> 404 (Not found on API port)',
+            {
+              channel: '(blocked-api-port)',
+              status: 404,
+              ip: getClientIp(req),
+              error,
+              headers: redactRequestHeaders(req.headers),
+            },
+            undefined,
+            'rpc'
+          );
+        }
         res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Not found on API port' }));
+        res.end(JSON.stringify({ ok: false, error }));
         return;
       }
 
       if (!apiOnly && settings.restrictUiToLan && isUiOrAdminPath && !isPrivateOrLanIp(req)) {
+        const error = 'Forbidden: Web UI & Admin RPC restricted to LAN / Private Network IPs.';
+        if (reqPath === '/rpc') {
+          logger.warn(
+            'API',
+            'POST /rpc -> 403 (LAN restriction)',
+            {
+              channel: '(blocked-lan-only)',
+              status: 403,
+              ip: getClientIp(req),
+              error,
+              headers: redactRequestHeaders(req.headers),
+            },
+            undefined,
+            'rpc'
+          );
+        }
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Forbidden: Web UI & Admin RPC restricted to LAN / Private Network IPs.' }));
+        res.end(JSON.stringify({ ok: false, error }));
         return;
       }
 
@@ -460,7 +594,17 @@ export function startUnifiedHttpServer(
         if (remoteUrl) {
           const targetUrl = `${remoteUrl.replace(/\/+$/, '')}${req.url || reqPath}`;
           const fwdHeaders: Record<string, string> = {};
-          for (const h of ['authorization', 'cookie', 'content-type', 'range', 'accept']) {
+          for (const h of [
+            'authorization',
+            'cookie',
+            'content-type',
+            'content-length',
+            'x-file-name',
+            'range',
+            'accept',
+            'if-none-match',
+            'if-modified-since',
+          ]) {
             const val = req.headers[h];
             if (typeof val === 'string' && val.trim()) {
               fwdHeaders[h] = val;
@@ -480,12 +624,21 @@ export function startUnifiedHttpServer(
                 headers: fwdHeaders,
                 signal: ctrl.signal,
               });
-              const outHeaders: Record<string, string> = {
-                'Content-Type':
-                  upstreamRes.headers.get('content-type') ||
-                  (reqPath === '/events' ? 'text/event-stream' : 'application/octet-stream'),
-              };
-              for (const rh of ['cache-control', 'accept-ranges', 'content-range', 'content-length']) {
+              const outHeaders: Record<string, string> = {};
+              const upstreamCt = upstreamRes.headers.get('content-type');
+              if (upstreamRes.status !== 304) {
+                outHeaders['Content-Type'] =
+                  upstreamCt ||
+                  (reqPath === '/events' ? 'text/event-stream' : 'application/octet-stream');
+              }
+              for (const rh of [
+                'cache-control',
+                'etag',
+                'last-modified',
+                'accept-ranges',
+                'content-range',
+                'content-length',
+              ]) {
                 const v = upstreamRes.headers.get(rh);
                 if (v) outHeaders[rh] = v;
               }
@@ -494,7 +647,7 @@ export function startUnifiedHttpServer(
                 outHeaders.Connection = 'keep-alive';
               }
               res.writeHead(upstreamRes.status, outHeaders);
-              if (upstreamRes.body && req.method !== 'HEAD') {
+              if (upstreamRes.body && req.method !== 'HEAD' && upstreamRes.status !== 304) {
                 Readable.fromWeb(upstreamRes.body as unknown as import('stream/web').ReadableStream).pipe(res);
               } else {
                 res.end();
@@ -508,6 +661,30 @@ export function startUnifiedHttpServer(
                     error: reqPath === '/events' ? 'Upstream SSE connection failed' : 'Upstream proxy failed',
                   })
                 );
+              }
+            }
+            return;
+          }
+          if (reqPath === '/api/upload-files' && req.method === 'POST') {
+            req.setTimeout(0);
+            res.setTimeout(0);
+            try {
+              const upstreamRes = await fetch(targetUrl, {
+                method: 'POST',
+                headers: fwdHeaders,
+                body: Readable.toWeb(req) as any,
+                duplex: 'half',
+              } as RequestInit);
+              const respHeaders: Record<string, string> = {
+                'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
+              };
+              const buf = Buffer.from(await upstreamRes.arrayBuffer());
+              res.writeHead(upstreamRes.status, respHeaders);
+              res.end(buf);
+            } catch (err) {
+              if (!res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
               }
             }
             return;
@@ -750,13 +927,46 @@ export function startUnifiedHttpServer(
       if (isProtectedEndpoint) {
         caller = await resolveRequestCaller(req, reqUrl, settings, enforceAuthGate, isServerRole);
         if (!caller) {
+          const needsSetup = isServerRole && getUserCount() === 0;
+          if (reqPath === '/api/upload-files') {
+            logger.warn(
+              'LIBRARY',
+              'POST /api/upload-files -> 401 (Unauthorized)',
+              {
+                status: 401,
+                ip: getClientIp(req),
+                authMode: settings.authMode,
+                needsSetup,
+                error: 'Unauthorized',
+                headers: redactRequestHeaders(req.headers),
+              },
+              undefined,
+              'import'
+            );
+          } else if (reqPath === '/rpc') {
+            logger.warn(
+              'API',
+              'POST /rpc -> 401 (Unauthorized)',
+              {
+                channel: '(unauthenticated)',
+                status: 401,
+                ip: getClientIp(req),
+                authMode: settings.authMode,
+                needsSetup,
+                error: 'Unauthorized',
+                headers: redactRequestHeaders(req.headers),
+              },
+              undefined,
+              'rpc'
+            );
+          }
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
               ok: false,
               error: 'Unauthorized',
               authMode: settings.authMode,
-              needsSetup: isServerRole && getUserCount() === 0,
+              needsSetup,
             })
           );
           return;
@@ -863,32 +1073,83 @@ export function startUnifiedHttpServer(
           }
 
           if (req.method === 'POST' && reqPath === '/api/upload-files') {
+            const uploadStartedAt = Date.now();
             if (!caller.isSuperAdmin && caller.permissions.mediaUpload < 1) {
+              const error = 'Forbidden: Media uploads are disabled for your role.';
+              logger.warn(
+                'LIBRARY',
+                'POST /api/upload-files -> 403 (Forbidden)',
+                {
+                  status: 403,
+                  caller: caller.username,
+                  mediaUpload: caller.permissions.mediaUpload,
+                  ip: getClientIp(req),
+                  error,
+                  headers: redactRequestHeaders(req.headers),
+                },
+                Date.now() - uploadStartedAt,
+                'import'
+              );
               res.writeHead(403, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ ok: false, error: 'Forbidden: Media uploads are disabled for your role.' }));
+              res.end(JSON.stringify({ ok: false, error }));
               return;
             }
             try {
               await handleFileUploadRequest(req, res);
             } catch (err) {
-              res.writeHead(500, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+              const error = err instanceof Error ? err.message : String(err);
+              logger.error(
+                'LIBRARY',
+                'POST /api/upload-files -> 500 (Upload failed)',
+                {
+                  status: 500,
+                  caller: caller.username,
+                  ip: getClientIp(req),
+                  error,
+                  stack: err instanceof Error ? err.stack : undefined,
+                  headers: redactRequestHeaders(req.headers),
+                },
+                Date.now() - uploadStartedAt,
+                'import'
+              );
+              if (!res.headersSent) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error }));
+              }
             }
             return;
           }
 
           if (req.method === 'POST' && reqPath === '/rpc') {
+            const rpcStartedAt = Date.now();
+            let channel = '(unknown)';
             try {
               const body = await readJsonBody(req);
-              const { channel, args } = JSON.parse(body || '{}') as { channel: string; args?: unknown[] };
+              const parsed = JSON.parse(body || '{}') as { channel?: string; args?: unknown[] };
+              channel = typeof parsed.channel === 'string' && parsed.channel ? parsed.channel : '(missing)';
               assertChannelPermission(channel, caller);
               const fn = registry.get(channel);
               if (!fn) {
+                const error = `Unknown RPC channel: ${channel}`;
+                logger.warn(
+                  'API',
+                  `POST /rpc [${channel}] -> 404 (Unknown channel)`,
+                  {
+                    channel,
+                    status: 404,
+                    caller: caller.username,
+                    ip: getClientIp(req),
+                    error,
+                    headers: redactRequestHeaders(req.headers),
+                  },
+                  Date.now() - rpcStartedAt,
+                  'rpc'
+                );
                 res.writeHead(404, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ ok: false, error: `Unknown RPC channel: ${channel}` }));
+                res.end(JSON.stringify({ ok: false, error }));
                 return;
               }
-              const data = await fn(...(args || []));
+              const data = await fn(...(parsed.args || []));
               res.writeHead(200, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: true, data }));
             } catch (err) {
@@ -898,8 +1159,37 @@ export function startUnifiedHttpServer(
                   : err instanceof UnauthorizedError
                   ? 401
                   : 500;
-              res.writeHead(status, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+              const error = err instanceof Error ? err.message : String(err);
+              const logDetails = {
+                channel,
+                status,
+                caller: caller.username,
+                ip: getClientIp(req),
+                error,
+                ...(status === 500 && err instanceof Error ? { stack: err.stack } : {}),
+                headers: redactRequestHeaders(req.headers),
+              };
+              if (status === 500) {
+                logger.error(
+                  'API',
+                  `POST /rpc [${channel}] -> 500`,
+                  logDetails,
+                  Date.now() - rpcStartedAt,
+                  'rpc'
+                );
+              } else {
+                logger.warn(
+                  'API',
+                  `POST /rpc [${channel}] -> ${status}`,
+                  logDetails,
+                  Date.now() - rpcStartedAt,
+                  'rpc'
+                );
+              }
+              if (!res.headersSent) {
+                res.writeHead(status, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error }));
+              }
             }
             return;
           }
@@ -942,6 +1232,8 @@ export function startUnifiedHttpServer(
     const srv = http.createServer((req, res) => {
       void handleRequest(req, res, false);
     });
+    // Allow multi-GB /api/upload-files streams and long-lived SSE/media connections without 5-minute cutoffs.
+    srv.requestTimeout = 0;
 
     srv.on('error', (err) => {
       logger.warn('SYSTEM', `HTTP server listen error on ${host}:${port}`, { error: String(err) });
@@ -958,6 +1250,7 @@ export function startUnifiedHttpServer(
         const apiSrv = http.createServer((req, res) => {
           void handleRequest(req, res, true);
         });
+        apiSrv.requestTimeout = 0;
         apiSrv.on('error', (err) => {
           logger.warn('SYSTEM', `API port listen error on ${host}:${requestedApiPort}`, { error: String(err) });
         });

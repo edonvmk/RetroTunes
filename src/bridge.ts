@@ -457,6 +457,9 @@ function shouldRouteChannelToRemoteServer(channel: string): boolean {
   return (
     channel.startsWith('uac:') ||
     channel.startsWith('store:') ||
+    channel === 'upload:searchMetadata' ||
+    channel === 'upload:previewPlan' ||
+    channel === 'upload:execute' ||
     channel === 'arr:queue' ||
     channel === 'smartPlaylists:getUserFieldPrefs' ||
     channel === 'smartPlaylists:saveUserFieldPrefs'
@@ -480,6 +483,7 @@ const REMOTE_BRIDGE_SSE_CHANNELS = new Set([
   'uac:permissions-updated',
   'library:updated',
   'sonic:progress',
+  'hydration:progress',
 ]);
 
 function ensureSharedEventSource(): void {

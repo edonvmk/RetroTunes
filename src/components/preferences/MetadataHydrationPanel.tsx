@@ -45,8 +45,13 @@ const LRCLIB_PRESETS: Record<
 };
 
 function calcPct(done: number, total: number): number {
-  if (!total || total <= 0) return 0;
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return 0;
   return Math.min(100, Math.max(0, Math.round((done / total) * 100)));
+}
+
+function safeCount(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? Math.floor(num) : fallback;
 }
 
 /**
@@ -68,6 +73,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
     updateServerHostField,
     isRemoteDesktopServerMode,
     invokeForServerScope,
+    settingsSaveSeq,
     setStatusBanner,
   } = prefs;
 
@@ -76,6 +82,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
   const onChangeField = scope === 'serverHost' ? updateServerHostField : updateField;
 
   const [progress, setProgress] = useState<HydrationProgress | null>(null);
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [hydrationBusy, setHydrationBusy] = useState(false);
   const [cleaningTitles, setCleaningTitles] = useState(false);
 
@@ -90,9 +97,12 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
       const st = await invokeForServerScope<HydrationProgress>(isRemote, 'hydration:getStatus');
       if (st && typeof st === 'object') {
         setProgress(st);
+        setHydrationError(null);
       }
-    } catch {
-      // Backend hydration status channel may be unavailable in early boot or older remote servers
+    } catch (err) {
+      setHydrationError(
+        err instanceof Error ? err.message : 'Unable to load hydration & freshness status.'
+      );
     }
   }, [invokeForServerScope, isRemote]);
 
@@ -121,6 +131,13 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
     void loadHydrationStatus();
     void loadProviders();
   }, [loadHydrationStatus, loadProviders]);
+
+  // Re-query freshness counts immediately after Save Preferences persists a new window.
+  useEffect(() => {
+    if (settingsSaveSeq > 0) {
+      void loadHydrationStatus();
+    }
+  }, [settingsSaveSeq, loadHydrationStatus]);
 
   useEffect(() => {
     const unsub = subscribeEvent<HydrationProgress>('hydration:progress', (ev) => {
@@ -315,10 +332,17 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
       : progress?.status === 'paused' || progress?.paused
       ? 'red'
       : 'gray';
-  const musicPct = calcPct(progress?.musicHydrated ?? 0, progress?.musicTotal ?? 0);
-  const lyricsTotal = (progress?.lyricsImported ?? 0) + (progress?.lyricsMissing ?? 0);
-  const lyricsPct = calcPct(progress?.lyricsImported ?? 0, lyricsTotal);
-  const videoPct = calcPct(progress?.videosHydrated ?? 0, progress?.videosTotal ?? 0);
+  const musicTotal = safeCount(progress?.musicTotal);
+  const musicHydrated = safeCount(progress?.musicHydrated);
+  const lyricsImported = safeCount(progress?.lyricsImported);
+  const lyricsMissing = safeCount(progress?.lyricsMissing);
+  const videosTotal = safeCount(progress?.videosTotal);
+  const videosHydrated = safeCount(progress?.videosHydrated);
+
+  const musicPct = calcPct(musicHydrated, musicTotal);
+  const lyricsTotal = lyricsImported + lyricsMissing;
+  const lyricsPct = calcPct(lyricsImported, lyricsTotal);
+  const videoPct = calcPct(videosHydrated, videosTotal);
 
   const freshnessWindowValue =
     progress?.metadataFreshnessDays ?? cfg.metadataFreshnessDays ?? 7;
@@ -332,14 +356,18 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
       : freshnessWindowUnit === 'months'
       ? 'mo'
       : 'd';
-  const freshCount = progress?.metadataFresh ?? progress?.musicHydrated ?? 0;
-  const staleCount = progress?.metadataStale ?? 0;
+  const freshCount =
+    progress?.metadataFresh !== undefined
+      ? safeCount(progress.metadataFresh)
+      : musicHydrated;
+  const staleCount = safeCount(progress?.metadataStale);
   const notHydratedCount =
-    progress?.metadataNotHydrated ??
-    Math.max(0, (progress?.musicTotal ?? 0) - (progress?.musicHydrated ?? 0));
+    progress?.metadataNotHydrated !== undefined
+      ? safeCount(progress.metadataNotHydrated)
+      : Math.max(0, musicTotal - musicHydrated);
   const freshnessTotal = freshCount + staleCount + notHydratedCount;
   const freshPct = calcPct(freshCount, freshnessTotal);
-  const stalePct = calcPct(staleCount, freshnessTotal);
+  const stalePct = Math.min(100 - freshPct, calcPct(staleCount, freshnessTotal));
   const notHydratedPct =
     freshnessTotal > 0 ? Math.max(0, 100 - freshPct - stalePct) : 0;
 
@@ -423,13 +451,20 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
           </div>
         </div>
 
+        {hydrationError && (
+          <AquaBanner tone="warn" style={{ marginBottom: 10 }}>
+            <span>
+              <strong>Hydration status unavailable:</strong> {hydrationError}
+            </span>
+          </AquaBanner>
+        )}
+
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
               <span style={{ fontWeight: 600 }}>Music (ID3 &amp; Cover Art)</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: '#334155' }}>
-                {(progress?.musicHydrated ?? 0).toLocaleString()} /{' '}
-                {(progress?.musicTotal ?? 0).toLocaleString()} ({musicPct}%)
+                {musicHydrated.toLocaleString()} / {musicTotal.toLocaleString()} ({musicPct}%)
               </span>
             </div>
             <div className="aqua-progress-track">
@@ -441,8 +476,8 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
               <span style={{ fontWeight: 600 }}>Lyrics (Local .lrc &amp; LRCLIB)</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: '#334155' }}>
-                {(progress?.lyricsImported ?? 0).toLocaleString()} imported •{' '}
-                {(progress?.lyricsMissing ?? 0).toLocaleString()} missing ({lyricsPct}%)
+                {lyricsImported.toLocaleString()} imported •{' '}
+                {lyricsMissing.toLocaleString()} missing ({lyricsPct}%)
               </span>
             </div>
             <div className="aqua-progress-track">
@@ -454,8 +489,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 }}>
               <span style={{ fontWeight: 600 }}>Video / Posters</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: '#334155' }}>
-                {(progress?.videosHydrated ?? 0).toLocaleString()} /{' '}
-                {(progress?.videosTotal ?? 0).toLocaleString()} ({videoPct}%)
+                {videosHydrated.toLocaleString()} / {videosTotal.toLocaleString()} ({videoPct}%)
               </span>
             </div>
             <div className="aqua-progress-track">
@@ -626,12 +660,12 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
+            gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
             gap: 10,
             marginBottom: 10,
           }}
         >
-          <div>
+          <div style={{ minWidth: 0 }}>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
               Freshness Window:
             </label>
@@ -641,7 +675,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
                 min={1}
                 max={365}
                 className="aqua-input"
-                style={{ flex: 1, minWidth: 0 }}
+                style={{ flex: 1, minWidth: 56, height: 26, boxSizing: 'border-box' }}
                 value={cfg.metadataFreshnessDays ?? 7}
                 onChange={(e) =>
                   onChangeField(
@@ -652,7 +686,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
               />
               <AquaSelect
                 aria-label="Freshness Window Unit"
-                style={{ width: 96, flexShrink: 0 }}
+                style={{ width: 96, height: 26, boxSizing: 'border-box', flexShrink: 0 }}
                 value={cfg.metadataFreshnessUnit || 'days'}
                 onChange={(e) =>
                   onChangeField(
@@ -668,7 +702,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
               </AquaSelect>
             </div>
           </div>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, marginBottom: 4 }}>
               Auto-Scan Interval (minutes):
             </label>
@@ -677,7 +711,7 @@ export const MetadataHydrationPanel: React.FC<MetadataHydrationPanelProps> = ({
               min={5}
               max={10080}
               className="aqua-input"
-              style={{ width: '100%' }}
+              style={{ width: '100%', height: 26, boxSizing: 'border-box' }}
               value={cfg.metadataFreshnessScanMinutes ?? 60}
               onChange={(e) =>
                 onChangeField(

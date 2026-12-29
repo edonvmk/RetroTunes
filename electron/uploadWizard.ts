@@ -6,6 +6,7 @@ import { getSettings } from './settings';
 import { computeTrackUid, emitPendingApprovalsUpdate, getCoreDb, getStoreDb, getVideoDb } from './db';
 import { ForbiddenError, getCallerContext } from './auth/callerContext';
 import { logger } from './logger';
+import { listNetworkShares } from './shareManager';
 
 export type UploadMediaType =
   | 'music'
@@ -447,6 +448,201 @@ async function cleanupStagedSources(plan: UploadPreviewPlan): Promise<void> {
   }
 }
 
+function normalizePathForCompare(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const normTarget = normalizePathForCompare(targetPath);
+  const normRoot = normalizePathForCompare(rootPath).replace(/[\\/]+$/, '');
+  return normTarget === normRoot || normTarget.startsWith(`${normRoot}${path.sep}`);
+}
+
+/**
+ * Checks whether a POSIX mount point is backed by a mounted filesystem rather than
+ * an empty/local directory on the parent filesystem by comparing `stat.dev`.
+ * @param mountPoint Absolute mount point directory path.
+ * @returns `true` if `mountPoint` exists as a directory on a different device than its parent.
+ * @calledBy assertDestinationMountReady
+ * @calls fs.existsSync, fs.statSync
+ */
+function isPosixMountPointActive(mountPoint: string): boolean {
+  try {
+    if (!fs.existsSync(mountPoint)) return false;
+    const mountStat = fs.statSync(mountPoint);
+    if (!mountStat.isDirectory()) return false;
+    const parentDir = path.dirname(mountPoint);
+    if (parentDir === mountPoint) return true;
+    const parentStat = fs.statSync(parentDir);
+    return mountStat.dev !== parentStat.dev;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies that an upload plan has at least one file and every source path exists on disk.
+ * Throws and logs a structured `LIBRARY [import]` error on any missing file instead of silently skipping.
+ * @param plan Upload preview plan containing source and destination paths.
+ * @returns void
+ * @calledBy commitUploadPlanToLibrary, executeUploadAndArrImport
+ * @calls fs.existsSync, logger.error
+ */
+function assertUploadSourcesExist(plan: UploadPreviewPlan): void {
+  if (!plan?.items || plan.items.length === 0) {
+    logger.error(
+      'LIBRARY',
+      'Aborted Smart Upload: upload plan contains no files.',
+      { mediaType: plan?.mediaType, targetRootDir: plan?.targetRootDir },
+      undefined,
+      'import'
+    );
+    throw new Error('Upload plan contains no files to import.');
+  }
+
+  const missingPaths = plan.items
+    .map((item) => item.sourcePath)
+    .filter((src) => !src || !fs.existsSync(src));
+
+  if (missingPaths.length > 0) {
+    logger.error(
+      'LIBRARY',
+      `Aborted Smart Upload: ${missingPaths.length} of ${plan.items.length} source file(s) missing on server.`,
+      {
+        mediaType: plan.mediaType,
+        targetRootDir: plan.targetRootDir,
+        missingCount: missingPaths.length,
+        totalFiles: plan.items.length,
+        sampleMissing: missingPaths.slice(0, 5),
+      },
+      undefined,
+      'import'
+    );
+    const preview = missingPaths.slice(0, 3).join(', ');
+    const suffix = missingPaths.length > 3 ? ` (+${missingPaths.length - 3} more)` : '';
+    throw new Error(
+      `Source file(s) not found on server (${missingPaths.length}/${plan.items.length}): ${preview}${suffix}. If uploading from a remote client, stage files to the server first.`
+    );
+  }
+}
+
+/**
+ * Fails fast before writing when a destination path targets an unmounted `<appData>/mounts/<share>`
+ * directory or a registered `network_shares` mount point, preventing accidental writes to local SSD.
+ * @param plan Upload preview plan containing `targetRootDir` and destination items.
+ * @returns void
+ * @calledBy commitUploadPlanToLibrary, executeUploadAndArrImport
+ * @calls getAppDataPath, listNetworkShares, isPosixMountPointActive, fs.existsSync, fs.readdirSync, logger.error
+ */
+function assertDestinationMountReady(plan: UploadPreviewPlan): void {
+  if (!plan.targetRootDir || !plan.targetRootDir.trim()) {
+    logger.error(
+      'LIBRARY',
+      'Aborted Smart Upload: no target media root directory configured.',
+      { mediaType: plan.mediaType },
+      undefined,
+      'import'
+    );
+    throw new Error(`No target library root directory is configured for "${plan.mediaType}".`);
+  }
+
+  const mountsRoot = path.resolve(getAppDataPath(), 'mounts');
+  let registeredShares: ReturnType<typeof listNetworkShares> = [];
+  try {
+    registeredShares = listNetworkShares();
+  } catch {
+    registeredShares = [];
+  }
+
+  const candidatePaths = Array.from(
+    new Set([plan.targetRootDir, ...plan.items.map((item) => item.destinationPath)].filter(Boolean))
+  );
+
+  for (const candidate of candidatePaths) {
+    const resolvedCandidate = path.resolve(candidate);
+
+    // 1. Managed <appData>/mounts/<share> path guard
+    if (isPathWithinRoot(resolvedCandidate, mountsRoot) && normalizePathForCompare(resolvedCandidate) !== normalizePathForCompare(mountsRoot)) {
+      const rel = path.relative(mountsRoot, resolvedCandidate);
+      const shareDirName = rel.split(path.sep).filter(Boolean)[0];
+      if (shareDirName) {
+        const mountPoint = path.join(mountsRoot, shareDirName);
+        const matchedShare = registeredShares.find(
+          (s) => s.mount_point && normalizePathForCompare(s.mount_point) === normalizePathForCompare(mountPoint)
+        );
+        const mounted =
+          process.platform !== 'win32'
+            ? isPosixMountPointActive(mountPoint)
+            : Boolean(matchedShare?.is_mounted && fs.existsSync(mountPoint));
+        if (!mounted) {
+          logger.error(
+            'LIBRARY',
+            'Aborted Smart Upload: destination network share mount point is not mounted.',
+            {
+              mountPoint,
+              targetPath: resolvedCandidate,
+              shareName: matchedShare?.name,
+              shareHost: matchedShare?.host,
+            },
+            undefined,
+            'import'
+          );
+          throw new Error(
+            `Destination network share${matchedShare ? ` "${matchedShare.name}"` : ''} is not mounted (${mountPoint}). Mount the share before uploading.`
+          );
+        }
+      }
+    }
+
+    // 2. Any registered network_shares mount_point guard (e.g. /Volumes/..., /mnt/..., UNC)
+    for (const share of registeredShares) {
+      if (!share.mount_point) continue;
+      if (!isPathWithinRoot(resolvedCandidate, share.mount_point)) continue;
+      const resolvedMount = path.resolve(share.mount_point);
+      let mounted = false;
+      if (process.platform !== 'win32') {
+        mounted = isPosixMountPointActive(resolvedMount);
+      } else {
+        try {
+          mounted = Boolean(share.is_mounted && fs.existsSync(resolvedMount));
+          if (mounted) fs.readdirSync(resolvedMount);
+        } catch {
+          mounted = false;
+        }
+      }
+      if (!mounted) {
+        logger.error(
+          'LIBRARY',
+          'Aborted Smart Upload: registered network share is not mounted.',
+          {
+            mountPoint: resolvedMount,
+            targetPath: resolvedCandidate,
+            shareName: share.name,
+            shareHost: share.host,
+            status: share.status,
+          },
+          undefined,
+          'import'
+        );
+        throw new Error(
+          `Destination network share "${share.name}" is not mounted (${resolvedMount}). Mount the share before uploading.`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Copies staged/local upload files into the formatted destination library path,
+ * indexes them into local SQLite, and triggers any configured *arr import scan.
+ * Fails fast if any source file is missing, if a target network share is unmounted,
+ * or if zero files are copied.
+ * @param params Upload plan, matched release metadata, and optional TV season/episode start.
+ * @returns Copy count, *arr trigger status, status message, and destination directory.
+ * @calledBy executeUploadAndArrImport, approvePendingUpload
+ * @calls assertUploadSourcesExist, assertDestinationMountReady, fsp.mkdir, fsp.copyFile, getCoreDb, getVideoDb, logger.error, logger.warn
+ */
 async function commitUploadPlanToLibrary(params: {
   plan: UploadPreviewPlan;
   match: UploadMetadataMatch;
@@ -459,6 +655,9 @@ async function commitUploadPlanToLibrary(params: {
   firstDestDir: string;
 }> {
   const { plan, match } = params;
+  assertUploadSourcesExist(plan);
+  assertDestinationMountReady(plan);
+
   const settings = getSettings();
   const coreDb = getCoreDb();
   const videoDb = getVideoDb();
@@ -490,7 +689,16 @@ async function commitUploadPlanToLibrary(params: {
 
   for (let i = 0; i < plan.items.length; i++) {
     const item = plan.items[i];
-    if (!fs.existsSync(item.sourcePath)) continue;
+    if (!fs.existsSync(item.sourcePath)) {
+      logger.error(
+        'LIBRARY',
+        `Smart Upload source file vanished before copy: ${item.sourcePath}`,
+        { sourcePath: item.sourcePath, destinationPath: item.destinationPath, index: i },
+        undefined,
+        'import'
+      );
+      throw new Error(`Source file not found during copy: ${item.sourcePath}`);
+    }
     const destDir = path.dirname(item.destinationPath);
     const rootResolved = path.resolve(plan.targetRootDir || destDir);
     const missingDirs: string[] = [];
@@ -599,6 +807,21 @@ async function commitUploadPlanToLibrary(params: {
     }
   }
 
+  if (copiedCount === 0) {
+    logger.error(
+      'LIBRARY',
+      'Smart Upload failed: 0 files were copied to the destination library.',
+      {
+        mediaType: plan.mediaType,
+        targetRootDir: plan.targetRootDir,
+        plannedFiles: plan.items.length,
+      },
+      undefined,
+      'import'
+    );
+    throw new Error(`Upload failed: 0 files were copied to ${plan.targetRootDir}.`);
+  }
+
   // Trigger *arr check-off scan command
   let arrTriggered = false;
   let arrMessage = 'Indexed in local rTunes database.';
@@ -683,8 +906,13 @@ async function commitUploadPlanToLibrary(params: {
 }
 
 /**
- * Step 4: Either queues upload into staging for Label approval (mediaUpload === 1)
- * or copies files immediately to /media, indexes them, and triggers *arr scan (mediaUpload >= 2).
+ * Step 4: Either queues upload into staging for Label approval (`mediaUpload === 1`)
+ * or copies files immediately to the library root, indexes them, and triggers *arr scan (`mediaUpload >= 2`).
+ * Logs caller username, target root, and fails fast if source files or destination share mounts are invalid.
+ * @param params Upload preview plan, release match metadata, and optional TV season/episode start.
+ * @returns Import execution result including approval status, copy count, and *arr scan message.
+ * @calledBy electron/rpc/store.ts (`upload:execute`)
+ * @calls getCallerContext, assertUploadSourcesExist, assertDestinationMountReady, commitUploadPlanToLibrary, cleanupStagedSources, getStoreDb, emitPendingApprovalsUpdate, logger.info
  */
 export async function executeUploadAndArrImport(params: {
   plan: UploadPreviewPlan;
@@ -708,6 +936,25 @@ export async function executeUploadAndArrImport(params: {
   const { plan, match } = params;
   const firstDestDir =
     plan.items.length > 0 ? path.dirname(plan.items[0].destinationPath) : plan.targetRootDir;
+
+  logger.info(
+    'LIBRARY',
+    `Starting Smart Upload (${plan.mediaType}) by "${caller.username}" -> "${plan.targetRootDir}" (${plan.items.length} file(s))`,
+    {
+      username: caller.username,
+      mediaType: plan.mediaType,
+      title: match.title,
+      targetRootDir: plan.targetRootDir,
+      destinationPath: firstDestDir || plan.targetRootDir,
+      fileCount: plan.items.length,
+      uploadLevel,
+    },
+    undefined,
+    'import'
+  );
+
+  assertUploadSourcesExist(plan);
+  assertDestinationMountReady(plan);
 
   if (uploadLevel === 1) {
     const info = getStoreDb()
@@ -733,9 +980,11 @@ export async function executeUploadAndArrImport(params: {
       `Staged Smart Upload #${approvalId} (${plan.mediaType}) by "${caller.username}" awaiting Label approval.`,
       {
         approvalId,
+        username: caller.username,
         mediaType: plan.mediaType,
         title: match.title,
         fileCount: plan.items.length,
+        targetRootDir: plan.targetRootDir,
         destinationPath: firstDestDir || plan.targetRootDir,
       },
       undefined,
@@ -756,11 +1005,12 @@ export async function executeUploadAndArrImport(params: {
 
   logger.info(
     'LIBRARY',
-    `Completed Smart Upload (${plan.mediaType}): ${committed.copiedCount} files copied, arrTriggered=${committed.arrTriggered}`,
+    `Completed Smart Upload (${plan.mediaType}) by "${caller.username}": ${committed.copiedCount} files copied to "${plan.targetRootDir}", arrTriggered=${committed.arrTriggered}`,
     {
       mediaType: plan.mediaType,
       title: match.title,
       copiedCount: committed.copiedCount,
+      targetRootDir: plan.targetRootDir,
       destinationPath: committed.firstDestDir || plan.targetRootDir,
       arrTriggered: committed.arrTriggered,
       arrMessage: committed.arrMessage,

@@ -17,6 +17,14 @@ interface ServerSystemTabProps {
   onOpenUac: any;
 }
 
+/**
+ * Server & System Preferences tab covering Host & Media, Metadata Hydration & Freshness,
+ * Security & RBAC, Transcoder & Sonic, and Maintenance for both Headless Web UI and
+ * Desktop Server / Remote Desktop Admin sessions.
+ *
+ * @calledBy PreferencesModal
+ * @calls MetadataHydrationPanel, useSharedSections, invokeRpc, invokeRemoteRpc
+ */
 export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onRescanLibrary, onOpenUac }) => {
   const {
     serverSubTab,
@@ -46,7 +54,6 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
 
   return (
     <>
-            <>
               {isRemoteDesktopServerMode && (
                 <div className="aqua-banner info">
                   <div>
@@ -581,7 +588,6 @@ export const ServerSystemTab: React.FC<ServerSystemTabProps> = ({ prefs, onResca
                   </div>
                 </div>
               )}
-            </>
     </>
   );
 };

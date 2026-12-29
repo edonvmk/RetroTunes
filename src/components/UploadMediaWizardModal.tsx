@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Upload,
   Search,
@@ -8,7 +8,21 @@ import {
   FilePlus,
   RefreshCw,
 } from 'lucide-react';
-import { getRpcBaseUrl, getStoredAuthToken, invokeRpc } from '../bridge';
+import {
+  getConfiguredRemoteServerUrl,
+  getRpcBaseUrl,
+  getStoredAuthToken,
+  invokeRemoteRpc,
+  invokeRpc,
+  subscribeEvent,
+} from '../bridge';
+
+interface UploadStageProgress {
+  currentFile: string;
+  fileIndex: number;
+  totalFiles: number;
+  percent: number;
+}
 
 type UploadMediaType =
   | 'music'
@@ -75,9 +89,43 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
   } | null>(null);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
+  const [stagingProgress, setStagingProgress] = useState<UploadStageProgress | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [stepError, setStepError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const isBrowserMode = typeof window !== 'undefined' && !window.rtunesElectron?.invoke;
+
+  const hasElectronBridge = typeof window !== 'undefined' && Boolean(window.rtunesElectron?.invoke);
+  const remoteServerUrl = getConfiguredRemoteServerUrl();
+  const isBrowserMode = !hasElectronBridge;
+  const isDesktopRemoteMode = hasElectronBridge && Boolean(remoteServerUrl);
+  const isRemoteUploadMode = isBrowserMode || isDesktopRemoteMode;
+
+  /**
+   * Routes upload wizard RPC calls to the remote server when operating in Web UI
+   * or Desktop Remote Client mode, and to local Electron IPC in standalone/server mode.
+   * @param channel Upload RPC channel (`upload:searchMetadata`, `upload:previewPlan`, `upload:execute`).
+   * @param args Channel arguments forwarded to the RPC handler.
+   * @returns Resolved RPC payload.
+   * @calledBy handleSearchMetadata, handleBuildPreview, handleExecuteUpload
+   * @calls invokeRemoteRpc, invokeRpc
+   */
+  const invokeUploadRpc = <T,>(channel: string, ...args: unknown[]): Promise<T> =>
+    isRemoteUploadMode ? invokeRemoteRpc<T>(channel, ...args) : invokeRpc<T>(channel, ...args);
+
+  useEffect(() => {
+    if (!isDesktopRemoteMode) return;
+    return subscribeEvent<UploadStageProgress>('upload:stageProgress', (payload) => {
+      if (!payload || typeof payload !== 'object') return;
+      const pct = Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0)));
+      setStagingProgress({
+        currentFile: String(payload.currentFile || ''),
+        fileIndex: Number(payload.fileIndex) || 1,
+        totalFiles: Number(payload.totalFiles) || 1,
+        percent: pct,
+      });
+      setUploadPercent(pct);
+    });
+  }, [isDesktopRemoteMode]);
 
   const applySelectedPaths = (selected: string[]) => {
     if (!selected || selected.length === 0) return;
@@ -89,28 +137,82 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
     }
   };
 
+  /**
+   * Opens file selection appropriate for the active client mode:
+   * browser file input in Web UI, local file picker + streaming main-process staging
+   * (`upload:stageLocalFilesToRemote`) in Desktop Remote Client mode, or direct local
+   * selection in standalone/desktop-server mode.
+   * @returns Promise<void>
+   * @calledBy UploadMediaWizardModal Step 1 button
+   * @calls invokeRpc
+   */
   const handleSelectFiles = async () => {
+    setUploadError(null);
+    setStepError(null);
     if (isBrowserMode) {
       fileInputRef.current?.click();
       return;
     }
     const selected = await invokeRpc<string[]>('dialog:selectFiles', 'Select Media Files to Upload');
-    if (Array.isArray(selected) && selected.length > 0) {
+    if (!Array.isArray(selected) || selected.length === 0) return;
+
+    if (!isDesktopRemoteMode) {
       applySelectedPaths(selected);
+      return;
+    }
+
+    // Desktop Remote Client: stream local files through Electron main process to remote /api/upload-files
+    // so multi-GB files never buffer in renderer RAM and remote upload:execute receives server staging paths.
+    setUploadingFiles(true);
+    setUploadPercent(0);
+    setStagingProgress({
+      currentFile: selected[0].split(/[\\/]/).pop() || selected[0],
+      fileIndex: 1,
+      totalFiles: selected.length,
+      percent: 0,
+    });
+    try {
+      const staged = await invokeRpc<{
+        ok: boolean;
+        filePaths: string[];
+        error?: string;
+      }>('upload:stageLocalFilesToRemote', selected);
+      if (!staged?.ok || !Array.isArray(staged.filePaths) || staged.filePaths.length === 0) {
+        setUploadError(staged?.error || 'Failed to stage local files on the remote server.');
+        return;
+      }
+      applySelectedPaths(staged.filePaths);
+      setUploadPercent(100);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingFiles(false);
+      setStagingProgress(null);
     }
   };
 
+  /**
+   * Streams browser-selected files to `/api/upload-files` with credentials enabled
+   * so HttpOnly session cookies authenticate cleanly alongside optional Bearer tokens.
+   * @param files Selected browser FileList.
+   * @returns void
+   * @calledBy Step 1 file input & drop zone
+   * @calls getRpcBaseUrl, getStoredAuthToken
+   */
   const handleBrowserFileUpload = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setUploadingFiles(true);
     setUploadPercent(0);
+    setStagingProgress(null);
     setUploadError(null);
+    setStepError(null);
 
     const formData = new FormData();
     Array.from(files).forEach((file) => formData.append('files', file, file.name));
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${getRpcBaseUrl()}/api/upload-files`);
+    xhr.withCredentials = true;
     const token = getStoredAuthToken();
     if (token) {
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -124,14 +226,25 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
       setUploadingFiles(false);
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          const parsed = JSON.parse(xhr.responseText) as { filePaths?: string[] };
-          applySelectedPaths(parsed.filePaths || []);
+          const parsed = JSON.parse(xhr.responseText) as { ok?: boolean; filePaths?: string[]; error?: string };
+          if (parsed.ok === false || !Array.isArray(parsed.filePaths) || parsed.filePaths.length === 0) {
+            setUploadError(parsed.error || 'Server did not return staged file paths.');
+            return;
+          }
+          applySelectedPaths(parsed.filePaths);
           setUploadPercent(100);
         } catch {
           setUploadError('Invalid upload response from server.');
         }
       } else {
-        setUploadError(`Upload failed (HTTP ${xhr.status}).`);
+        let serverMsg = '';
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { error?: string };
+          serverMsg = parsed?.error || '';
+        } catch {
+          // ignore non-JSON error body
+        }
+        setUploadError(serverMsg ? `Upload failed (HTTP ${xhr.status}): ${serverMsg}` : `Upload failed (HTTP ${xhr.status}).`);
       }
     };
     xhr.onerror = () => {
@@ -144,8 +257,9 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
   const handleSearchMetadata = async () => {
     if (!searchQuery.trim()) return;
     setSearching(true);
+    setStepError(null);
     try {
-      const list = await invokeRpc<UploadMetadataMatch[]>(
+      const list = await invokeUploadRpc<UploadMetadataMatch[]>(
         'upload:searchMetadata',
         mediaType,
         searchQuery.trim()
@@ -162,12 +276,15 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
           albumOrShow: searchQuery.trim(),
         });
       }
+    } catch (err) {
+      setStepError(err instanceof Error ? err.message : String(err));
     } finally {
       setSearching(false);
     }
   };
 
   const handleBuildPreview = async () => {
+    setStepError(null);
     const matchToUse: UploadMetadataMatch = selectedMatch || {
       id: 'manual',
       title: searchQuery.trim() || 'Uploaded Media',
@@ -176,35 +293,58 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
       albumOrShow: searchQuery.trim() || 'Uploaded Media',
     };
     setSelectedMatch(matchToUse);
-    const plan = await invokeRpc<UploadPreviewPlan>('upload:previewPlan', {
-      mediaType,
-      filePaths,
-      match: matchToUse,
-      season: seasonNum,
-      episodeStart,
-    });
-    setPreviewPlan(plan);
-    setStep(3);
+    try {
+      const plan = await invokeUploadRpc<UploadPreviewPlan>('upload:previewPlan', {
+        mediaType,
+        filePaths,
+        match: matchToUse,
+        season: seasonNum,
+        episodeStart,
+      });
+      setPreviewPlan(plan);
+      setStep(3);
+    } catch (err) {
+      setStepError(err instanceof Error ? err.message : String(err));
+    }
   };
 
+  /**
+   * Executes Step 4 upload commit (or approval staging) on the active target host
+   * and surfaces server/mount/missing-file errors cleanly in Step 3 instead of hanging.
+   * @returns Promise<void>
+   * @calledBy UploadMediaWizardModal Step 3 execute button
+   * @calls invokeUploadRpc, onUploaded
+   */
   const handleExecuteUpload = async () => {
     if (!previewPlan || !selectedMatch) return;
     setExecuting(true);
+    setStepError(null);
     try {
-      const res = await invokeRpc<{
+      const res = await invokeUploadRpc<{
         ok: boolean;
+        queuedForApproval?: boolean;
+        approvalId?: number;
         copiedCount: number;
         arrTriggered: boolean;
         arrMessage: string;
+        error?: string;
       }>('upload:execute', {
         plan: previewPlan,
         match: selectedMatch,
         season: seasonNum,
         episodeStart,
       });
+      if (!res?.ok) {
+        throw new Error(res?.error || res?.arrMessage || 'Upload failed on server.');
+      }
+      if (!res.queuedForApproval && res.copiedCount <= 0) {
+        throw new Error('Server reported 0 files copied. Check staged files and destination share mounts.');
+      }
       setResultSummary(res);
       setStep(4);
       onUploaded();
+    } catch (err) {
+      setStepError(err instanceof Error ? err.message : String(err));
     } finally {
       setExecuting(false);
     }
@@ -283,7 +423,7 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                   <strong>
-                    {isBrowserMode
+                    {isRemoteUploadMode
                       ? `Staged Server Media Files (${filePaths.length})`
                       : `Selected Local Source Files (${filePaths.length})`}
                   </strong>
@@ -294,9 +434,13 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
                   >
                     <FilePlus size={13} />{' '}
                     {uploadingFiles
-                      ? `Uploading (${uploadPercent}%)...`
+                      ? stagingProgress
+                        ? `Staging ${stagingProgress.fileIndex}/${stagingProgress.totalFiles} (${uploadPercent}%)...`
+                        : `Uploading (${uploadPercent}%)...`
                       : isBrowserMode
                       ? 'Choose Files to Upload...'
+                      : isDesktopRemoteMode
+                      ? 'Select & Upload Local Files...'
                       : 'Browse Local Files...'}
                   </button>
                 </div>
@@ -312,6 +456,31 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
                 )}
                 {uploadingFiles && (
                   <div style={{ marginBottom: 8 }}>
+                    {stagingProgress && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 11,
+                          color: '#334155',
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            maxWidth: '78%',
+                          }}
+                          title={stagingProgress.currentFile}
+                        >
+                          Streaming {stagingProgress.fileIndex} of {stagingProgress.totalFiles}:{' '}
+                          <strong>{stagingProgress.currentFile}</strong>
+                        </span>
+                        <span>{uploadPercent}%</span>
+                      </div>
+                    )}
                     <div
                       style={{
                         height: 8,
@@ -333,14 +502,16 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
                   </div>
                 )}
                 {uploadError && (
-                  <div style={{ color: '#b91c1c', fontSize: 11, marginBottom: 8 }}>
-                    {uploadError}
+                  <div className="aqua-banner danger" style={{ marginBottom: 8, fontSize: 11.5 }}>
+                    <span>{uploadError}</span>
                   </div>
                 )}
                 {filePaths.length === 0 ? (
                   <div style={{ padding: 18, textAlign: 'center', color: '#64748b', fontSize: 11.5 }}>
                     {isBrowserMode
                       ? 'Drop audio, video, book, or photo files here, or click “Choose Files to Upload...” to stage them on the rTunes server.'
+                      : isDesktopRemoteMode
+                      ? 'Click “Select & Upload Local Files...” to stream files from this computer to the remote rTunes server staging area.'
                       : 'Click “Browse Local Files...” to select audio tracks, movies, episodes, books, or photos.'}
                   </div>
                 ) : (
@@ -369,6 +540,11 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
 
           {step === 2 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {stepError && (
+                <div className="aqua-banner danger" style={{ fontSize: 11.5 }}>
+                  <span>{stepError}</span>
+                </div>
+              )}
               <div className="epod-capacity-card">
                 <label style={{ display: 'block', fontWeight: 700, marginBottom: 6 }}>
                   Search Official Metadata (*arr / MusicBrainz / TMDB / TVDB / OpenLibrary):
@@ -467,6 +643,11 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
               <strong style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
                 <FolderCheck size={15} /> Dynamic *arr Naming & Destination Preview
               </strong>
+              {stepError && (
+                <div className="aqua-banner danger" style={{ marginBottom: 10, fontSize: 11.5 }}>
+                  <span>{stepError}</span>
+                </div>
+              )}
               <div style={{ fontSize: 11.5, color: '#1e3a8a', marginBottom: 10 }}>
                 <strong>Active Naming Scheme:</strong> {previewPlan.namingSchemeSummary}
                 <br />
@@ -474,8 +655,10 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
               </div>
               <div
                 style={{
-                  background: '#0f172a',
-                  color: '#e2e8f0',
+                  background: '#f8fafc',
+                  color: '#1e293b',
+                  border: '1px solid #cbd5e1',
+                  boxShadow: 'inset 0 1px 2px rgba(15, 23, 42, 0.08)',
                   padding: 12,
                   borderRadius: 6,
                   fontFamily: 'var(--font-mono)',
@@ -485,9 +668,18 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
                 }}
               >
                 {previewPlan.items.map((item, idx) => (
-                  <div key={idx} style={{ marginBottom: 8 }}>
-                    <div style={{ color: '#94a3b8' }}>Source: {item.sourcePath}</div>
-                    <div style={{ color: '#4ade80' }}>→ Dest: {item.destinationPath}</div>
+                  <div
+                    key={idx}
+                    style={{
+                      marginBottom: idx < previewPlan.items.length - 1 ? 8 : 0,
+                      paddingBottom: idx < previewPlan.items.length - 1 ? 8 : 0,
+                      borderBottom: idx < previewPlan.items.length - 1 ? '1px solid #e2e8f0' : 'none',
+                    }}
+                  >
+                    <div style={{ color: '#475569', wordBreak: 'break-all' }}>Source: {item.sourcePath}</div>
+                    <div style={{ color: '#15803d', fontWeight: 600, wordBreak: 'break-all' }}>
+                      → Dest: {item.destinationPath}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -566,7 +758,11 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
             {step > 1 && step < 4 && (
               <button
                 className="aqua-btn"
-                onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3)}
+                disabled={executing}
+                onClick={() => {
+                  setStepError(null);
+                  setStep((s) => (s - 1) as 1 | 2 | 3);
+                }}
               >
                 Back
               </button>
@@ -574,8 +770,9 @@ export const UploadMediaWizardModal: React.FC<UploadMediaWizardModalProps> = ({
             {step === 1 && (
               <button
                 className="aqua-btn primary"
-                disabled={filePaths.length === 0}
+                disabled={filePaths.length === 0 || uploadingFiles}
                 onClick={() => {
+                  setStepError(null);
                   setStep(2);
                   void handleSearchMetadata();
                 }}

@@ -3032,7 +3032,11 @@ export const App: React.FC = () => {
               controls
               autoPlay
               style={{ width: '100%', maxHeight: '74vh', background: '#000' }}
-              src={appendAuthTokenParam(`${getMediaBaseUrl(mediaPort)}/video?id=${activeVideo.id}`)}
+              src={
+                window.rtunesElectron && mediaPort && activeVideo.local_cache_path
+                  ? `http://127.0.0.1:${mediaPort}/video?id=${activeVideo.id}`
+                  : appendAuthTokenParam(`${getMediaBaseUrl(mediaPort)}/video?id=${activeVideo.id}`)
+              }
               onLoadedMetadata={(e) => {
                 if (activeVideo.view_offset_ms && activeVideo.view_offset_ms > 1000) {
                   e.currentTarget.currentTime = activeVideo.view_offset_ms / 1000;
